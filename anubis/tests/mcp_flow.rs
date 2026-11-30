@@ -185,7 +185,10 @@ async fn a_2025_client_initializes_lists_and_calls() {
             "write_note",
             "read_machine",
             "share_note",
-            "misreport"
+            "misreport",
+            "confirm_note",
+            "connect_key",
+            "long_note",
         ],
     );
     assert_eq!(
@@ -287,7 +290,14 @@ async fn a_connection_sees_the_tools_it_may_call_and_steps_up_for_the_rest() {
     assert_eq!(status, StatusCode::OK, "body: {answer}");
     assert_eq!(
         listed(&answer),
-        ["whoami", "read_machine", "share_note", "misreport"]
+        [
+            "whoami",
+            "read_machine",
+            "share_note",
+            "misreport",
+            "connect_key",
+            "long_note",
+        ],
     );
     assert_eq!(
         answer["result"]["tools"][2]["annotations"]["readOnlyHint"], true,

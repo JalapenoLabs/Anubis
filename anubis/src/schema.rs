@@ -762,6 +762,24 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    /// Long-running MCP tool calls a connected client polls (the Tasks
+    /// extension), bound to the grant whose token started them. See
+    /// `anubis::mcp::tasks`.
+    mcp_tasks (id) {
+        id -> Uuid,
+        grant_id -> Uuid,
+        tool -> Text,
+        status -> Text,
+        status_message -> Nullable<Text>,
+        result -> Nullable<Jsonb>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+        expires_at -> Timestamptz,
+    }
+}
+
+diesel::joinable!(mcp_tasks -> oauth_grants (grant_id));
 diesel::joinable!(oauth_authorization_requests -> oauth_clients (client_id));
 diesel::joinable!(oauth_authorization_requests -> oauth_device_codes (device_code_id));
 diesel::joinable!(oauth_device_codes -> oauth_clients (client_id));
@@ -779,5 +797,6 @@ diesel::allow_tables_to_appear_in_same_query!(
     oauth_refresh_tokens,
     oauth_access_tokens,
     oauth_device_codes,
+    mcp_tasks,
     users,
 );

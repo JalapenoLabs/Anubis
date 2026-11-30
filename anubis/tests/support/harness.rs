@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{TestDatabase, console, machines};
+use super::{TestDatabase, console, interaction, machines};
 
 /// The starter's role vocabulary, which is what tenancy bootstrapping needs.
 ///
@@ -213,8 +213,10 @@ impl Harness {
     /// The MCP tools these suites call: the framework's `whoami`, one that
     /// needs a scope, so scope enforcement has something to refuse, one that
     /// reads a machine, so a connected client's reach is the person's, one
-    /// that answers a link under an output schema, and one that breaks its
-    /// own schema, so the framework has something to hold to it.
+    /// that answers a link under an output schema, one that breaks its own
+    /// schema, so the framework has something to hold to it, and the
+    /// 2026-07-28 interaction features' tools, skill, and resource from
+    /// [`super::interaction`]. The endpoint offers tasks.
     pub fn tools(roles: &RoleSet) -> anubis::mcp::Registry {
         anubis::mcp::Registry::new("Anubis test", "0.0.0")
             .tool(anubis::mcp::whoami())
@@ -272,6 +274,12 @@ impl Harness {
                     "required": ["count"],
                 })),
             )
+            .tool(interaction::confirm_note())
+            .tool(interaction::connect_key())
+            .tool(interaction::long_note())
+            .skill(interaction::notes_skill())
+            .resource(interaction::style_resource())
+            .offer_tasks()
     }
 
     /// The application config these suites boot with.

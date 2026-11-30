@@ -7,11 +7,15 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::http::Extensions;
-use rmcp::model::ToolAnnotations;
+use diesel_async::AsyncPgConnection;
+use rmcp::model::{CallToolResult, ContentBlock, ToolAnnotations};
 use serde_json::{Map, Value, json};
 
 use crate::db::DbPool;
-use crate::mcp::Answer;
+use crate::mcp::elicit::{Answers, ElicitationMode, Elicited};
+use crate::mcp::resources::{Resource, Skill};
+use crate::mcp::tasks::{self, StartedTask};
+use crate::mcp::{Answer, Reply};
 use crate::oauth_server::Bearer;
 
 /// The longest tool name the MCP specification recommends.
@@ -34,6 +38,95 @@ pub struct ToolCall {
     /// connected client, the request id, where the request came from, and the
     /// session store.
     pub(crate) carried: Extensions,
+    /// The tool being called, which a task records.
+    pub(crate) tool: String,
+    /// What the client declared it can do on this request.
+    pub(crate) abilities: Abilities,
+    /// The person's answers and the tool's own state, on a retry.
+    pub(crate) answers: Answers,
+}
+
+/// What a client declared it can do, on one request.
+///
+/// Read from the request's own `_meta`, because the 2026-07-28 revision has a
+/// client declare its capabilities per request rather than once per session,
+/// and only on that revision: input requests and tasks are answers a client
+/// on an earlier one cannot read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Abilities {
+    pub(crate) form: bool,
+    pub(crate) url: bool,
+    pub(crate) tasks: bool,
+}
+
+impl Abilities {
+    /// Whether the client can show an elicitation in `mode`.
+    pub(crate) fn allows(self, mode: ElicitationMode) -> bool {
+        match mode {
+            ElicitationMode::Form => self.form,
+            ElicitationMode::Url => self.url,
+        }
+    }
+}
+
+impl ToolCall {
+    /// Whether the client can show an elicitation in `mode` on this request.
+    ///
+    /// A tool asks only in a mode the client declared, as the specification
+    /// requires, and falls back otherwise: a URL the person opens themselves,
+    /// or a status they can ask again for. Asking in an undeclared mode is a
+    /// bug the framework logs and answers as [`ToolError::internal`].
+    #[must_use]
+    pub fn can_elicit(&self, mode: ElicitationMode) -> bool {
+        self.abilities.allows(mode)
+    }
+
+    /// What the person answered under `key`, when this call is the retry
+    /// that brought their answers; see [`crate::mcp::InputRequests`].
+    ///
+    /// A form's answer is already checked against the schema it was asked
+    /// with; an answer that failed it reads as no answer, so the tool asks
+    /// again.
+    #[must_use]
+    pub fn elicited(&self, key: &str) -> Option<&Elicited> {
+        self.answers.elicited.get(key)
+    }
+
+    /// The value the first call carried to this retry with
+    /// [`crate::mcp::InputRequests::state`], verified as the framework sealed
+    /// it.
+    #[must_use]
+    pub fn state(&self) -> Option<&Value> {
+        self.answers.state.as_ref()
+    }
+
+    /// Whether the client declared the Tasks extension on this request, so a
+    /// tool may answer a task rather than make it wait.
+    #[must_use]
+    pub fn supports_tasks(&self) -> bool {
+        self.abilities.tasks
+    }
+
+    /// Starts a task for this call, bound to the connection that made it; see
+    /// [`crate::mcp::tasks`].
+    ///
+    /// # Errors
+    /// Returns [`ToolError::internal`], logged, when the client did not
+    /// declare the Tasks extension (a tool asks [`ToolCall::supports_tasks`]
+    /// first) or the task cannot be stored.
+    pub async fn start_task(
+        &self,
+        connection: &mut AsyncPgConnection,
+    ) -> Result<StartedTask, ToolError> {
+        if !self.supports_tasks() {
+            tracing::error!(
+                mcp.tool = %self.tool,
+                "the MCP tool {{mcp.tool}} started a task for a client that did not declare tasks",
+            );
+            return Err(ToolError::internal());
+        }
+        Ok(tasks::start(connection, self.caller.grant_id, &self.tool).await?)
+    }
 }
 
 impl Debug for ToolCall {
@@ -77,6 +170,11 @@ impl ToolError {
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// The protocol's error result carrying this message.
+    pub(crate) fn into_result(self) -> CallToolResult {
+        CallToolResult::error(vec![ContentBlock::text(self.message)])
+    }
 }
 
 impl fmt::Display for ToolError {
@@ -100,12 +198,13 @@ impl From<diesel::result::Error> for ToolError {
 
 /// What most tools answer: a JSON value, or a failure the caller reads.
 ///
-/// A tool answering text or links answers `Result<Answer, ToolError>` instead;
-/// [`Tool::new`] takes either, since a JSON value is an [`Answer`] already.
+/// A tool answering text or links answers an [`Answer`], and one asking for
+/// input or starting a task answers a [`Reply`]; [`Tool::new`] takes any of
+/// them, since each converts into a [`Reply`].
 pub type ToolResult = Result<Value, ToolError>;
 
 type BoxedRun = Arc<
-    dyn Fn(ToolCall) -> Pin<Box<dyn Future<Output = Result<Answer, ToolError>> + Send>>
+    dyn Fn(ToolCall) -> Pin<Box<dyn Future<Output = Result<Reply, ToolError>> + Send>>
         + Send
         + Sync,
 >;
@@ -215,7 +314,7 @@ impl Tool {
     where
         Run: Fn(ToolCall) -> Running + Send + Sync + 'static,
         Running: Future<Output = Result<Output, ToolError>> + Send + 'static,
-        Output: Into<Answer> + 'static,
+        Output: Into<Reply> + 'static,
     {
         let name = name.into();
         assert!(
@@ -330,10 +429,17 @@ impl Tool {
     /// Checks an answer against the output schema, when the tool declared one,
     /// answering what is wrong with it for the log.
     pub(crate) fn check_answer(&self, answer: &Answer) -> Result<(), String> {
+        self.check_structured(answer.structured_content())
+    }
+
+    /// Checks structured content against the output schema, when the tool
+    /// declared one: what the tool answered now, or what a task it started
+    /// stored.
+    pub(crate) fn check_structured(&self, structured: Option<&Value>) -> Result<(), String> {
         let Some(output) = &self.output else {
             return Ok(());
         };
-        let Some(structured) = answer.structured_content() else {
+        let Some(structured) = structured else {
             return Err("it declares an output schema and answered no structured content".into());
         };
         match output.first_violation(structured) {
@@ -393,6 +499,9 @@ pub struct Registry {
     pub(crate) instructions: Option<String>,
     pub(crate) tools: Vec<Tool>,
     pub(crate) routes: Option<Router>,
+    pub(crate) resources: Vec<Resource>,
+    pub(crate) skills: Vec<Skill>,
+    pub(crate) tasks: bool,
 }
 
 impl Registry {
@@ -405,6 +514,9 @@ impl Registry {
             instructions: None,
             tools: Vec::new(),
             routes: None,
+            resources: Vec::new(),
+            skills: Vec::new(),
+            tasks: false,
         }
     }
 
@@ -443,6 +555,62 @@ impl Registry {
     #[must_use]
     pub fn routes(mut self, routes: Router) -> Self {
         self.routes = Some(routes);
+        self
+    }
+
+    /// Serves `resource`, which a client lists with `resources/list` and
+    /// reads with `resources/read`.
+    ///
+    /// # Panics
+    /// Panics when a resource at the same URI is already registered, or the
+    /// URI is a `skill://` one, which [`Registry::skill`] serves.
+    #[must_use]
+    pub fn resource(mut self, resource: Resource) -> Self {
+        assert!(
+            !resource.uri().starts_with("skill://"),
+            "the resource {:?} is under skill://, which only skills are served from",
+            resource.uri(),
+        );
+        assert!(
+            self.resources
+                .iter()
+                .all(|registered| registered.uri() != resource.uri()),
+            "the MCP resource {:?} is registered twice",
+            resource.uri(),
+        );
+        self.resources.push(resource);
+        self
+    }
+
+    /// Serves `skill` through the Skills extension; see [`Skill`].
+    ///
+    /// # Panics
+    /// Panics when a skill of the same name is already registered, or the
+    /// skill breaks a rule the extension sets, such as its size.
+    #[must_use]
+    pub fn skill(mut self, skill: Skill) -> Self {
+        if let Err(broken) = skill.check() {
+            panic!("the skill {:?} {broken}", skill.name());
+        }
+        assert!(
+            self.skills
+                .iter()
+                .all(|registered| registered.name() != skill.name()),
+            "the skill {:?} is registered twice",
+            skill.name(),
+        );
+        self.skills.push(skill);
+        self
+    }
+
+    /// Offers the Tasks extension, so a tool may answer a task to a client
+    /// that declared it; see [`crate::mcp::tasks`].
+    ///
+    /// Off until asked for, because a task needs the application to run the
+    /// work somewhere a request is not, on its job queue.
+    #[must_use]
+    pub fn offer_tasks(mut self) -> Self {
+        self.tasks = true;
         self
     }
 

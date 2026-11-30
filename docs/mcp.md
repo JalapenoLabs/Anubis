@@ -70,7 +70,7 @@ Ok(anubis::mcp::Answer::structured(json!({ "sample": sample.slug })).link(
 ))
 ```
 
-`Answer` is what a tool answers when it succeeds; a JSON value is one already, which is why `Ok(json!(...))` needs nothing more. `Answer::text` answers text with no structured content. Each `ResourceLink` is a `resource_link` content block after the structured content's text.
+`Answer` is what a tool answers when it succeeds; a JSON value is one already, which is why `Ok(json!(...))` needs nothing more. A tool that asks the person for input or starts a task answers a `Reply` instead ([below](#asking-the-person-mid-call)), and every one of these converts into it. `Answer::text` answers text with no structured content. Each `ResourceLink` is a `resource_link` content block after the structured content's text.
 
 **A tool is the person, never more.** It runs behind no guard of its own, so it calls the same functions the application's handlers call, with the same authorization: an ownership check that answers `404` to a handler answers a tool error to an agent. Wrap the existing checks rather than writing new ones.
 
@@ -107,6 +107,89 @@ What it carries over from the tool call's own request is what a route reads: the
 
 Names are 1 to 128 characters of `[A-Za-z0-9_.-]`, input schemas must be JSON objects that compile, and a name registers once; each is checked at boot, with a panic naming the mistake.
 
+## Asking the person mid-call
+
+A tool that needs something from the person before it can finish answers `InputRequests` instead of a result. The client asks the person, then calls the tool again with the same arguments and their answers. This is the 2026-07-28 revision's multi round-trip request pattern (SEP-2322), and it needs no state on the server between the two calls:
+
+```rust
+use anubis::mcp::{Elicitation, ElicitationMode, Elicited, InputRequests, Reply, ToolError};
+
+let rerun = Tool::new("rerun_entry", "Re-run an entry's rating.", |call: ToolCall| async move {
+    match call.elicited("confirm") {
+        Some(Elicited::Accepted(_)) => {}
+        Some(_) => return Ok(Reply::from(json!({ "rerun": false }))),
+        None if !call.can_elicit(ElicitationMode::Form) => {
+            return Err(ToolError::new("Confirm the re-run on the console instead."));
+        }
+        None => {
+            let confirm = Elicitation::form(
+                "Re-run this entry?",
+                json!({ "type": "object", "properties": {} }),
+            );
+            return Ok(InputRequests::new()
+                .elicit("confirm", confirm)
+                .state(json!({ "entry": entry_id }))
+                .into());
+        }
+    }
+    // The person confirmed; `call.state()` is what the first call carried.
+    ...
+});
+```
+
+- **Two modes.** `Elicitation::form` asks for a flat JSON Schema of strings, numbers, integers, booleans, and enums, and the answer comes back through the client. `Elicitation::url` sends the person to a page of this application in their browser, and nothing they type there passes through the client. The specification requires URL mode for passwords, API keys, access tokens, and payment details. The page identifies the person by their own session and checks they are the one the tool was called for, because a URL can be passed on. A client accepting a URL elicitation only says the person agreed to open the page, so the tool learns the outcome from its own records on the next call.
+- **A tool asks only in a mode the client declared.** `ToolCall::can_elicit(mode)` reads the request's own declared capabilities. An `elicitation` capability that names no mode means form mode alone, and a client on a 2025 revision declares neither, because it cannot read an input request. A tool falls back when the mode it wants is missing: a URL the person opens themselves, or a status to ask for again. Asking in an undeclared mode, asking nothing, or a form schema a client cannot draw is a bug in the tool. It is logged and answered as the generic internal sentence.
+- **The retry is held to the first call.** What the retry needs travels in `requestState`, which the client must echo but could tamper with. The framework seals it with `ANUBIS_SECRET_KEY` (AES-256-GCM, `auth::secret_box`) around everything the specification asks a server to bind: the grant the first call came from, the tool, a digest of its arguments (key order does not matter), what was asked and in which mode, a 15-minute expiry, and the tool's own `state`. A retry whose state fails any of these is answered with a tool error asking the client to call the tool again from the start. A form answer that fails the schema it was asked with reads as unanswered, so the tool asks again. An answer to something never asked is ignored.
+- **The seal is not single use.** A retry can be replayed within its 15 minutes by the same connection with the same arguments. A tool whose confirmed action must happen once, such as a payment, keeps that fact in its own records, as the specification says.
+
+## Tasks
+
+A tool whose work outlasts a request answers a task instead of a result, for a client that declared the `io.modelcontextprotocol/tasks` extension on that request. The client polls `tasks/get` until the task finishes, from any instance and after any reconnect:
+
+```rust
+let rate = Tool::new("rate_entry", "Rate an entry.", |call: ToolCall| async move {
+    let mut connection = call.pool.get().await.map_err(|_error| ToolError::internal())?;
+    if !call.supports_tasks() {
+        // Every tool keeps a fallback: a status the agent can ask for again.
+        return Ok(Reply::from(json!({ "status": "queued", "check_with": "entry_status" })));
+    }
+    let task = call.start_task(&mut connection).await?;
+    jobs::enqueue(&mut connection, &RateEntry { task: task.id() }).await?;
+    Ok(task.into())
+});
+
+// In the job, as the work goes:
+anubis::mcp::tasks::report(&mut connection, task, "Rated 3 of 6 dimensions").await?;
+if anubis::mcp::tasks::is_cancelled(&mut connection, task).await? { return Ok(()); }
+anubis::mcp::tasks::complete(&mut connection, task, Ok(json!({ "score": 82 }))).await?;
+```
+
+- **Offered when asked for.** `Registry::offer_tasks()` declares the extension in `server/discover`, since a task needs the application to run the work somewhere a request is not. `rmcp` answers `-32021` to a `tasks/*` request from a client that did not declare it, and `ToolCall::start_task` refuses to start one for such a client.
+- **A task is a row**, `mcp_tasks`, bound to the grant whose token started it, which is the authorization context the extension asks for. Another connection reads it as a task that does not exist, and revoking the connection ends access with it. It lives a day (`ttlMs`), finished or not, and expired tasks are swept as new ones start. Clients are told to poll every five seconds.
+- **The application does the work and reports it.** `tasks::report` sets the status message, cut to 280 characters. `tasks::complete` finishes the task with what the tool would have answered: an answer, or a `ToolError` the agent reads. `tasks::fail` ends it in a failure of this server's own, answered with the generic error. `tasks::is_cancelled` says whether the client asked to stop, since cancellation is cooperative. A task that already finished keeps its outcome, so a job that runs twice cannot replace an answer a client may have read.
+- **A completed result is held to the tool's output schema** when `tasks/get` reads it, because the registry is there and not in the job that completed it.
+- **No input mid-task yet.** A task here never moves to `input_required`, so `tasks/update` acknowledges and ignores the answers, as the extension says to for anything nobody asked for.
+
+## Resources and skills
+
+An endpoint also serves what an agent reads rather than calls. Both are declared in Rust and compiled into the application, like tools:
+
+```rust
+let registry = anubis::mcp::Registry::new("Acme", env!("CARGO_PKG_VERSION"))
+    .skill(
+        anubis::mcp::Skill::new("acme", include_str!("../skills/acme/SKILL.md"))
+            .file("references/scoring.md", SCORING_REFERENCE),
+    )
+    .resource(
+        anubis::mcp::Resource::text("acme://rubric", "rubric", RUBRIC).mime_type("text/markdown"),
+    );
+```
+
+- **Resources** are listed by `resources/list` and read by `resources/read`, as text or base64 bytes. The `resources` capability is declared once a registry holds one.
+- **Skills** are the Skills extension (SEP-2640). `skills/list` and `skills/get` answer each skill's frontmatter and its manifest, and every file is read through `resources/read` at `skill://<name>/<path>`. The manifest is computed from the very bytes served, with a SHA-256 digest and a size per file, which a host verifies before loading anything. `Registry::skill` checks the rest when the application boots: `SKILL.md` opens with YAML frontmatter whose `name` is the skill's and which carries a `description`; the name is one the Agent Skills specification allows; every path stays inside the skill; and the whole stays within the extension's 512 files and 16 MiB. Text holding a NUL is sent as bytes, so the host verifies the same bytes either way. Skill files are not listed by `resources/list`; a client finds them through `skills/list`.
+- **A client without the Skills extension** still reads the server's `instructions` (`Registry::instructions`), so a skill adds to them rather than replaces them.
+- An unknown URI is `-32602`, as the specification asks.
+
 ## Authentication
 
 Every endpoint is bearer-only. A request without a token, or with one that is unknown, expired, revoked, or bound to another resource (another endpoint of the same deployment included), answers `401` with that endpoint's own metadata and scopes:
@@ -141,4 +224,6 @@ Every endpoint lives at `/mcp` or beneath it, so it is under the reserved prefix
 
 ## Roadmap
 
-- **Resources and prompts**, the protocol's other two primitives, when an application needs them.
+- **Prompts**, the protocol's third primitive, when an application needs one.
+- **Input mid-task**: a task that moves to `input_required` and takes its answers through `tasks/update`.
+- **Directory reads** (`resources/directory/read`) for skills, which the manifest already answers for every host that reads it.
