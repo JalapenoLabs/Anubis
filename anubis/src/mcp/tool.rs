@@ -100,8 +100,9 @@ impl ToolCall {
         self.answers.state.as_ref()
     }
 
-    /// Whether the client declared the Tasks extension on this request, so a
-    /// tool may answer a task rather than make it wait.
+    /// Whether the client declared the Tasks extension on this request and
+    /// this endpoint offers it ([`Registry::offer_tasks`]), so a tool may
+    /// answer a task rather than make it wait.
     #[must_use]
     pub fn supports_tasks(&self) -> bool {
         self.abilities.tasks

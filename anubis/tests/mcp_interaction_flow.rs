@@ -16,7 +16,10 @@ mod support;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use support::oauth::{Connection, MetadataDocument, connect, mcp};
+use support::console;
+use support::oauth::{
+    Connection, MetadataDocument, OPERATOR_RESOURCE, connect, connect_to, mcp, mcp_at,
+};
 use support::{Harness, TestDatabase, register};
 
 /// A signed-up person with a client connected to `/mcp` holding `scope`.
@@ -417,4 +420,52 @@ async fn an_endpoint_serves_its_resources_and_skills() {
     )
     .await;
     assert_eq!(missing["error"]["code"], -32602, "{missing}");
+}
+
+#[tokio::test]
+async fn an_endpoint_that_never_offered_tasks_answers_none() {
+    let Some(database) = TestDatabase::create("mcp_tasks_unoffered").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+    let router = &harness.router;
+    let cookie = register(router, &format!("console-{}@example.com", Uuid::new_v4())).await;
+    let document = MetadataDocument::serve("Claude Code");
+    let operator = connect_to(
+        router,
+        &cookie,
+        &document.client_id,
+        "console:read",
+        OPERATOR_RESOURCE,
+    )
+    .await;
+    let capabilities = json!({
+        "elicitation": { "form": {} },
+        "extensions": { "io.modelcontextprotocol/tasks": {} },
+    });
+    let mut params = json!({ "name": "probe_abilities", "arguments": {} });
+    params["_meta"] = declaring(&capabilities);
+    let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
+    let headers = [
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "tools/call"),
+        ("mcp-name", "probe_abilities"),
+    ];
+
+    // The console endpoint's registry never offered tasks, so a client
+    // declaring them is not handed one it could never poll; its form mode,
+    // which needs nothing of the endpoint, still counts.
+    let (status, _headers, answer) = mcp_at(
+        router,
+        console::PATH,
+        Some(&operator.access_token),
+        &message,
+        &headers,
+    )
+    .await;
+    assert!(status.is_success(), "{answer}");
+    assert_eq!(
+        answer["result"]["structuredContent"],
+        json!({ "tasks": false, "form": true }),
+    );
 }

@@ -294,8 +294,8 @@ struct Handler {
 /// client on an earlier one cannot read, so a request on an earlier revision
 /// declares neither whatever it says. An `elicitation` capability naming no
 /// mode is form mode alone, as the specification reads it for clients that
-/// predate URL mode.
-fn abilities(context: &RequestContext<RoleServer>) -> Abilities {
+/// predate URL mode. Tasks count only on an endpoint that `offers_tasks`.
+fn abilities(context: &RequestContext<RoleServer>, offers_tasks: bool) -> Abilities {
     let modern = context
         .protocol_version()
         .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
@@ -309,7 +309,10 @@ fn abilities(context: &RequestContext<RoleServer>) -> Abilities {
     Abilities {
         form: elicitation.is_some_and(|modes| modes.form.is_some()) || names_no_mode,
         url: elicitation.is_some_and(|modes| modes.url.is_some()),
-        tasks: declared.supports_tasks(),
+        // A task needs this endpoint to answer `tasks/get`, which it does only
+        // once its registry offered tasks; a client declaring the extension to
+        // an endpoint that never did gets results.
+        tasks: offers_tasks && declared.supports_tasks(),
     }
 }
 
@@ -465,7 +468,7 @@ impl ServerHandler for Handler {
             },
         };
 
-        let abilities = abilities(&context);
+        let abilities = abilities(&context, self.registry.tasks);
         let call = ToolCall {
             carried: dispatch::carried(parts, &caller),
             caller,

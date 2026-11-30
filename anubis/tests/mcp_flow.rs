@@ -436,7 +436,8 @@ async fn a_token_for_one_endpoint_is_refused_at_the_other() {
             "whoami",
             "read_ledger",
             "read_session_route",
-            "read_ledger_with_cookie"
+            "read_ledger_with_cookie",
+            "probe_abilities",
         ],
     );
 
