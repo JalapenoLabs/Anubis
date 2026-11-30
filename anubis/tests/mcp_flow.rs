@@ -623,7 +623,7 @@ async fn the_principal_a_tool_dispatches_with_cannot_be_sent_from_outside() {
         return;
     };
     let harness = Harness::boot(&database).await;
-    let (email, operator) = connected_operator(&harness, "console:read").await;
+    let (email, operator) = connected_operator(&harness, "console:read console:write").await;
     let served = support::serve(anubis::server::harden(
         harness.router.clone(),
         harness.pool.clone(),
@@ -664,14 +664,17 @@ async fn the_principal_a_tool_dispatches_with_cannot_be_sent_from_outside() {
     }
 
     // The same route, run by a tool for the same person, is admitted.
-    let response = client
-        .post(format!("http://{served}{}", console::PATH))
-        .header("host", APP_HOST)
-        .header("authorization", &bearer)
-        .header("content-type", "application/json")
-        .header("accept", "application/json, text/event-stream")
-        .body(serde_json::to_vec(&call("read_ledger", &json!({}))).expect("the call serializes"))
-        .send()
+    let call_over_socket = |message: Value| {
+        client
+            .post(format!("http://{served}{}", console::PATH))
+            .header("host", APP_HOST)
+            .header("authorization", &bearer)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(serde_json::to_vec(&message).expect("the call serializes"))
+            .send()
+    };
+    let response = call_over_socket(call("read_ledger", &json!({})))
         .await
         .expect("the server answers");
     assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -681,6 +684,40 @@ async fn the_principal_a_tool_dispatches_with_cannot_be_sent_from_outside() {
         answer["result"]["structuredContent"]["operator"], email,
         "{answer}"
     );
+
+    // What the dispatched request carried over from the tool call's own: the
+    // route's audit row names the MCP request's id and the client's address.
+    let response = call_over_socket(call("add_ledger_entry", &json!({ "note": "outside" })))
+        .await
+        .expect("the server answers");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .expect("a hardened answer carries its request id")
+        .to_owned();
+    let bytes = response.bytes().await.expect("the answer arrives");
+    let answer: Value = serde_json::from_slice(&bytes).expect("a JSON answer");
+    let recorded: Uuid = answer["result"]["structuredContent"]["recorded"]
+        .as_str()
+        .and_then(|raw| raw.parse().ok())
+        .expect("the route answers the event it recorded");
+    let mut connection = harness.pool.get().await.expect("a connection");
+    let (recorded_request, address, client): (Option<String>, Option<String>, Option<String>) =
+        audit_events::table
+            .find(recorded)
+            .select((
+                audit_events::request_id,
+                audit_events::ip_address,
+                audit_events::connected_client,
+            ))
+            .first(&mut connection)
+            .await
+            .expect("the event is recorded");
+    assert_eq!(recorded_request.as_deref(), Some(request_id.as_str()));
+    assert_eq!(address.as_deref(), Some("127.0.0.1"));
+    assert_eq!(client.as_deref(), Some("Claude Code"));
 }
 
 #[tokio::test]
