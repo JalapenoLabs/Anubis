@@ -8,14 +8,17 @@
 //! token is the client's.
 //!
 //! A token is honored when it is known, unexpired, its grant is live, and it
-//! was issued for this server's resource (RFC 8707). A token bound to any other
-//! resource is refused exactly like an unknown one, which is the audience
-//! check the MCP specification requires of a resource server.
+//! was issued for the resource the router protects (RFC 8707): the one the
+//! [`Server`] handle in its extensions names, which the MCP router puts there
+//! for its own endpoint. A token bound to any other resource, another endpoint
+//! of the same deployment included, is refused exactly like an unknown one,
+//! which is the audience check the MCP specification requires of a resource
+//! server.
 //!
 //! Refusals answer `401` with a `WWW-Authenticate` challenge naming this
 //! server's Protected Resource Metadata (RFC 9728), which is how a client that
 //! has never connected finds the authorization server. A token lacking a scope
-//! is answered `403` with `error="insufficient_scope"` and the scope it needs,
+//! is answered `403` with `error="insufficient_scope"` and the scopes it needs,
 //! the step-up challenge the MCP specification describes.
 //!
 //! A live token whose account an operator gave a temporary password is
@@ -69,14 +72,33 @@ impl Bearer {
     /// Returns a `403` [`Challenge`] with `error="insufficient_scope"` naming
     /// `scope`, which tells the client to ask the person for it.
     pub fn require_scope(&self, scope: &str) -> Result<(), Challenge> {
-        if self.has_scope(scope) {
+        self.require_scopes([scope])
+    }
+
+    /// Requires every one of `scopes`, the whole set one operation needs.
+    ///
+    /// The challenge names all of them at once, never only the first one
+    /// missing: the MCP authorization specification asks a server to emit
+    /// every scope an operation needs in a single challenge, because naming
+    /// them one at a time costs the person one consent screen each. The
+    /// client adds them to what it already holds.
+    ///
+    /// # Errors
+    /// Returns a `403` [`Challenge`] with `error="insufficient_scope"` naming
+    /// `scopes` when the token lacks any of them.
+    pub fn require_scopes<'a>(
+        &self,
+        scopes: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), Challenge> {
+        let required: Vec<&str> = scopes.into_iter().collect();
+        if required.iter().all(|scope| self.has_scope(scope)) {
             return Ok(());
         }
         Err(Challenge {
             status: StatusCode::FORBIDDEN,
             resource_metadata: self.resource_metadata.clone(),
             error: Some("insufficient_scope"),
-            scope: Some(scope.to_owned()),
+            scope: Some(required.join(" ")),
         })
     }
 }

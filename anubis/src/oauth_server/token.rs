@@ -96,15 +96,19 @@ pub(crate) async fn exchange(
         .client_id
         .as_deref()
         .ok_or_else(|| OauthError::invalid_request("client_id is required."))?;
-    if form
-        .resource
-        .as_deref()
-        .is_some_and(|resource| !server.is_resource(resource))
-    {
-        return Err(OauthError::invalid_target(
-            "The resource is not one this server issues tokens for.",
-        ));
-    }
+    // A named resource must be one this server protects, and, below, the one
+    // the grant was approved for: every token of a grant is bound to its
+    // resource, so a request for another could only be answered with a token
+    // the client would then find refused where it meant to use it.
+    let requested = match form.resource.as_deref().filter(|value| !value.is_empty()) {
+        None => None,
+        Some(presented) => {
+            let resource = server.requested_resource(Some(presented)).ok_or_else(|| {
+                OauthError::invalid_target("The resource is not one this server issues tokens for.")
+            })?;
+            Some(resource.url.as_str())
+        }
+    };
 
     let mut connection = server.pool().get().await.map_err(|error| {
         tracing::error!(
@@ -121,13 +125,13 @@ pub(crate) async fn exchange(
         .transaction::<_, diesel::result::Error, _>(async |transaction| {
             match form.grant_type.as_deref().and_then(GrantType::parse) {
                 Some(GrantType::AuthorizationCode) => {
-                    exchange_code(transaction, &context, client_id, &form).await
+                    exchange_code(transaction, &context, client_id, requested, &form).await
                 }
                 Some(GrantType::RefreshToken) => {
-                    refresh(transaction, &context, client_id, &form).await
+                    refresh(transaction, &context, client_id, requested, &form).await
                 }
                 Some(GrantType::DeviceCode) => {
-                    device::exchange(transaction, &context, client_id, &form).await
+                    device::exchange(transaction, &context, client_id, requested, &form).await
                 }
                 None => Ok(Err(OauthError::unsupported_grant_type())),
             }
@@ -158,6 +162,7 @@ async fn exchange_code(
     connection: &mut AsyncPgConnection,
     context: &audit::Context,
     client_id: &str,
+    requested: Option<&str>,
     form: &TokenForm,
 ) -> QueryResult<Outcome> {
     let (Some(code), Some(redirect_uri), Some(verifier)) = (
@@ -170,6 +175,27 @@ async fn exchange_code(
         )));
     };
     let code_hash = token::hash(code);
+
+    // Refused before the code is spent, so a client that named the wrong
+    // resource can retry with the right one. A grant's resource never
+    // changes, so reading it first decides nothing the spend could
+    // contradict; only an unspent code is read, so a replayed one still falls
+    // through to the spend below, which is where reuse is detected.
+    if let Some(requested) = requested {
+        let bound: Option<String> = oauth_authorization_codes::table
+            .inner_join(oauth_grants::table)
+            .filter(oauth_authorization_codes::code_hash.eq(&code_hash))
+            .filter(oauth_authorization_codes::used_at.is_null())
+            .select(oauth_grants::resource)
+            .first(connection)
+            .await
+            .optional()?;
+        if bound.is_some_and(|resource| resource != requested) {
+            return Ok(Err(OauthError::invalid_target(
+                "The resource is not the one this authorization was granted for.",
+            )));
+        }
+    }
 
     let spent: Option<SpentCode> = diesel::update(
         oauth_authorization_codes::table
@@ -227,6 +253,7 @@ async fn refresh(
     connection: &mut AsyncPgConnection,
     context: &audit::Context,
     client_id: &str,
+    requested: Option<&str>,
     form: &TokenForm,
 ) -> QueryResult<Outcome> {
     let Some(presented) = form.refresh_token.as_deref() else {
@@ -236,34 +263,42 @@ async fn refresh(
     };
     let token_hash = token::hash(presented);
 
-    // A refresh may ask for less than the grant holds, never more. Checked
-    // before the token is spent, so a client that asked for too much keeps the
-    // token it can retry with; the grant's scopes never change, so reading
-    // them first decides nothing the spend below could contradict. Only a
-    // token that could still be spent is read here: a spent, expired, or
-    // revoked one falls through to the spend below, which is where reuse is
-    // detected, so no scope a caller names can skip that check or learn
-    // that a dead token was ever real.
-    if let Some(requested) = form.scope.as_deref() {
-        let held: Option<Vec<String>> = oauth_refresh_tokens::table
+    // A refresh may ask for less than the grant holds, never more, and only
+    // for the resource the grant is bound to. Both are checked before the
+    // token is spent, so a client that asked wrongly keeps the token it can
+    // retry with; a grant's scopes and resource never change, so reading them
+    // first decides nothing the spend below could contradict. Only a token
+    // that could still be spent is read here: a spent, expired, or revoked
+    // one falls through to the spend below, which is where reuse is detected,
+    // so nothing a caller names can skip that check or learn that a dead
+    // token was ever real.
+    if form.scope.is_some() || requested.is_some() {
+        let held: Option<(Vec<String>, String)> = oauth_refresh_tokens::table
             .inner_join(oauth_grants::table)
             .filter(oauth_refresh_tokens::token_hash.eq(&token_hash))
             .filter(oauth_refresh_tokens::used_at.is_null())
             .filter(oauth_refresh_tokens::expires_at.gt(Utc::now()))
             .filter(oauth_grants::revoked_at.is_null())
-            .select(oauth_grants::scopes)
+            .select((oauth_grants::scopes, oauth_grants::resource))
             .first(connection)
             .await
             .optional()?;
-        let asks_for_more = held.is_some_and(|held| {
-            requested
-                .split_ascii_whitespace()
-                .any(|name| !held.iter().any(|scope| scope == name))
-        });
-        if asks_for_more {
-            return Ok(Err(OauthError::invalid_scope(
-                "A refresh cannot ask for a scope the grant does not hold.",
-            )));
+        if let Some((held_scopes, bound)) = held {
+            if requested.is_some_and(|requested| requested != bound) {
+                return Ok(Err(OauthError::invalid_target(
+                    "The resource is not the one this authorization was granted for.",
+                )));
+            }
+            let asks_for_more = form.scope.as_deref().is_some_and(|scope| {
+                scope
+                    .split_ascii_whitespace()
+                    .any(|name| !held_scopes.iter().any(|held| held == name))
+            });
+            if asks_for_more {
+                return Ok(Err(OauthError::invalid_scope(
+                    "A refresh cannot ask for a scope the grant does not hold.",
+                )));
+            }
         }
     }
 

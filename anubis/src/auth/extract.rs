@@ -17,6 +17,14 @@
 //! [`refuse_temporary_password`], so a program the person connected before the
 //! rescue cannot act for them while the account is still on the operator's
 //! password.
+//!
+//! `CurrentUser` also admits a request an MCP tool dispatched through the
+//! application's own routes, which carries a
+//! [`crate::oauth_server::ConnectedClient`] in place of a session: that is how
+//! a tool runs an existing route, guards and all, as the person its client
+//! acts for. The extension is put there by the framework alone, never read
+//! from anything a request carries. [`SignedIn`] does not admit it, so a
+//! connected client can never change the person's password.
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -26,6 +34,7 @@ use crate::auth::model::User;
 use crate::auth::session::{self, Sessions};
 use crate::db::DbPool;
 use crate::http::ApiError;
+use crate::oauth_server::ConnectedClient;
 
 /// The code a `403` carries when the account must change its password first.
 ///
@@ -61,7 +70,12 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let user = signed_in_user(parts).await?;
+        // A request an MCP tool dispatched in process carries the person its
+        // connected client acts for, and no session; see the module docs.
+        let user = match parts.extensions.get::<ConnectedClient>() {
+            Some(connected) => connected.user().clone(),
+            None => signed_in_user(parts).await?,
+        };
         refuse_temporary_password(&user)?;
         Ok(Self(user))
     }

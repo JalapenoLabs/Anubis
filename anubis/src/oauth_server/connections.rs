@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::audit;
 use crate::auth::CurrentUser;
 use crate::http::ApiError;
-use crate::oauth_server::authorize::ClientView;
+use crate::oauth_server::authorize::{ClientView, describe_scopes};
 use crate::oauth_server::client::ClientRow;
 use crate::oauth_server::grant::{self, Grant};
 use crate::oauth_server::{Scope, Server};
@@ -69,22 +69,7 @@ pub(crate) async fn list(
         .map(|(granted, client)| ConnectionView {
             id: granted.id,
             client: ClientView::of(&client),
-            // A scope the application stopped declaring is still held by the
-            // grant, so it is listed by name rather than dropped from view.
-            scopes: granted
-                .scopes
-                .iter()
-                .map(|name| {
-                    server
-                        .scopes()
-                        .find(name)
-                        .cloned()
-                        .unwrap_or_else(|| Scope {
-                            name: name.clone(),
-                            description: String::new(),
-                        })
-                })
-                .collect(),
+            scopes: describe_scopes(&server, &granted.resource, &granted.scopes),
             created_at: granted.created_at,
             last_used_at: granted.last_used_at,
         })

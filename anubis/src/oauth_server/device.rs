@@ -220,21 +220,18 @@ pub(crate) async fn authorize(
         .as_deref()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| OauthError::invalid_request("client_id is required."))?;
-    if form
-        .resource
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .is_some_and(|resource| !server.is_resource(resource))
-    {
-        return Err(OauthError::invalid_target(
-            "The resource is not one this server issues tokens for.",
-        ));
-    }
-    let scopes = server
+    // The resource decides which scopes may be asked for, so it is read first.
+    let resource = server
+        .requested_resource(form.resource.as_deref())
+        .ok_or_else(|| {
+            OauthError::invalid_target("The resource is not one this server issues tokens for.")
+        })?;
+    let scopes = resource
+        .declared
         .scopes()
         .parse_request(form.scope.as_deref())
         .map_err(|unknown| {
-            OauthError::invalid_scope(format!("{unknown} is not a scope this server grants."))
+            OauthError::invalid_scope(format!("{unknown} is not a scope this resource grants."))
         })?;
 
     let mut connection = server.pool().get().await.map_err(|error| {
@@ -261,7 +258,7 @@ pub(crate) async fn authorize(
 
     let issued = connection
         .transaction::<_, OauthError, _>(async |transaction| {
-            issue(transaction, &client, &scopes, server.resource()).await
+            issue(transaction, &client, &scopes, &resource.url).await
         })
         .await?;
 
@@ -573,6 +570,7 @@ pub(crate) async fn exchange(
     connection: &mut AsyncPgConnection,
     context: &audit::Context,
     client_id: &str,
+    requested: Option<&str>,
     form: &TokenForm,
 ) -> QueryResult<Outcome> {
     let Some(presented) = form.device_code.as_deref() else {
@@ -610,6 +608,13 @@ pub(crate) async fn exchange(
             else {
                 return Ok(Err(unknown()));
             };
+            // Refused before the code is spent, so the program can poll again
+            // naming the resource it was approved for.
+            if requested.is_some_and(|requested| requested != granted.resource) {
+                return Ok(Err(OauthError::invalid_target(
+                    "The resource is not the one this authorization was granted for.",
+                )));
+            }
             diesel::update(oauth_device_codes::table.find(device.id))
                 .set((
                     oauth_device_codes::used_at.eq(Some(now)),

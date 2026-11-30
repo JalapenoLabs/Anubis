@@ -44,6 +44,8 @@ pub(crate) struct Grant {
     pub(crate) id: Uuid,
     pub(crate) user_id: Uuid,
     pub(crate) scopes: Vec<String>,
+    /// The resource every token of this grant is bound to (RFC 8707).
+    pub(crate) resource: String,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) last_used_at: DateTime<Utc>,
 }

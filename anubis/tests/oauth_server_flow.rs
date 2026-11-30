@@ -71,9 +71,11 @@ async fn discovery_advertises_what_claude_and_codex_look_for() {
         server["authorization_response_iss_parameter_supported"],
         true
     );
+    // Every scope some endpoint offers: the public one's, then the operator
+    // console's beside it.
     assert_eq!(
         server["scopes_supported"],
-        json!(["notes:read", "notes:write"])
+        json!(["notes:read", "notes:write", "console:read", "console:write"])
     );
 
     for path in [
@@ -83,6 +85,11 @@ async fn discovery_advertises_what_claude_and_codex_look_for() {
         let (status, _headers, resource) = send(&harness.router, "GET", path, None, None).await;
         assert_eq!(status, StatusCode::OK, "{path}");
         assert_eq!(resource["resource"], RESOURCE, "{path}");
+        assert_eq!(
+            resource["scopes_supported"],
+            json!(["notes:read", "notes:write"]),
+            "{path}",
+        );
         assert_eq!(
             resource["authorization_servers"],
             json!(["http://127.0.0.1:3000"]),

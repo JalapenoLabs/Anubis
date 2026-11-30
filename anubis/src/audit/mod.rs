@@ -291,6 +291,7 @@ pub async fn record(
             reported_location: context
                 .origin()
                 .and_then(|origin| origin.reported_location.as_deref()),
+            connected_client: context.connected_client(),
         })
         .returning(audit_events::id)
         .get_result(connection)

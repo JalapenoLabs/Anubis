@@ -22,6 +22,7 @@
     reason = "shared by several test binaries, each using a subset"
 )]
 
+pub mod console;
 mod database;
 mod harness;
 pub mod machines;
