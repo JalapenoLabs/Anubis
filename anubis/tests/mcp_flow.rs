@@ -764,3 +764,102 @@ async fn the_transport_refuses_other_hosts_origins_and_methods() {
     let stream = send(APP_HOST, None, "GET").await.expect("an answer");
     assert_eq!(stream.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[tokio::test]
+async fn connections_name_their_endpoint_and_one_endpoint_is_revoked_alone() {
+    let Some(database) = TestDatabase::create("mcp_revoke_resource").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+    let router = &harness.router;
+    let email = format!("demoted-{}@example.com", Uuid::new_v4());
+    let cookie = register(router, &email).await;
+    let document = MetadataDocument::serve("Claude Code");
+    let entrant = connect(router, &cookie, &document.client_id, "notes:read").await;
+    let operator = connect_to(
+        router,
+        &cookie,
+        &document.client_id,
+        "console:read",
+        OPERATOR_RESOURCE,
+    )
+    .await;
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+
+    // The account's listing says which endpoint each connection reaches.
+    let (status, _headers, listed) =
+        send(router, "GET", "/oauth/connections", None, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "body: {listed}");
+    let mut endpoints: Vec<(String, String)> = listed["connections"]
+        .as_array()
+        .expect("a list of connections")
+        .iter()
+        .map(|connection| {
+            (
+                connection["resource"]["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                connection["resource"]["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    endpoints.sort();
+    assert_eq!(
+        endpoints,
+        [
+            ("/mcp".to_owned(), RESOURCE.to_owned()),
+            (console::PATH.to_owned(), OPERATOR_RESOURCE.to_owned()),
+        ],
+    );
+
+    // Ending the person's standing on the console, as a demotion does, ends
+    // that connection and leaves the other one working.
+    let mut connection = harness.pool.get().await.expect("a connection");
+    let user_id: Uuid = users::table
+        .filter(users::email.eq(&email))
+        .select(users::id)
+        .first(&mut connection)
+        .await
+        .expect("the account exists");
+    let ended = harness
+        .authorization
+        .for_resource(console::PATH)
+        .revoke_grants(&mut connection, &anubis::audit::Context::system(), user_id)
+        .await
+        .expect("the console's grants end");
+    assert_eq!(ended, 1);
+
+    let (status, _headers, _answer) = mcp_at(
+        router,
+        console::PATH,
+        Some(&operator.access_token),
+        &list,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _headers, answer) = mcp(router, Some(&entrant.access_token), &list, &[]).await;
+    assert_eq!(status, StatusCode::OK, "body: {answer}");
+
+    let revoked: i64 = audit_events::table
+        .filter(audit_events::action.eq("oauth.revoked"))
+        .filter(audit_events::subject_type.eq("OauthGrant"))
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("the log is read");
+    assert_eq!(revoked, 1, "the revocation is recorded once");
+    let (status, _headers, listed) =
+        send(router, "GET", "/oauth/connections", None, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        listed["connections"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+    assert_eq!(listed["connections"][0]["resource"]["path"], "/mcp");
+}

@@ -219,11 +219,22 @@ export type AuthorizationRequest = {
   expiresAt: string
 }
 
+/**
+ * The endpoint a connection reaches. `path` is the endpoint as the
+ * application declared it, such as `/mcp/operator`, or null for one it no
+ * longer serves; `url` is the resource its tokens are bound to.
+ */
+export type ConnectionResource = {
+  url: string
+  path: string | null
+}
+
 /** One client the person connected, as account settings list it. */
 export type ConnectedClient = {
   /** The grant's id, which revoking takes. */
   id: string
   client: OauthClient
+  resource: ConnectionResource
   scopes: OauthScope[]
   createdAt: string
   lastUsedAt: string

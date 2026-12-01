@@ -47,6 +47,17 @@ let app = Router::new()
 
 The first resource declared is the default: its metadata is also served at the root well-known path, and a client that names no `resource` is granted it. **Every endpoint lives at `/mcp` or beneath it**, and `ProtectedResource::new` panics otherwise, because `/mcp` is the reserved prefix and the path the starter's development proxy forwards, so holding every resource to it keeps both true without a second list. `Server::for_resource(path)` is the handle the MCP router and the `Bearer` extractor read their resource from.
 
+**Ending one endpoint's connections.** When a person's standing on one endpoint ends while the rest of their account stays, an operator demoted above all, the application ends only that endpoint's connections, in the transaction that changes the standing:
+
+```rust
+authorization
+    .for_resource("/mcp/operator")
+    .revoke_grants(transaction, &context.by(&operator.user), demoted.id)
+    .await?;
+```
+
+Every grant the person holds for that resource is revoked, so its tokens stop working on their next request, and each records `oauth.revoked` under the actor the application names. Their connection to `/mcp` is untouched. A temporary password or a completed reset still ends every connection on every endpoint.
+
 ## Routes
 
 | Route | Who calls it | Effect |
@@ -223,7 +234,7 @@ The consent screen is the application's SPA at `/consent`, the path `anubis::oau
 
 The code-entry page is the SPA at `/device`, the path `anubis::oauth_server::DEVICE_PATH` names and the starter's `UrlTree.deviceVerification` matches; it is the device flow's `verification_uri`. It takes a signed-in person, prefills the code from `?user_code=` (`USER_CODE_PARAM`) without submitting it, opens the consent screen for the request the code names (`verifyUserCode` in `@jalapenolabs/anubis`), counts a `429` down, and says how a decision went when the backend returns the browser with `?result=approved` or `denied` (`DEVICE_RESULT_PARAM`). A request that expired or was already answered says so in those words, whether it is read or decided, and an account on an operator's temporary password is told to choose its own and linked to the screen that does.
 
-Security settings list the connected apps with a revoke button. A grant is listed once its program exchanged the code for tokens: approving creates the grant first, and a program that never came back for its tokens never connected, through `useConnectedClients` in `@jalapenolabs/anubis`. Revoking ends the grant on the server first, so a row disappears only once its tokens have stopped working.
+Security settings list the connected apps with a revoke button. Each connection names the endpoint it reaches, as `resource: {url, path}`, so a screen can tell a connection to the public endpoint from one to the operator console without reading it off the scopes; `path` is null for a resource the application no longer declares. A grant is listed once its program exchanged the code for tokens: approving creates the grant first, and a program that never came back for its tokens never connected, through `useConnectedClients` in `@jalapenolabs/anubis`. Revoking ends the grant on the server first, so a row disappears only once its tokens have stopped working.
 
 ## Audit
 

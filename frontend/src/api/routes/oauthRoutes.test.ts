@@ -134,6 +134,7 @@ describe('listConnectedClients', () => {
       connections: [{
         id: 'grant-1',
         client: { ...WIRE_CLIENT, kind: 'dynamic', verified_host: null },
+        resource: { url: 'http://localhost/mcp/operator', path: '/mcp/operator' },
         scopes: [],
         created_at: '2026-10-01T00:00:00Z',
         last_used_at: '2026-10-05T00:00:00Z',
@@ -147,6 +148,7 @@ describe('listConnectedClients', () => {
     expect(connections[0].client.kind).toBe('dynamic')
     expect(connections[0].client.verifiedHost).toBeNull()
     expect(connections[0].lastUsedAt).toBe('2026-10-05T00:00:00Z')
+    expect(connections[0].resource.path).toBe('/mcp/operator')
   })
 })
 

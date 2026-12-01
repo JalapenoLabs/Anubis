@@ -71,6 +71,9 @@ pub struct Harness {
     pub outbox: TestOutbox,
     /// The realtime channels the router publishes to.
     pub channels: Channels,
+    /// The authorization server the router's OAuth and MCP routes share, for
+    /// a suite that calls its Rust API the way an application's handler does.
+    pub authorization: anubis::oauth_server::Server,
 }
 
 impl Debug for Harness {
@@ -190,6 +193,7 @@ impl Harness {
             pool,
             outbox,
             channels,
+            authorization,
         }
     }
 

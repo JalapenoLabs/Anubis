@@ -73,6 +73,9 @@ use std::sync::Arc;
 
 use axum::routing::{get, post};
 use axum::{Extension, Router};
+use diesel::QueryResult;
+use diesel_async::AsyncPgConnection;
+use uuid::Uuid;
 
 use crate::config::{AppConfig, Environment};
 use crate::db::DbPool;
@@ -91,7 +94,7 @@ pub use resource::{ProtectedResource, RESOURCE_PATH};
 #[doc(inline)]
 pub use scope::{Scope, Scopes};
 
-pub(crate) use grant::revoke_every_grant;
+pub(crate) use grant::revoke_grants;
 pub(crate) use resource::Protected;
 
 /// The authorization server's configuration and shared state.
@@ -291,6 +294,35 @@ impl Server {
             .resources
             .iter()
             .find(|resource| resource.url == url)
+    }
+
+    /// Ends every connection `user_id` holds to the resource this handle
+    /// protects, and no other, answering how many ended.
+    ///
+    /// For when a person's standing on one endpoint ends while the rest of
+    /// their account stays: an operator demoted keeps the client they connected
+    /// to the public endpoint and loses the one connected to the console.
+    /// Every token of each grant stops working on its next request, and each
+    /// grant records `oauth.revoked` under `attributed`, so the audit log names
+    /// whoever ended it. It runs on the caller's connection, so it commits with
+    /// the write that caused it, the way [`crate::audit::record`] does.
+    ///
+    /// ```ignore
+    /// authorization
+    ///     .for_resource("/mcp/operator")
+    ///     .revoke_grants(transaction, &context.by(&operator.user), demoted.id)
+    ///     .await?;
+    /// ```
+    ///
+    /// # Errors
+    /// Returns the database's error; the caller's transaction rolls back with it.
+    pub async fn revoke_grants(
+        &self,
+        connection: &mut AsyncPgConnection,
+        attributed: &crate::audit::Context,
+        user_id: Uuid,
+    ) -> QueryResult<usize> {
+        grant::revoke_grants(connection, attributed, user_id, Some(self.resource())).await
     }
 
     pub(crate) fn pool(&self) -> &DbPool {
