@@ -2,7 +2,7 @@
 //!
 //! | Route | Effect |
 //! |---|---|
-//! | `GET /oauth/connections` | The account's live grants that received tokens, newest first |
+//! | `GET /oauth/connections` | The account's live grants that received tokens, newest first, each with the endpoint it reaches |
 //! | `DELETE /oauth/connections/{grant_id}` | Revoke one, ending the connection whole |
 //!
 //! Both are session routes, the browser managing what the browser approved. A
@@ -33,9 +33,23 @@ use crate::schema::{oauth_clients, oauth_grants, oauth_refresh_tokens};
 struct ConnectionView {
     id: Uuid,
     client: ClientView,
+    /// The endpoint the connection reaches, so a screen tells a connection to
+    /// the public endpoint from one to the operator console without inferring
+    /// it from the scopes.
+    resource: ResourceView,
     scopes: Vec<Scope>,
     created_at: DateTime<Utc>,
     last_used_at: DateTime<Utc>,
+}
+
+/// The protected resource a connection is bound to.
+#[derive(Debug, Serialize)]
+struct ResourceView {
+    /// The resource identifier its tokens are bound to (RFC 8707).
+    url: String,
+    /// The endpoint's path as the application declared it, such as
+    /// `/mcp/operator`, or nothing for a resource it no longer declares.
+    path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +83,12 @@ pub(crate) async fn list(
         .map(|(granted, client)| ConnectionView {
             id: granted.id,
             client: ClientView::of(&client),
+            resource: ResourceView {
+                path: server
+                    .stored_resource(&granted.resource)
+                    .map(|resource| resource.declared.path().to_owned()),
+                url: granted.resource.clone(),
+            },
             scopes: describe_scopes(&server, &granted.resource, &granted.scopes),
             created_at: granted.created_at,
             last_used_at: granted.last_used_at,

@@ -671,7 +671,7 @@ async fn confirm_password_reset(
             // under them does either. The account is the actor, since it
             // proved itself through its inbox. Ending the sessions is the last
             // statement, so they end exactly when the new password commits.
-            crate::oauth_server::revoke_every_grant(transaction, &context.by(&user), user_id)
+            crate::oauth_server::revoke_grants(transaction, &context.by(&user), user_id, None)
                 .await?;
             Ok(Some(sessions.revoke_all(transaction, user_id).await?))
         })

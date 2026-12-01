@@ -20,6 +20,7 @@ export type {
   ChangePasswordRequest,
   ClaimedInvitation,
   ConnectedClient,
+  ConnectionResource,
   CreatedOrganization,
   Credentials,
   GrantTier,
