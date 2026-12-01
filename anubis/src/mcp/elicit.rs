@@ -547,9 +547,17 @@ mod tests {
             );
         }
 
+        // One character of the ciphertext changed to another: the middle one,
+        // which carries whole bytes, unlike a trailing character whose low
+        // bits base64 may ignore.
+        let middle = sealed.len() / 2;
+        let replacement = if sealed.as_bytes()[middle] == b'A' {
+            "B"
+        } else {
+            "A"
+        };
         let mut tampered = sealed.clone();
-        tampered.pop();
-        tampered.push('A');
+        tampered.replace_range(middle..=middle, replacement);
         assert_eq!(
             read_answers(&key, &origin, &tampered, None).map(|_answers| ()),
             Err(StateRefusal::Unreadable),
