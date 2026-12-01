@@ -159,16 +159,19 @@ pub(crate) async fn authorize(
     {
         return back.error("invalid_request");
     }
-    let Ok(scopes) = server.scopes().parse_request(query.scope.as_deref()) else {
+    // The resource decides which scopes may be asked for, so it is read
+    // first: a scope the operator endpoint offers is no scope at all on the
+    // public one.
+    let Some(resource) = server.requested_resource(query.resource.as_deref()) else {
+        return back.error("invalid_target");
+    };
+    let Ok(scopes) = resource
+        .declared
+        .scopes()
+        .parse_request(query.scope.as_deref())
+    else {
         return back.error("invalid_scope");
     };
-    if query
-        .resource
-        .as_deref()
-        .is_some_and(|resource| !server.is_resource(resource))
-    {
-        return back.error("invalid_target");
-    }
 
     let stored = store_request(
         &mut connection,
@@ -178,7 +181,7 @@ pub(crate) async fn authorize(
             scopes: &scopes,
             state: query.state.as_deref(),
             code_challenge,
-            resource: server.resource(),
+            resource: &resource.url,
             expires_at: Utc::now() + Duration::minutes(REQUEST_TTL_MINUTES),
         },
     )
@@ -419,11 +422,7 @@ pub(crate) async fn show(
         }
         Delivery::Device(_device_code_id) => DeliveryView::Device,
     };
-    let scopes = request
-        .scopes
-        .iter()
-        .filter_map(|name| server.scopes().find(name).cloned())
-        .collect();
+    let scopes = describe_scopes(&server, &request.resource, &request.scopes);
 
     Ok(Json(RequestView {
         id: request.id,
@@ -432,6 +431,34 @@ pub(crate) async fn show(
         scopes,
         expires_at: request.expires_at,
     }))
+}
+
+/// The scopes a request or a grant holds, as the person reads them.
+///
+/// Described by the resource they were granted on, so a scope two endpoints
+/// both offer reads as the one this grant is for. A scope the application has
+/// since stopped declaring, or a resource it no longer serves, is still held,
+/// so it is listed by name rather than dropped from view.
+pub(crate) fn describe_scopes(
+    server: &Server,
+    resource_url: &str,
+    names: &[String],
+) -> Vec<crate::oauth_server::Scope> {
+    let declared = server
+        .stored_resource(resource_url)
+        .map(|resource| resource.declared.scopes());
+    names
+        .iter()
+        .map(|name| {
+            declared
+                .and_then(|scopes| scopes.find(name))
+                .cloned()
+                .unwrap_or_else(|| crate::oauth_server::Scope {
+                    name: name.clone(),
+                    description: String::new(),
+                })
+        })
+        .collect()
 }
 
 /// The person's answer.

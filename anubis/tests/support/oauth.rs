@@ -38,8 +38,11 @@ pub const REDIRECT: &str = "http://localhost:53682/callback";
 /// The origin the harness's `APP_URL` names, which the MCP endpoint checks
 /// `Host` against.
 pub const APP_HOST: &str = "127.0.0.1:3000";
-/// The resource every token is bound to.
+/// The resource the public endpoint's tokens are bound to.
 pub const RESOURCE: &str = "http://127.0.0.1:3000/mcp";
+
+/// The resource the operator endpoint's tokens are bound to.
+pub const OPERATOR_RESOURCE: &str = "http://127.0.0.1:3000/mcp/operator";
 
 /// A Client ID Metadata Document served on a loopback port.
 #[derive(Debug, Clone)]
@@ -122,9 +125,20 @@ impl MetadataDocument {
     }
 }
 
-/// The query an authorization request carries, before any test edits it.
+/// The query an authorization request for the public endpoint carries,
+/// before any test edits it.
 #[must_use]
 pub fn authorize_params(client_id: &str, scope: &str) -> Vec<(&'static str, String)> {
+    authorize_params_for(client_id, scope, RESOURCE)
+}
+
+/// The query an authorization request for `resource` carries.
+#[must_use]
+pub fn authorize_params_for(
+    client_id: &str,
+    scope: &str,
+    resource: &str,
+) -> Vec<(&'static str, String)> {
     vec![
         ("response_type", "code".to_owned()),
         ("client_id", client_id.to_owned()),
@@ -133,7 +147,7 @@ pub fn authorize_params(client_id: &str, scope: &str) -> Vec<(&'static str, Stri
         ("state", "client-state".to_owned()),
         ("code_challenge", CHALLENGE.to_owned()),
         ("code_challenge_method", "S256".to_owned()),
-        ("resource", RESOURCE.to_owned()),
+        ("resource", resource.to_owned()),
     ]
 }
 
@@ -236,6 +250,16 @@ pub async fn post_form(router: &Router, path: &str, pairs: &[(&str, &str)]) -> (
 
 /// Exchanges a code for tokens.
 pub async fn exchange(router: &Router, client_id: &str, code: &str) -> (StatusCode, Value) {
+    exchange_for(router, client_id, code, RESOURCE).await
+}
+
+/// Exchanges a code for tokens, naming `resource`.
+pub async fn exchange_for(
+    router: &Router,
+    client_id: &str,
+    code: &str,
+    resource: &str,
+) -> (StatusCode, Value) {
     post_form(
         router,
         "/oauth/token",
@@ -245,7 +269,7 @@ pub async fn exchange(router: &Router, client_id: &str, code: &str) -> (StatusCo
             ("code", code),
             ("redirect_uri", REDIRECT),
             ("code_verifier", VERIFIER),
-            ("resource", RESOURCE),
+            ("resource", resource),
         ],
     )
     .await
@@ -273,17 +297,32 @@ pub struct Connection {
     pub refresh_token: String,
 }
 
-/// Runs the whole ceremony: authorize, consent, exchange.
+/// Runs the whole ceremony for the public endpoint: authorize, consent,
+/// exchange.
 ///
 /// # Panics
 /// Panics when any step is refused.
 pub async fn connect(router: &Router, cookie: &str, client_id: &str, scope: &str) -> Connection {
-    let consent = authorize(router, &authorize_params(client_id, scope)).await;
+    connect_to(router, cookie, client_id, scope, RESOURCE).await
+}
+
+/// Runs the whole ceremony for `resource`.
+///
+/// # Panics
+/// Panics when any step is refused.
+pub async fn connect_to(
+    router: &Router,
+    cookie: &str,
+    client_id: &str,
+    scope: &str,
+    resource: &str,
+) -> Connection {
+    let consent = authorize(router, &authorize_params_for(client_id, scope, resource)).await;
     let request_id = param(&consent, "request").expect("authorize opens the consent screen");
     let callback = decide(router, cookie, &request_id, true).await;
     let code = param(&callback, "code").expect("an approval delivers a code");
 
-    let (status, tokens) = exchange(router, client_id, &code).await;
+    let (status, tokens) = exchange_for(router, client_id, &code, resource).await;
     assert_eq!(status, StatusCode::OK, "body: {tokens}");
     Connection {
         access_token: tokens["access_token"]
@@ -311,7 +350,21 @@ pub async fn mcp(
     message: &Value,
     extra: &[(&str, &str)],
 ) -> (StatusCode, HeaderMap, Value) {
-    let mut builder = Request::post("/mcp")
+    mcp_at(router, "/mcp", access_token, message, extra).await
+}
+
+/// Sends one JSON-RPC message to the MCP endpoint at `path`.
+///
+/// # Panics
+/// Panics when the request cannot be built or answered.
+pub async fn mcp_at(
+    router: &Router,
+    path: &str,
+    access_token: Option<&str>,
+    message: &Value,
+    extra: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::post(path)
         .header(HOST, APP_HOST)
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, "application/json, text/event-stream");

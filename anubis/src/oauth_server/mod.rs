@@ -18,8 +18,8 @@
 //! | Route | Effect |
 //! |---|---|
 //! | `GET /.well-known/oauth-authorization-server` | Authorization Server Metadata |
-//! | `GET /.well-known/oauth-protected-resource` | Protected Resource Metadata |
-//! | `GET /.well-known/oauth-protected-resource/mcp` | The same, at the path MCP clients try first |
+//! | `GET /.well-known/oauth-protected-resource` | Protected Resource Metadata of the default resource |
+//! | `GET /.well-known/oauth-protected-resource/<path>` | Each resource's metadata (RFC 9728 section 3.1) |
 //! | `POST /oauth/register` | Dynamic Client Registration, bounded; see [`client`] |
 //! | `GET /oauth/authorize` | Start the authorization code flow |
 //! | `POST /oauth/device_authorization` | Start the device grant; see [`device`] |
@@ -38,10 +38,13 @@
 //!   all OAuth 2.1 and the MCP specification leave for one, and the device
 //!   grant for a program that cannot. Each client declares which it uses.
 //!   Every option not offered is one nobody can misuse.
-//! - **One resource**, `<APP_URL>/mcp`. The Protected Resource Metadata path,
-//!   the challenge's URL, the `resource` every token is bound to, and the
-//!   development proxy all name it, so it is one constant rather than a
-//!   setting four places have to agree on.
+//! - **Resources are declared, never configured.** `<APP_URL>/mcp` by
+//!   default, and any further endpoint beneath it the application declares
+//!   with its own scopes ([`ProtectedResource`]). The Protected Resource
+//!   Metadata path, the challenge's URL, the `resource` every token is bound
+//!   to, and the development proxy all derive from the declared path, so no
+//!   two places have to agree on a setting. A token is bound to exactly one
+//!   resource and refused at every other.
 //! - **Opaque tokens, hashed at rest.** An access token is looked up on every
 //!   request, which is what makes revocation immediate; nothing a client holds
 //!   is stored in a form it could present.
@@ -53,6 +56,7 @@
 mod authorize;
 mod bearer;
 mod client;
+mod connected;
 mod connections;
 mod device;
 mod document;
@@ -61,6 +65,7 @@ mod grant;
 mod metadata;
 mod pkce;
 mod redirect;
+mod resource;
 mod scope;
 mod token;
 
@@ -68,7 +73,9 @@ use std::sync::Arc;
 
 use axum::routing::{get, post};
 use axum::{Extension, Router};
-use url::Url;
+use diesel::QueryResult;
+use diesel_async::AsyncPgConnection;
+use uuid::Uuid;
 
 use crate::config::{AppConfig, Environment};
 use crate::db::DbPool;
@@ -79,33 +86,37 @@ pub use authorize::CONSENT_PATH;
 #[doc(inline)]
 pub use bearer::{Bearer, Challenge};
 #[doc(inline)]
+pub use connected::ConnectedClient;
+#[doc(inline)]
 pub use device::{DEVICE_PATH, DEVICE_RESULT_PARAM, USER_CODE_PARAM};
+#[doc(inline)]
+pub use resource::{ProtectedResource, RESOURCE_PATH};
 #[doc(inline)]
 pub use scope::{Scope, Scopes};
 
-pub(crate) use grant::revoke_every_grant;
-
-/// The path of the one resource this server issues tokens for.
-///
-/// The MCP endpoint lives here; see the module docs for why it is fixed.
-pub const RESOURCE_PATH: &str = "/mcp";
+pub(crate) use grant::revoke_grants;
+pub(crate) use resource::Protected;
 
 /// The authorization server's configuration and shared state.
 ///
-/// Cheap to clone: one `Arc` around the pool, the issuer, the resource, the
-/// declared scopes, and the metadata-document fetcher. The MCP router takes
-/// the same value, which is how the endpoint and the server agree on the
-/// resource every token is bound to.
+/// Cheap to clone: one `Arc` around the pool, the issuer, the declared
+/// resources, and the metadata-document fetcher, plus which of the resources
+/// this handle protects. The MCP router takes a handle, which is how an
+/// endpoint and the server agree on the resource every token it accepts is
+/// bound to; [`Server::for_resource`] hands out the handle for another one.
 #[derive(Clone)]
 pub struct Server {
     inner: Arc<Inner>,
+    /// The index into `inner.resources` of the resource this handle protects.
+    protects: usize,
 }
 
 struct Inner {
     pool: DbPool,
     issuer: String,
-    resource: String,
-    scopes: Scopes,
+    /// In declaration order; the first is the default a request naming no
+    /// resource is granted.
+    resources: Vec<Protected>,
     documents: document::Fetcher,
 }
 
@@ -114,34 +125,107 @@ impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server")
             .field("issuer", &self.inner.issuer)
-            .field("resource", &self.inner.resource)
-            .field("scopes", &self.inner.scopes)
+            .field("resource", &self.protected().url)
+            .field("scopes", self.scopes())
             .finish_non_exhaustive()
     }
 }
 
 impl Server {
-    /// Builds the server for this deployment.
+    /// Builds the server for a deployment with one MCP endpoint, at `/mcp`.
     ///
     /// The issuer is `APP_URL`, the origin people and clients reach the
-    /// application at, and the resource is that origin plus [`RESOURCE_PATH`].
-    /// Outside production, Client ID Metadata Documents may be fetched from
-    /// loopback hosts over `http`, which is what a test or a local client
-    /// serving its own document needs; production fetches public `https` only.
+    /// application at, and the resource is that origin plus [`RESOURCE_PATH`],
+    /// offering `scopes`. Outside production, Client ID Metadata Documents may
+    /// be fetched from loopback hosts over `http`, which is what a test or a
+    /// local client serving its own document needs; production fetches public
+    /// `https` only.
     #[must_use]
     pub fn new(pool: DbPool, config: &AppConfig, scopes: Scopes) -> Self {
+        Self::with_resources(
+            pool,
+            config,
+            [ProtectedResource::new(RESOURCE_PATH, scopes)],
+        )
+    }
+
+    /// Builds the server for a deployment serving several MCP endpoints.
+    ///
+    /// Each resource offers its own scopes and binds its own tokens; see
+    /// [`ProtectedResource`]. The first is the default: the handle this
+    /// returns protects it, the root metadata document describes it, and a
+    /// client that names no `resource` is granted it.
+    ///
+    /// ```ignore
+    /// let authorization = anubis::oauth_server::Server::with_resources(
+    ///     pool.clone(),
+    ///     &config,
+    ///     [
+    ///         ProtectedResource::new("/mcp", entrant_scopes),
+    ///         ProtectedResource::new("/mcp/operator", operator_scopes),
+    ///     ],
+    /// );
+    /// let operator = authorization.for_resource("/mcp/operator");
+    /// ```
+    ///
+    /// # Panics
+    /// Panics when `resources` is empty or declares one path twice: either is
+    /// a mistake in the application's own composition, caught at boot.
+    #[must_use]
+    pub fn with_resources(
+        pool: DbPool,
+        config: &AppConfig,
+        resources: impl IntoIterator<Item = ProtectedResource>,
+    ) -> Self {
         let issuer = config.app_url.trim_end_matches('/').to_owned();
-        let resource = format!("{issuer}{RESOURCE_PATH}");
         let allow_loopback = config.environment != Environment::Production;
+
+        let mut declared: Vec<Protected> = Vec::new();
+        for resource in resources {
+            assert!(
+                declared
+                    .iter()
+                    .all(|earlier| earlier.declared.path() != resource.path()),
+                "the resource {:?} is declared twice",
+                resource.path(),
+            );
+            declared.push(Protected::new(&issuer, resource));
+        }
+        assert!(
+            !declared.is_empty(),
+            "an authorization server protects at least one resource",
+        );
 
         Self {
             inner: Arc::new(Inner {
                 pool,
                 issuer,
-                resource,
-                scopes,
+                resources: declared,
                 documents: document::Fetcher::new(allow_loopback),
             }),
+            protects: 0,
+        }
+    }
+
+    /// The handle protecting the resource declared at `path`.
+    ///
+    /// It shares everything with this one; only what [`Server::resource`],
+    /// [`Server::scopes`], and the [`Bearer`] extractor answer for changes.
+    ///
+    /// # Panics
+    /// Panics when no resource was declared at `path`, which is a mistake in
+    /// the application's own composition.
+    #[must_use]
+    pub fn for_resource(&self, path: &str) -> Self {
+        let protects = self
+            .inner
+            .resources
+            .iter()
+            .position(|resource| resource.declared.path() == path)
+            .unwrap_or_else(|| panic!("no resource is declared at {path:?}"));
+        Self {
+            inner: Arc::clone(&self.inner),
+            protects,
         }
     }
 
@@ -151,36 +235,94 @@ impl Server {
         &self.inner.issuer
     }
 
-    /// The resource every token is bound to, `<issuer>/mcp`.
+    /// The resource this handle protects, such as `<issuer>/mcp`.
     #[must_use]
     pub fn resource(&self) -> &str {
-        &self.inner.resource
+        &self.protected().url
     }
 
-    /// The scopes the application declared.
+    /// The path of the resource this handle protects, such as `/mcp`.
+    #[must_use]
+    pub fn resource_path(&self) -> &str {
+        self.protected().declared.path()
+    }
+
+    /// The scopes the resource this handle protects offers.
     #[must_use]
     pub fn scopes(&self) -> &Scopes {
-        &self.inner.scopes
+        self.protected().declared.scopes()
     }
 
-    /// The URL of this resource's Protected Resource Metadata.
+    /// The URL of the Protected Resource Metadata of this handle's resource.
     #[must_use]
     pub fn resource_metadata_url(&self) -> String {
-        format!(
-            "{}/.well-known/oauth-protected-resource{RESOURCE_PATH}",
-            self.inner.issuer
-        )
+        self.protected().metadata_url(&self.inner.issuer)
     }
 
-    /// Whether a client's `resource` parameter names this server's resource.
+    fn protected(&self) -> &Protected {
+        &self.inner.resources[self.protects]
+    }
+
+    /// Every declared resource, the default first.
+    pub(crate) fn resources(&self) -> &[Protected] {
+        &self.inner.resources
+    }
+
+    /// The resource a client's `resource` parameter names, when it names one
+    /// this server protects.
     ///
-    /// Compared after parsing, so the uppercase scheme or host the MCP
-    /// specification says to accept still matches, and a trailing slash is
-    /// forgiven; anything else is another resource.
-    pub(crate) fn is_resource(&self, presented: &str) -> bool {
-        Url::parse(presented).is_ok_and(|url| {
-            url.fragment().is_none() && url.as_str().trim_end_matches('/') == self.inner.resource
-        })
+    /// A parameter that is absent or empty names the default: RFC 8707 lets a
+    /// client leave it out, and RFC 6749 section 3.1 (as RFC 8628 section 3.1
+    /// repeats) says a parameter sent without a value was not sent.
+    pub(crate) fn requested_resource(&self, presented: Option<&str>) -> Option<&Protected> {
+        match presented.filter(|value| !value.is_empty()) {
+            None => self.inner.resources.first(),
+            Some(presented) => self
+                .inner
+                .resources
+                .iter()
+                .find(|resource| resource.is_named_by(presented)),
+        }
+    }
+
+    /// The declared resource whose identifier a grant or a request stored.
+    ///
+    /// `None` for a resource the application has since stopped declaring:
+    /// grants bound to it stay readable, by scope name alone.
+    pub(crate) fn stored_resource(&self, url: &str) -> Option<&Protected> {
+        self.inner
+            .resources
+            .iter()
+            .find(|resource| resource.url == url)
+    }
+
+    /// Ends every connection `user_id` holds to the resource this handle
+    /// protects, and no other, answering how many ended.
+    ///
+    /// For when a person's standing on one endpoint ends while the rest of
+    /// their account stays: an operator demoted keeps the client they connected
+    /// to the public endpoint and loses the one connected to the console.
+    /// Every token of each grant stops working on its next request, and each
+    /// grant records `oauth.revoked` under `attributed`, so the audit log names
+    /// whoever ended it. It runs on the caller's connection, so it commits with
+    /// the write that caused it, the way [`crate::audit::record`] does.
+    ///
+    /// ```ignore
+    /// authorization
+    ///     .for_resource("/mcp/operator")
+    ///     .revoke_grants(transaction, &context.by(&operator.user), demoted.id)
+    ///     .await?;
+    /// ```
+    ///
+    /// # Errors
+    /// Returns the database's error; the caller's transaction rolls back with it.
+    pub async fn revoke_grants(
+        &self,
+        connection: &mut AsyncPgConnection,
+        attributed: &crate::audit::Context,
+        user_id: Uuid,
+    ) -> QueryResult<usize> {
+        grant::revoke_grants(connection, attributed, user_id, Some(self.resource())).await
     }
 
     pub(crate) fn pool(&self) -> &DbPool {
@@ -202,19 +344,28 @@ impl Server {
 /// try. Session routes resolve [`crate::auth::CurrentUser`] through the pool
 /// this router layers on itself.
 pub fn router(server: &Server, rate_limit: &RateLimiter) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route(
             "/.well-known/oauth-authorization-server",
             get(metadata::authorization_server),
         )
+        // The root document describes the default resource, for a client
+        // that falls back to it without the path its endpoint's challenge
+        // named; RFC 9728 places it at the origin, which no endpoint is.
         .route(
             "/.well-known/oauth-protected-resource",
-            get(metadata::protected_resource),
-        )
-        .route(
-            "/.well-known/oauth-protected-resource/mcp",
-            get(metadata::protected_resource),
-        )
+            get(metadata::protected_resource)
+                .with_state(server.for_resource(server.resources()[0].declared.path())),
+        );
+    for resource in server.resources() {
+        let path = resource.declared.path();
+        router = router.route(
+            &resource::metadata_path(path),
+            get(metadata::protected_resource).with_state(server.for_resource(path)),
+        );
+    }
+
+    router
         .route(
             "/oauth/register",
             post(client::register).layer(rate_limit.layer(Budget::ClientRegistration)),
@@ -255,9 +406,16 @@ mod tests {
     use diesel_async::pooled_connection::AsyncDieselConnectionManager;
     use diesel_async::pooled_connection::deadpool::Pool;
 
-    use super::{Scopes, Server};
+    use super::{ProtectedResource, Scopes, Server};
 
     fn server(app_url: &str) -> Server {
+        with_resources(
+            app_url,
+            vec![ProtectedResource::new(super::RESOURCE_PATH, Scopes::new())],
+        )
+    }
+
+    fn with_resources(app_url: &str, resources: Vec<ProtectedResource>) -> Server {
         let config = crate::config::AppConfig::from_lookup(|name| match name {
             "ANUBIS_ENV" => Some("test".to_owned()),
             "APP_URL" => Some(app_url.to_owned()),
@@ -270,7 +428,7 @@ mod tests {
             "postgres://unused@127.0.0.1:9/unused",
         );
         let pool = Pool::builder(manager).build().expect("the pool builds");
-        Server::new(pool, &config, Scopes::new())
+        Server::with_resources(pool, &config, resources)
     }
 
     /// The backend redirects to the consent screen by path, so the starter's
@@ -330,13 +488,90 @@ mod tests {
     #[test]
     fn a_resource_matches_in_any_case_and_with_a_trailing_slash() {
         let server = server("https://app.example.com");
+        let named = |presented: &str| {
+            server
+                .requested_resource(Some(presented))
+                .map(|resource| resource.url.as_str())
+        };
 
-        assert!(server.is_resource("https://app.example.com/mcp"));
-        assert!(server.is_resource("HTTPS://APP.EXAMPLE.COM/mcp"));
-        assert!(server.is_resource("https://app.example.com/mcp/"));
-        assert!(!server.is_resource("https://app.example.com/MCP"));
-        assert!(!server.is_resource("https://evil.example/mcp"));
-        assert!(!server.is_resource("https://app.example.com/mcp#x"));
-        assert!(!server.is_resource("https://app.example.com"));
+        assert_eq!(
+            named("https://app.example.com/mcp"),
+            Some("https://app.example.com/mcp")
+        );
+        assert!(named("HTTPS://APP.EXAMPLE.COM/mcp").is_some());
+        assert!(named("https://app.example.com/mcp/").is_some());
+        assert!(named("https://app.example.com/MCP").is_none());
+        assert!(named("https://evil.example/mcp").is_none());
+        assert!(named("https://app.example.com/mcp#x").is_none());
+        assert!(named("https://app.example.com").is_none());
+    }
+
+    /// The operator endpoint beside the public one: each answers for its own
+    /// resource and scopes, and a request naming neither is the default's.
+    #[test]
+    fn a_second_resource_binds_and_describes_itself() {
+        let entrant = Scopes::new().scope("samples:read", "Browse samples");
+        let operator = Scopes::new().scope("console:read", "Read the console");
+        let server = with_resources(
+            "https://app.example.com",
+            vec![
+                ProtectedResource::new(super::RESOURCE_PATH, entrant.clone()),
+                ProtectedResource::new("/mcp/operator", operator.clone()),
+            ],
+        );
+
+        assert_eq!(server.resource(), "https://app.example.com/mcp");
+        assert_eq!(server.scopes(), &entrant);
+
+        let console = server.for_resource("/mcp/operator");
+        assert_eq!(console.resource(), "https://app.example.com/mcp/operator");
+        assert_eq!(console.resource_path(), "/mcp/operator");
+        assert_eq!(console.scopes(), &operator);
+        assert_eq!(
+            console.resource_metadata_url(),
+            "https://app.example.com/.well-known/oauth-protected-resource/mcp/operator",
+        );
+
+        let defaulted = |presented: Option<&str>| {
+            server
+                .requested_resource(presented)
+                .map(|resource| resource.url.clone())
+        };
+        assert_eq!(
+            defaulted(None).as_deref(),
+            Some("https://app.example.com/mcp")
+        );
+        assert_eq!(
+            defaulted(Some("")).as_deref(),
+            Some("https://app.example.com/mcp")
+        );
+        assert_eq!(
+            defaulted(Some("https://app.example.com/mcp/operator")).as_deref(),
+            Some("https://app.example.com/mcp/operator"),
+        );
+        assert!(
+            server
+                .stored_resource("https://app.example.com/mcp/retired")
+                .is_none(),
+            "a resource no longer declared is nobody's",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "declared twice")]
+    fn a_resource_is_declared_once() {
+        let _server = with_resources(
+            "https://app.example.com",
+            vec![
+                ProtectedResource::new("/mcp/operator", Scopes::new()),
+                ProtectedResource::new("/mcp/operator", Scopes::new()),
+            ],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no resource is declared")]
+    fn a_handle_for_an_undeclared_resource_is_a_bug() {
+        let _handle = server("https://app.example.com").for_resource("/mcp/operator");
     }
 }

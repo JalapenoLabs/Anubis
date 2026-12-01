@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use anubis::billing::PlanSet;
 use anubis::db::DbPool;
 use anubis::mail::TestOutbox;
+use anubis::oauth_server::ProtectedResource;
 use anubis::realtime::Channels;
 use anubis::roles::RoleSet;
 use axum::Router;
@@ -24,7 +25,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{TestDatabase, machines};
+use super::{TestDatabase, console, machines};
 
 /// The starter's role vocabulary, which is what tenancy bootstrapping needs.
 ///
@@ -70,6 +71,9 @@ pub struct Harness {
     pub outbox: TestOutbox,
     /// The realtime channels the router publishes to.
     pub channels: Channels,
+    /// The authorization server the router's OAuth and MCP routes share, for
+    /// a suite that calls its Rust API the way an application's handler does.
+    pub authorization: anubis::oauth_server::Server,
 }
 
 impl Debug for Harness {
@@ -128,8 +132,19 @@ impl Harness {
         let roles = RoleSet::from_yaml(ROLES_YML).expect("roles must parse");
         let (mailer, outbox) = anubis::mail::Mailer::test();
         let rate_limit = anubis::rate_limit::RateLimiter::new(&config.rate_limit);
-        let authorization =
-            anubis::oauth_server::Server::new(pool.clone(), &config, Self::scopes());
+        // Two endpoints, as an application with an operator console serves
+        // them: the public one, and the console's beside it with scopes of
+        // its own, whose tools run the console's routes as their caller.
+        let authorization = anubis::oauth_server::Server::with_resources(
+            pool.clone(),
+            &config,
+            [
+                ProtectedResource::new(anubis::oauth_server::RESOURCE_PATH, Self::scopes()),
+                ProtectedResource::new(console::PATH, console::scopes()),
+            ],
+        );
+        let console_routes =
+            console::router().layer(anubis::guard::layer(pool.clone(), roles.clone()));
 
         let router = Router::new()
             .nest(
@@ -165,6 +180,11 @@ impl Harness {
             .merge(anubis::auth::avatar_router(pool.clone()))
             .merge(anubis::oauth_server::router(&authorization, &rate_limit))
             .merge(anubis::mcp::router(&authorization, Self::tools(&roles)))
+            .merge(anubis::mcp::router(
+                &authorization.for_resource(console::PATH),
+                console::tools(console_routes.clone()),
+            ))
+            .merge(console_routes)
             .merge(machines::router(channels.clone()))
             .layer(anubis::guard::layer(pool.clone(), roles));
 
@@ -173,6 +193,7 @@ impl Harness {
             pool,
             outbox,
             channels,
+            authorization,
         }
     }
 
@@ -194,8 +215,10 @@ impl Harness {
     }
 
     /// The MCP tools these suites call: the framework's `whoami`, one that
-    /// needs a scope, so scope enforcement has something to refuse, and one
-    /// that reads a machine, so a connected client's reach is the person's.
+    /// needs a scope, so scope enforcement has something to refuse, one that
+    /// reads a machine, so a connected client's reach is the person's, one
+    /// that answers a link under an output schema, and one that breaks its
+    /// own schema, so the framework has something to hold to it.
     pub fn tools(roles: &RoleSet) -> anubis::mcp::Registry {
         anubis::mcp::Registry::new("Anubis test", "0.0.0")
             .tool(anubis::mcp::whoami())
@@ -216,6 +239,43 @@ impl Harness {
                 .requires("notes:write"),
             )
             .tool(machines::tool(roles.clone()))
+            .tool(
+                anubis::mcp::Tool::new(
+                    "share_note",
+                    "Answer a link a note can be downloaded from.",
+                    |_call: anubis::mcp::ToolCall| async move {
+                        let answer = anubis::mcp::Answer::structured(json!({ "expires_in": 300 }))
+                            .link(
+                                anubis::mcp::ResourceLink::new(
+                                    "https://storage.example.com/note.txt?signature=abc",
+                                    "note.txt",
+                                )
+                                .mime_type("text/plain")
+                                .description("The link lasts five minutes."),
+                            );
+                        Ok(answer)
+                    },
+                )
+                .read_only_hint(true)
+                .output_schema(json!({
+                    "type": "object",
+                    "properties": { "expires_in": { "type": "integer" } },
+                    "required": ["expires_in"],
+                }))
+                .requires("notes:read"),
+            )
+            .tool(
+                anubis::mcp::Tool::new(
+                    "misreport",
+                    "Answer something its own output schema refuses.",
+                    |_call: anubis::mcp::ToolCall| async move { Ok(json!({ "count": "many" })) },
+                )
+                .output_schema(json!({
+                    "type": "object",
+                    "properties": { "count": { "type": "integer" } },
+                    "required": ["count"],
+                })),
+            )
     }
 
     /// The application config these suites boot with.

@@ -19,13 +19,52 @@ let app = Router::new()
 
 Both routers merge at the root, because the discovery documents live at paths RFC 8414 and RFC 9728 fix. The starter does this in `connected_clients` in `main.rs`, and declares its scopes in `oauth_scopes` and its tools in `mcp_tools` in `lib.rs`. Nothing is configured through the environment: the issuer is `APP_URL`, so `APP_URL` must be the origin people and programs reach the application at, with no path.
 
+### More than one endpoint
+
+An application that serves a second MCP endpoint to a different audience, an operator console beside the public endpoint, declares each as a protected resource with scopes of its own:
+
+```rust
+let authorization = anubis::oauth_server::Server::with_resources(
+    pool.clone(),
+    &config,
+    [
+        anubis::oauth_server::ProtectedResource::new("/mcp", entrant_scopes),
+        anubis::oauth_server::ProtectedResource::new("/mcp/operator", operator_scopes),
+    ],
+);
+
+let app = Router::new()
+    .merge(anubis::oauth_server::router(&authorization, &rate_limit))
+    .merge(anubis::mcp::router(&authorization, entrant_tools))
+    .merge(anubis::mcp::router(&authorization.for_resource("/mcp/operator"), operator_tools));
+```
+
+`Server::new(pool, &config, scopes)` is exactly `with_resources` with the one resource `/mcp`, so an application with one endpoint changes nothing. Each resource is an RFC 9728 protected resource in full:
+
+- **Its own metadata**, at the well-known path RFC 9728 builds from its own path: `/.well-known/oauth-protected-resource/mcp/operator` names the resource `<APP_URL>/mcp/operator` and its scopes alone.
+- **Its own scopes on the consent screen.** A request names its resource, the scopes it asks for are parsed against that resource's, and the screen lists only those, so a person approving the public endpoint never reads the operator's scopes and the reverse. A scope one resource offers is `invalid_scope` on another.
+- **Its own tokens.** A grant is bound to the resource it was approved for (RFC 8707), and every token it issues carries that binding: a token for `/mcp` presented at `/mcp/operator` is refused exactly like an unknown one, which is the audience check the authorization specification requires.
+
+The first resource declared is the default: its metadata is also served at the root well-known path, and a client that names no `resource` is granted it. **Every endpoint lives at `/mcp` or beneath it**, and `ProtectedResource::new` panics otherwise, because `/mcp` is the reserved prefix and the path the starter's development proxy forwards, so holding every resource to it keeps both true without a second list. `Server::for_resource(path)` is the handle the MCP router and the `Bearer` extractor read their resource from.
+
+**Ending one endpoint's connections.** When a person's standing on one endpoint ends while the rest of their account stays, an operator demoted above all, the application ends only that endpoint's connections, in the transaction that changes the standing:
+
+```rust
+authorization
+    .for_resource("/mcp/operator")
+    .revoke_grants(transaction, &context.by(&operator.user), demoted.id)
+    .await?;
+```
+
+Every grant the person holds for that resource is revoked, so its tokens stop working on their next request, and each records `oauth.revoked` under the actor the application names. Their connection to `/mcp` is untouched. A temporary password or a completed reset still ends every connection on every endpoint.
+
 ## Routes
 
 | Route | Who calls it | Effect |
 |---|---|---|
 | `GET /.well-known/oauth-authorization-server` | the program | Authorization Server Metadata (RFC 8414) |
-| `GET /.well-known/oauth-protected-resource/mcp` | the program | Protected Resource Metadata (RFC 9728), at the path MCP clients try first |
-| `GET /.well-known/oauth-protected-resource` | the program | The same document, at the root path clients fall back to |
+| `GET /.well-known/oauth-protected-resource/mcp` | the program | Protected Resource Metadata (RFC 9728), at the path MCP clients try first; one per declared resource, at the path built from its own |
+| `GET /.well-known/oauth-protected-resource` | the program | The default resource's document, at the root path clients fall back to |
 | `POST /oauth/register` | the program | Dynamic Client Registration (RFC 7591), bounded |
 | `GET /oauth/authorize` | the browser | Validate the request, store it, open the consent screen |
 | `POST /oauth/device_authorization` | the program | Start the device flow: a device code and a user code (RFC 8628) |
@@ -44,7 +83,7 @@ Both routers merge at the root, because the discovery documents live at paths RF
 1. The program calls `/mcp` without a token and reads the `401`'s `WWW-Authenticate: Bearer resource_metadata="<APP_URL>/.well-known/oauth-protected-resource/mcp", scope="..."`.
 2. It reads the Protected Resource Metadata, then the Authorization Server Metadata it names.
 3. It identifies itself: by the URL of its Client ID Metadata Document when the server supports one, which this one does, or by registering.
-4. It sends the person's browser to `/oauth/authorize` with an `S256` code challenge, its `state`, the scopes, and `resource=<APP_URL>/mcp`.
+4. It sends the person's browser to `/oauth/authorize` with an `S256` code challenge, its `state`, the scopes, and `resource=<APP_URL>/mcp` (or the endpoint it was given, such as `/mcp/operator`).
 5. The server validates everything, stores the request, and redirects to the SPA's consent screen at `/consent?request=<id>`. The SPA signs the person in first if it has to and comes back.
 6. The person approves or denies. Approving creates a **grant** and a single-use code, and the browser goes to the program's redirect URI with `code`, `state`, and `iss`.
 7. The program exchanges the code with its PKCE verifier for an access token and a refresh token.
@@ -134,13 +173,15 @@ A redirect URI registers when it is `https`, or `http` on a loopback host (`loca
 
 ## Errors before and after the redirect URI is trusted
 
-Until the client and its redirect URI check out, nothing is sent to that URI, because sending a browser to an unverified address is an open redirect. Those failures land on the consent screen as `/consent?error=<code>`: `invalid_client`, `invalid_redirect_uri`, `invalid_request`, or `server_error`. After that, failures go back to the client as `error=<code>` with its `state` and this server's `iss`: `unauthorized_client` (a client that did not declare `authorization_code`), `unsupported_response_type`, `invalid_request` (a missing or non-`S256` challenge, or an oversized `state`), `invalid_scope`, `invalid_target` (a `resource` that is not this server's), `access_denied`, or `server_error`.
+Until the client and its redirect URI check out, nothing is sent to that URI, because sending a browser to an unverified address is an open redirect. Those failures land on the consent screen as `/consent?error=<code>`: `invalid_client`, `invalid_redirect_uri`, `invalid_request`, or `server_error`. After that, failures go back to the client as `error=<code>` with its `state` and this server's `iss`: `unauthorized_client` (a client that did not declare `authorization_code`), `unsupported_response_type`, `invalid_request` (a missing or non-`S256` challenge, or an oversized `state`), `invalid_scope`, `invalid_target` (a `resource` that is not one this server protects), `access_denied`, or `server_error`.
 
 The device authorization endpoint answers in the token endpoint's JSON shape instead, as RFC 8628 has it: `invalid_request`, `invalid_client` (`401`, an unknown client or a document that failed its checks), `unauthorized_client`, `invalid_scope`, `invalid_target`, `temporarily_unavailable` (`503`, at the ceiling of waiting device codes), or `server_error`. A parameter sent with no value counts as not sent.
 
 ## Scopes
 
 The application declares them, in Rust, with `Scopes::new().scope(name, description)`. The framework hardcodes none. A scope's name is what a token carries and the description is what the consent screen shows. `offline_access` is refused as a name: the MCP specification keeps it out of what a server advertises, and a refresh token is issued on every grant anyway.
+
+Scopes belong to a resource: `Server::new` takes the one endpoint's, and each `ProtectedResource` carries its own. A request's scopes are parsed against the resource it names, and a grant's are described on the consent screen and the connected-apps list by the resource it is bound to, so a name two resources both declare reads as the one this grant is for.
 
 A request that names no scope gets a grant for none. Such a token still proves who the person is, which is all the framework's `whoami` tool needs.
 
@@ -159,7 +200,9 @@ A **grant** is one person's consent for one client, and every token descends fro
 | Access token | 1 hour | SHA-256, with its scopes |
 | Refresh token | 30 days, renewed by every rotation | SHA-256 |
 
-Tokens are opaque and looked up on every request, so revocation is immediate. Every token is bound to the resource `<APP_URL>/mcp` (RFC 8707); a token for any other resource is refused exactly like an unknown one, which is the audience check the specification requires. A client that omits `resource` gets the one resource there is; one that names another is refused with `invalid_target`. The comparison parses the URL first, so an uppercase scheme or host and a trailing slash still match.
+Tokens are opaque and looked up on every request, so revocation is immediate. Every token is bound to the resource its grant was approved for (RFC 8707), `<APP_URL>/mcp` unless the application [declared more](#more-than-one-endpoint); a token for any other resource is refused exactly like an unknown one, which is the audience check the specification requires. A client that omits `resource` gets the default resource; one that names a resource this server does not protect is refused with `invalid_target`. The comparison parses the URL first, so an uppercase scheme or host and a trailing slash still match.
+
+At the token endpoint, a `resource` must also be the one the grant is bound to: a code or a refresh token approved for one resource is refused with `invalid_target` when the request names another, since a token for it would only be refused where the client meant to use it. That is checked before the code, refresh token, or device code is spent, so a client that named the wrong resource retries with the right one.
 
 ### Spending, and reuse
 
@@ -177,7 +220,7 @@ Expired rows are swept as a grant issues tokens, as requests are stored, and as 
 
 ## The resource side
 
-`Bearer` is to a connected client what `CurrentUser` is to a browser: an extractor yielding the same `User`, plus the token's scopes, the client's name and id, and the grant. A session cookie never satisfies it. A refusal answers `401` with the challenge above; `error="invalid_token"` is added when a token was presented and failed. `Bearer::require_scope` answers `403` with `error="insufficient_scope"` and the scope needed, the step-up challenge the specification describes, for a handler an application protects with it. The MCP endpoint is the one place the framework uses it; see [mcp.md](mcp.md) for how a tool's scope is enforced there.
+`Bearer` is to a connected client what `CurrentUser` is to a browser: an extractor yielding the same `User`, plus the token's scopes, the client's name and id, and the grant. A session cookie never satisfies it. It accepts a token for the resource the `Server` handle in the router's extensions protects, and the MCP router puts its own endpoint's handle there. A refusal answers `401` with the challenge above, naming that resource's metadata and scopes; `error="invalid_token"` is added when a token was presented and failed. `Bearer::require_scopes` answers `403` with `error="insufficient_scope"` and every scope the operation needs in one challenge, the step-up the specification describes, because naming them one at a time costs the person a consent screen each; `require_scope` is the same for one. The MCP endpoint answers a tool call lacking a scope this way; see [mcp.md](mcp.md).
 
 A live token whose account an operator gave a [temporary password](tenancy.md#temporary-passwords) answers `403` with the code `password_change_required`, the same refusal `CurrentUser` gives a session, and carries no challenge: the token is valid and signing in again would not help. The check runs after the token is resolved, so an unknown token still reads `401` and reveals nothing about any account. The consent routes take `CurrentUser`, so a flagged account cannot approve a new client either.
 
@@ -191,7 +234,7 @@ The consent screen is the application's SPA at `/consent`, the path `anubis::oau
 
 The code-entry page is the SPA at `/device`, the path `anubis::oauth_server::DEVICE_PATH` names and the starter's `UrlTree.deviceVerification` matches; it is the device flow's `verification_uri`. It takes a signed-in person, prefills the code from `?user_code=` (`USER_CODE_PARAM`) without submitting it, opens the consent screen for the request the code names (`verifyUserCode` in `@jalapenolabs/anubis`), counts a `429` down, and says how a decision went when the backend returns the browser with `?result=approved` or `denied` (`DEVICE_RESULT_PARAM`). A request that expired or was already answered says so in those words, whether it is read or decided, and an account on an operator's temporary password is told to choose its own and linked to the screen that does.
 
-Security settings list the connected apps with a revoke button. A grant is listed once its program exchanged the code for tokens: approving creates the grant first, and a program that never came back for its tokens never connected, through `useConnectedClients` in `@jalapenolabs/anubis`. Revoking ends the grant on the server first, so a row disappears only once its tokens have stopped working.
+Security settings list the connected apps with a revoke button. Each connection names the endpoint it reaches, as `resource: {url, path}`, so a screen can tell a connection to the public endpoint from one to the operator console without reading it off the scopes; `path` is null for a resource the application no longer declares. A grant is listed once its program exchanged the code for tokens: approving creates the grant first, and a program that never came back for its tokens never connected, through `useConnectedClients` in `@jalapenolabs/anubis`. Revoking ends the grant on the server first, so a row disappears only once its tokens have stopped working.
 
 ## Audit
 
@@ -207,7 +250,7 @@ Each is an account-level event in the owner's log: the actor is the person, the 
 
 ## Metadata, field by field
 
-Four fields decide how Claude and Codex register, and all four are present: `client_id_metadata_document_supported: true`, `token_endpoint_auth_methods_supported: ["none"]`, `code_challenge_methods_supported: ["S256"]` (a client refuses to proceed without it), and `authorization_response_iss_parameter_supported: true`, which the server backs by sending `iss` on every authorization response, errors included. A device client looks for `device_authorization_endpoint` and for `urn:ietf:params:oauth:grant-type:device_code` among `grant_types_supported` (RFC 8628 section 4), and both are present. `scopes_supported` is the application's declared scopes in both documents. The Protected Resource Metadata's `resource` is exactly `<APP_URL>/mcp`, which Claude requires to equal the URL a person typed.
+Four fields decide how Claude and Codex register, and all four are present: `client_id_metadata_document_supported: true`, `token_endpoint_auth_methods_supported: ["none"]`, `code_challenge_methods_supported: ["S256"]` (a client refuses to proceed without it), and `authorization_response_iss_parameter_supported: true`, which the server backs by sending `iss` on every authorization response, errors included. A device client looks for `device_authorization_endpoint` and for `urn:ietf:params:oauth:grant-type:device_code` among `grant_types_supported` (RFC 8628 section 4), and both are present. A Protected Resource Metadata document's `scopes_supported` is that resource's declared scopes, and the Authorization Server Metadata's is every scope some resource offers, each named once in declaration order. A Protected Resource Metadata document's `resource` is exactly `<APP_URL>` plus the resource's path, `<APP_URL>/mcp` by default, which Claude requires to equal the URL a person typed.
 
 ## Why it is built here
 
@@ -215,7 +258,6 @@ No maintained Rust library implements an authorization server for this profile. 
 
 ## Roadmap
 
-- **A `403` step-up from the MCP endpoint.** A tool call lacking a scope is answered today as a tool error naming the scope. Answering it as an HTTP `403` with `insufficient_scope` means reading the JSON-RPC body before the protocol layer does.
 - **An operator view of registered clients**, to see and remove what registered itself.
 - **A periodic sweep** of expired requests, codes, and tokens across every grant, once recurring jobs exist (see [jobs.md](jobs.md#roadmap)). Today they are swept as each grant is used.
 - **`private_key_jwt` clients**, which the metadata-document draft allows and no target client uses yet.

@@ -40,6 +40,10 @@ getrandom = "0.4"
 # rides `digest` 0.11, the same generation as `sha1` and `sha2` below, so one
 # Mac type covers both hashes.
 hmac = "0.13"
+# Bounded body reads: the MCP endpoint reads a request's JSON-RPC body, up to
+# the transport's own ceiling, to answer a missing scope with a step-up
+# challenge before the protocol layer owns the response. Already in the tree
+# under axum, so naming it adds nothing.
 http-body-util = "0.1"
 # Decoders limited to formats browsers actually upload.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
@@ -95,8 +99,11 @@ reqwest = { version = "0.12", default-features = false, features = ["charset", "
 # stateless 2026-07-28 revision), and the Streamable HTTP transport as a tower
 # service. Defaults add the tool macros and base64 media helpers the framework
 # does not use; authorization is the framework's own, so its client-side
-# `auth` feature stays off too. See docs/mcp.md.
-rmcp = { version = "3.5.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
+# `auth` feature stays off too. Pinned exactly, because the SDK ships a minor
+# release most weeks and the framework answers the protocol on its behalf: an
+# application resolving a newer one would serve behavior nobody here tested.
+# See docs/mcp.md.
+rmcp = { version = "=3.12.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 # Version comparison for `anubis upgrade`, which orders releases and reads what
 # crates.io reports. Cargo's own semver implementation, and it pulls nothing in.
 semver = "1"

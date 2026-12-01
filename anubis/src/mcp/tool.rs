@@ -5,15 +5,22 @@ use std::fmt::{self, Debug, Formatter};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use axum::Router;
+use axum::http::Extensions;
+use rmcp::model::ToolAnnotations;
 use serde_json::{Map, Value, json};
 
 use crate::db::DbPool;
+use crate::mcp::Answer;
 use crate::oauth_server::Bearer;
 
 /// The longest tool name the MCP specification recommends.
 const MAX_TOOL_NAME_LENGTH: usize = 128;
 
 /// One call to a tool: who is calling, with what, and the database.
+///
+/// A tool may also run one of the application's own routes as the caller,
+/// through [`ToolCall::dispatch`]; see [`Registry::routes`].
 pub struct ToolCall {
     /// The person the connected client acts for, and what they granted it.
     pub caller: Bearer,
@@ -21,6 +28,12 @@ pub struct ToolCall {
     pub arguments: Map<String, Value>,
     /// The application's pool, so a tool reads and writes like a handler.
     pub pool: DbPool,
+    /// The routes [`ToolCall::dispatch`] runs, when the registry was given any.
+    pub(crate) routes: Option<Router>,
+    /// What a dispatched request carries from the call's own request: the
+    /// connected client, the request id, where the request came from, and the
+    /// session store.
+    pub(crate) carried: Extensions,
 }
 
 impl Debug for ToolCall {
@@ -85,11 +98,49 @@ impl From<diesel::result::Error> for ToolError {
     }
 }
 
-/// What a tool answers: a JSON value, or a failure the caller reads.
+/// What most tools answer: a JSON value, or a failure the caller reads.
+///
+/// A tool answering text or links answers `Result<Answer, ToolError>` instead;
+/// [`Tool::new`] takes either, since a JSON value is an [`Answer`] already.
 pub type ToolResult = Result<Value, ToolError>;
 
-type BoxedRun =
-    Arc<dyn Fn(ToolCall) -> Pin<Box<dyn Future<Output = ToolResult> + Send>> + Send + Sync>;
+type BoxedRun = Arc<
+    dyn Fn(ToolCall) -> Pin<Box<dyn Future<Output = Result<Answer, ToolError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A JSON Schema, kept as the object the protocol advertises and compiled
+/// once for the checks the framework makes against it.
+#[derive(Clone)]
+pub(crate) struct Schema {
+    pub(crate) object: Map<String, Value>,
+    validator: Arc<jsonschema::Validator>,
+}
+
+impl Schema {
+    /// Compiles `schema`, which must be a JSON object, naming `role` (an
+    /// input or an output schema) in the panic when it is not.
+    fn compile(schema: Value, role: &str) -> Self {
+        let validator = jsonschema::validator_for(&schema)
+            .unwrap_or_else(|error| panic!("a tool's {role} schema does not compile: {error}"));
+        match schema {
+            Value::Object(object) => Self {
+                object,
+                validator: Arc::new(validator),
+            },
+            other => panic!("a tool's {role} schema must be a JSON object, got {other}"),
+        }
+    }
+
+    /// The first way `value` fails the schema, in words a model can act on.
+    fn first_violation(&self, value: &Value) -> Option<String> {
+        self.validator
+            .iter_errors(value)
+            .next()
+            .map(|violation| format!("at {}: {violation}", violation.instance_path()))
+    }
+}
 
 /// One tool a connected client may call.
 ///
@@ -104,13 +155,35 @@ type BoxedRun =
 /// )
 /// .requires("samples:read");
 /// ```
+///
+/// # Hints
+///
+/// A client decides what to run without asking the person partly from four
+/// hints, which default to the specification's cautious reading when a tool
+/// leaves them unset: not read-only, destructive, not idempotent, and
+/// reaching beyond this deployment. They are hints, and a client trusts them
+/// only as far as it trusts this server, so they never stand in for the
+/// tool's own authorization.
+///
+/// ```ignore
+/// let list_samples = anubis::mcp::Tool::new("list_samples", "List the samples.", run)
+///     .title("List samples")
+///     .read_only_hint(true)
+///     .open_world_hint(false)
+///     .output_schema(json!({
+///         "type": "object",
+///         "properties": { "samples": { "type": "array" } },
+///         "required": ["samples"],
+///     }));
+/// ```
 #[derive(Clone)]
 pub struct Tool {
     pub(crate) name: String,
     pub(crate) description: String,
-    pub(crate) input_schema: Map<String, Value>,
-    /// The input schema, compiled once at registration.
-    validator: Arc<jsonschema::Validator>,
+    title: Option<String>,
+    input: Schema,
+    output: Option<Schema>,
+    annotations: ToolAnnotations,
     pub(crate) scopes: Vec<String>,
     pub(crate) run: BoxedRun,
 }
@@ -134,14 +207,15 @@ impl Tool {
     /// recommends and clients rely on. A bad name is a mistake in the
     /// application's own source, caught the first time it boots.
     #[must_use]
-    pub fn new<Run, Answer>(
+    pub fn new<Run, Running, Output>(
         name: impl Into<String>,
         description: impl Into<String>,
         run: Run,
     ) -> Self
     where
-        Run: Fn(ToolCall) -> Answer + Send + Sync + 'static,
-        Answer: Future<Output = ToolResult> + Send + 'static,
+        Run: Fn(ToolCall) -> Running + Send + Sync + 'static,
+        Running: Future<Output = Result<Output, ToolError>> + Send + 'static,
+        Output: Into<Answer> + 'static,
     {
         let name = name.into();
         assert!(
@@ -155,14 +229,18 @@ impl Tool {
 
         // What the specification recommends for a tool without parameters.
         let no_arguments = json!({ "type": "object", "additionalProperties": false });
-        let (input_schema, validator) = compile(no_arguments);
         Self {
             name,
             description: description.into(),
-            input_schema,
-            validator,
+            title: None,
+            input: Schema::compile(no_arguments, "input"),
+            output: None,
+            annotations: ToolAnnotations::new(),
             scopes: Vec::new(),
-            run: Arc::new(move |call| Box::pin(run(call))),
+            run: Arc::new(move |call| {
+                let running = run(call);
+                Box::pin(async move { running.await.map(Into::into) })
+            }),
         }
     }
 
@@ -177,7 +255,63 @@ impl Tool {
     /// requires of an input schema, or is not a schema at all.
     #[must_use]
     pub fn input_schema(mut self, schema: Value) -> Self {
-        (self.input_schema, self.validator) = compile(schema);
+        self.input = Schema::compile(schema, "input");
+        self
+    }
+
+    /// Sets the JSON Schema the tool's structured content conforms to.
+    ///
+    /// Advertised as the tool's `outputSchema`, so an agent can rely on the
+    /// shape of the answer. The framework holds the tool to it: an answer
+    /// with no structured content, or with content the schema refuses, is a
+    /// bug in the tool, logged with the violation and answered to the caller
+    /// as [`ToolError::internal`], because the specification says a server
+    /// MUST answer what its schema promises.
+    ///
+    /// # Panics
+    /// Panics when `schema` is not a JSON object, or is not a schema at all.
+    #[must_use]
+    pub fn output_schema(mut self, schema: Value) -> Self {
+        self.output = Some(Schema::compile(schema, "output"));
+        self
+    }
+
+    /// Sets the name a person reads for the tool, beside its program name.
+    #[must_use]
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Hints whether the tool leaves everything as it found it.
+    #[must_use]
+    pub fn read_only_hint(mut self, read_only: bool) -> Self {
+        self.annotations = self.annotations.read_only(read_only);
+        self
+    }
+
+    /// Hints whether the tool may destroy or overwrite, rather than only add.
+    ///
+    /// Meaningful only for a tool that is not read-only.
+    #[must_use]
+    pub fn destructive_hint(mut self, destructive: bool) -> Self {
+        self.annotations = self.annotations.destructive(destructive);
+        self
+    }
+
+    /// Hints whether calling the tool again with the same arguments changes
+    /// nothing more.
+    #[must_use]
+    pub fn idempotent_hint(mut self, idempotent: bool) -> Self {
+        self.annotations = self.annotations.idempotent(idempotent);
+        self
+    }
+
+    /// Hints whether the tool reaches beyond this deployment, to the web or
+    /// another service, rather than only into its own records.
+    #[must_use]
+    pub fn open_world_hint(mut self, open_world: bool) -> Self {
+        self.annotations = self.annotations.open_world(open_world);
         self
     }
 
@@ -185,13 +319,53 @@ impl Tool {
     /// violation in words the caller's model can correct itself from.
     pub(crate) fn check_arguments(&self, arguments: &Map<String, Value>) -> Result<(), String> {
         let arguments = Value::Object(arguments.clone());
-        match self.validator.iter_errors(&arguments).next() {
+        match self.input.first_violation(&arguments) {
             None => Ok(()),
             Some(violation) => Err(format!(
-                "The arguments do not match the tool's input schema at {}: {violation}",
-                violation.instance_path(),
+                "The arguments do not match the tool's input schema {violation}"
             )),
         }
+    }
+
+    /// Checks an answer against the output schema, when the tool declared one,
+    /// answering what is wrong with it for the log.
+    pub(crate) fn check_answer(&self, answer: &Answer) -> Result<(), String> {
+        let Some(output) = &self.output else {
+            return Ok(());
+        };
+        let Some(structured) = answer.structured_content() else {
+            return Err("it declares an output schema and answered no structured content".into());
+        };
+        match output.first_violation(structured) {
+            None => Ok(()),
+            Some(violation) => Err(format!(
+                "its structured content fails its output schema {violation}"
+            )),
+        }
+    }
+
+    /// Whether `caller` holds every scope this tool requires.
+    pub(crate) fn is_granted_to(&self, caller: &Bearer) -> bool {
+        self.scopes.iter().all(|scope| caller.has_scope(scope))
+    }
+
+    /// The protocol's description of this tool.
+    pub(crate) fn definition(&self) -> rmcp::model::Tool {
+        let mut definition = rmcp::model::Tool::new(
+            self.name.clone(),
+            self.description.clone(),
+            Arc::new(self.input.object.clone()),
+        );
+        if let Some(title) = &self.title {
+            definition = definition.with_title(title.clone());
+        }
+        if let Some(output) = &self.output {
+            definition = definition.with_raw_output_schema(Arc::new(output.object.clone()));
+        }
+        if self.annotations != ToolAnnotations::new() {
+            definition = definition.with_annotations(self.annotations.clone());
+        }
+        definition
     }
 
     /// Requires `scope` of the connection calling this tool.
@@ -202,16 +376,6 @@ impl Tool {
     pub fn requires(mut self, scope: impl Into<String>) -> Self {
         self.scopes.push(scope.into());
         self
-    }
-}
-
-/// Compiles an input schema, keeping the object form the protocol advertises.
-fn compile(schema: Value) -> (Map<String, Value>, Arc<jsonschema::Validator>) {
-    let validator = jsonschema::validator_for(&schema)
-        .unwrap_or_else(|error| panic!("a tool's input schema does not compile: {error}"));
-    match schema {
-        Value::Object(object) => (object, Arc::new(validator)),
-        other => panic!("a tool's input schema must be a JSON object, got {other}"),
     }
 }
 
@@ -228,6 +392,7 @@ pub struct Registry {
     pub(crate) version: String,
     pub(crate) instructions: Option<String>,
     pub(crate) tools: Vec<Tool>,
+    pub(crate) routes: Option<Router>,
 }
 
 impl Registry {
@@ -239,6 +404,7 @@ impl Registry {
             version: version.into(),
             instructions: None,
             tools: Vec::new(),
+            routes: None,
         }
     }
 
@@ -264,6 +430,22 @@ impl Registry {
         self
     }
 
+    /// Hands the tools the application's own routes, to run as their caller.
+    ///
+    /// [`ToolCall::dispatch`] sends a request through `routes` as the person
+    /// the connected client acts for, so a tool can do what an existing
+    /// route does under that route's own guards, rather than with a second
+    /// copy of its rules. Pass exactly the routes the tools should reach, with
+    /// the layers they need (`anubis::guard::layer` above all): an operator
+    /// endpoint hands over the operator routes, and nothing hands over the
+    /// account or OAuth routes, which would let a tool approve a client or
+    /// change what the person signs in with.
+    #[must_use]
+    pub fn routes(mut self, routes: Router) -> Self {
+        self.routes = Some(routes);
+        self
+    }
+
     pub(crate) fn find(&self, name: &str) -> Option<&Tool> {
         self.tools.iter().find(|tool| tool.name == name)
     }
@@ -283,6 +465,7 @@ mod tests {
     use serde_json::json;
 
     use super::{Registry, Tool};
+    use crate::mcp::Answer;
 
     fn noop(name: &str) -> Tool {
         Tool::new(name, "Does nothing.", |_call| async { Ok(json!({})) })
@@ -292,8 +475,69 @@ mod tests {
     fn a_tool_starts_with_an_argumentless_schema() {
         let tool = noop("noop");
 
-        assert_eq!(tool.input_schema["type"], "object");
-        assert_eq!(tool.input_schema["additionalProperties"], false);
+        assert_eq!(tool.input.object["type"], "object");
+        assert_eq!(tool.input.object["additionalProperties"], false);
+    }
+
+    #[test]
+    fn a_definition_carries_the_title_the_hints_and_the_output_schema() {
+        let bare = serde_json::to_value(noop("bare").definition()).expect("a tool serializes");
+        assert!(bare.get("annotations").is_none(), "{bare}");
+        assert!(bare.get("outputSchema").is_none(), "{bare}");
+
+        let described = noop("list_samples")
+            .title("List samples")
+            .read_only_hint(true)
+            .destructive_hint(false)
+            .idempotent_hint(true)
+            .open_world_hint(false)
+            .output_schema(json!({ "type": "array", "items": { "type": "string" } }));
+        let rendered = serde_json::to_value(described.definition()).expect("a tool serializes");
+
+        assert_eq!(rendered["title"], "List samples");
+        assert_eq!(
+            rendered["annotations"],
+            json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            }),
+        );
+        assert_eq!(rendered["outputSchema"]["type"], "array");
+    }
+
+    #[test]
+    fn a_reply_is_held_to_the_output_schema() {
+        let tool = noop("count").output_schema(json!({
+            "type": "object",
+            "properties": { "count": { "type": "integer" } },
+            "required": ["count"],
+        }));
+
+        assert_eq!(
+            tool.check_answer(&Answer::structured(json!({ "count": 3 }))),
+            Ok(())
+        );
+        let wrong = tool
+            .check_answer(&Answer::structured(json!({ "count": "three" })))
+            .expect_err("a string is not an integer");
+        assert!(wrong.contains("/count"), "{wrong}");
+        assert!(
+            tool.check_answer(&Answer::text("three")).is_err(),
+            "a schema promises structured content",
+        );
+        assert_eq!(
+            noop("free").check_answer(&Answer::text("anything")),
+            Ok(()),
+            "a tool without a schema answers what it likes",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "output schema must be a JSON object")]
+    fn an_output_schema_must_be_an_object() {
+        let _tool = noop("noop").output_schema(json!(true));
     }
 
     #[test]

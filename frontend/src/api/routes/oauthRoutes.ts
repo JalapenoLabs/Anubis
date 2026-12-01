@@ -4,6 +4,7 @@ import type {
   AuthorizationDelivery,
   AuthorizationRequest,
   ConnectedClient,
+  ConnectionResource,
   OauthClient,
   OauthScope,
 } from '../types'
@@ -32,6 +33,7 @@ type WireAuthorizationRequest = {
 type WireConnection = {
   id: string
   client: WireClient
+  resource: ConnectionResource
   scopes: OauthScope[]
   created_at: string
   last_used_at: string
@@ -121,6 +123,7 @@ export function createOauthRoutes(client: KyInstance) {
     return response.connections.map((connection) => ({
       id: connection.id,
       client: toClient(connection.client),
+      resource: connection.resource,
       scopes: connection.scopes,
       createdAt: connection.created_at,
       lastUsedAt: connection.last_used_at,

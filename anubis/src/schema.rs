@@ -506,6 +506,7 @@ diesel::table! {
         ip_address -> Nullable<Text>,
         user_agent -> Nullable<Text>,
         reported_location -> Nullable<Text>,
+        connected_client -> Nullable<Text>,
     }
 }
 

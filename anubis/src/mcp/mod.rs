@@ -1,12 +1,15 @@
 //! A Model Context Protocol endpoint the application fills with tools.
 //!
-//! [`router`] serves Streamable HTTP at `/mcp`, the resource
-//! [`crate::oauth_server`] issues tokens for. Every request must carry a
-//! bearer token from that server: a request without one is answered `401`
-//! with the `WWW-Authenticate` challenge that sends a client to discover the
-//! authorization server, sign the person in, and come back. A tool therefore
-//! always runs as a person, through [`ToolCall::caller`], and never as an
-//! anonymous caller; a session cookie does not authenticate here.
+//! [`router`] serves Streamable HTTP at the path of the resource a
+//! [`crate::oauth_server::Server`] handle protects: `/mcp` for the handle
+//! [`Server::new`] returns, and any further endpoint an application declared,
+//! such as `/mcp/operator`, through [`Server::for_resource`]. Every request
+//! must carry a bearer token issued for that endpoint: a request without one
+//! is answered `401` with the `WWW-Authenticate` challenge that sends a client
+//! to discover the authorization server, sign the person in, and come back,
+//! and a token issued for another endpoint is refused the same way. A tool
+//! therefore always runs as a person, through [`ToolCall::caller`], and never
+//! as an anonymous caller; a session cookie does not authenticate here.
 //!
 //! The application supplies the tools in a [`Registry`]; the framework ships
 //! [`whoami`], which needs no scope and answers who the connection acts for.
@@ -20,6 +23,12 @@
 //!     .merge(anubis::mcp::router(&server, tools));
 //! ```
 //!
+//! A second endpoint is a second registry, on the handle for its resource:
+//!
+//! ```ignore
+//! .merge(anubis::mcp::router(&server.for_resource("/mcp/operator"), operator_tools))
+//! ```
+//!
 //! # The protocol layer
 //!
 //! JSON-RPC, both protocol eras, and the transport are `rmcp`'s, the official
@@ -30,20 +39,35 @@
 //! any request. Host and Origin are checked against `APP_URL`, which is the
 //! DNS-rebinding defense the transport specification requires.
 //!
-//! Arguments are validated against a tool's input schema before it runs, by
-//! the framework: `rmcp` advertises a schema without enforcing it. A
-//! connection lacking a scope a tool requires gets a tool error naming the
-//! scope, and the tool never runs; answering it as an HTTP `403` step-up
-//! challenge instead is on the roadmap in `docs/mcp.md`.
+//! # What the framework enforces
+//!
+//! - **Scopes, as the authorization specification describes.** `tools/list`
+//!   answers the tools the connection's scopes allow, which the specification
+//!   permits because a token is per-request input. A call to a tool whose
+//!   scopes the token lacks is answered `403` with an `insufficient_scope`
+//!   challenge naming every scope the tool needs, so a client can ask the
+//!   person for them and retry. That means reading the JSON-RPC body before
+//!   the protocol layer does, bounded by the transport's own ceiling.
+//! - **Arguments**, validated against a tool's input schema before it runs:
+//!   `rmcp` advertises a schema without enforcing it.
+//! - **Answers**, validated against a tool's output schema before they leave,
+//!   because the specification says a server MUST answer what it promised.
 
+mod answer;
+mod dispatch;
 mod tool;
 
 use std::sync::Arc;
 
-use axum::extract::Request;
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Router};
+use http_body_util::{BodyExt, LengthLimitError};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
@@ -52,32 +76,49 @@ use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
+use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
 use crate::db::DbPool;
-use crate::oauth_server::{Bearer, RESOURCE_PATH, Server};
+use crate::oauth_server::{Bearer, Server};
 
+#[doc(inline)]
+pub use answer::{Answer, ResourceLink};
 #[doc(inline)]
 pub use tool::{Registry, Tool, ToolCall, ToolError, ToolResult};
 
-/// Returns the MCP endpoint, to merge at the application's root.
+/// The largest request body the endpoint reads.
+///
+/// The transport's own default, stated here so both readers agree: the
+/// bearer layer reads a body to find a `tools/call` lacking a scope before
+/// the transport parses it again. A tool call's arguments are a model's
+/// output, and four mebibytes is far past any a tool should be sent.
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns the MCP endpoint of the resource `server` protects, to merge at the
+/// application's root.
+///
+/// `/mcp` for the handle [`Server::new`] returns; the handle
+/// [`Server::for_resource`] returns serves another declared endpoint, with the
+/// tools of its own registry, and accepts only tokens issued for it.
 ///
 /// # Panics
-/// Panics when a tool requires a scope the authorization server did not
-/// declare: no person could ever grant it, so the tool could never run, and
-/// that is a mistake in the application's own composition.
+/// Panics when a tool requires a scope the resource does not offer: no person
+/// could ever grant it there, so the tool could never run, and that is a
+/// mistake in the application's own composition.
 pub fn router(server: &Server, registry: Registry) -> Router {
     for scope in registry.required_scopes() {
         assert!(
             server.scopes().contains(scope),
-            "an MCP tool requires the scope {scope:?}, which the authorization server's \
-             Scopes do not declare",
+            "an MCP tool requires the scope {scope:?}, which the resource {} does not offer",
+            server.resource_path(),
         );
     }
 
+    let registry = Arc::new(registry);
     let handler = Handler {
-        registry: Arc::new(registry),
+        registry: Arc::clone(&registry),
         pool: server.pool().clone(),
     };
     let service = StreamableHttpService::new(
@@ -87,8 +128,8 @@ pub fn router(server: &Server, registry: Registry) -> Router {
     );
 
     Router::new()
-        .route_service(RESOURCE_PATH, service)
-        .layer(middleware::from_fn(require_bearer))
+        .route_service(server.resource_path(), service)
+        .layer(middleware::from_fn_with_state(registry, admit))
         .layer(Extension(server.clone()))
 }
 
@@ -122,12 +163,92 @@ fn transport_config(issuer: &str) -> StreamableHttpServerConfig {
         .with_json_response(true)
         .with_allowed_hosts(hosts)
         .with_allowed_origins(origins)
+        .with_max_request_body_bytes(MAX_REQUEST_BODY_BYTES)
 }
 
-/// Refuses a request without a live bearer token, before the protocol sees it.
-async fn require_bearer(bearer: Bearer, mut request: Request, next: Next) -> Response {
+/// Admits a request before the protocol sees it: a live bearer token for this
+/// endpoint, and every scope the tool it calls requires.
+///
+/// The token is the [`Bearer`] extractor's to check, which answers `401` for
+/// a missing, unknown, or foreign one. The scopes need the JSON-RPC message,
+/// so the body is read here, within the transport's own ceiling, and handed
+/// on unchanged. A message this layer cannot read as a tool call (malformed,
+/// another method, a tool nobody registered) passes through to the protocol
+/// layer, which answers it in the protocol's own terms; the handler checks
+/// the scopes again, so nothing reaches a tool by slipping past this read.
+async fn admit(
+    State(registry): State<Arc<Registry>>,
+    bearer: Bearer,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = match http_body_util::Limited::new(body, MAX_REQUEST_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) if error.downcast_ref::<LengthLimitError>().is_some() => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({
+                    "message": format!(
+                        "An MCP request may be at most {MAX_REQUEST_BODY_BYTES} bytes."
+                    ),
+                })),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            tracing::debug!(
+                error.message = %error,
+                "an MCP request's body could not be read: {{error.message}}",
+            );
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "message": "The request body could not be read." })),
+            )
+                .into_response();
+        }
+    };
+
+    let called = serde_json::from_slice::<Message>(&bytes)
+        .ok()
+        .filter(|message| message.method.as_deref() == Some("tools/call"))
+        .and_then(|message| message.params)
+        .and_then(|params| params.name);
+    if let Some(tool) = called.as_deref().and_then(|name| registry.find(name))
+        && let Err(challenge) = bearer.require_scopes(tool.scopes.iter().map(String::as_str))
+    {
+        return challenge.into_response();
+    }
+
+    let mut request = Request::from_parts(parts, Body::from(bytes));
     request.extensions_mut().insert(bearer);
     next.run(request).await
+}
+
+/// As much of a JSON-RPC message as [`admit`] reads: the method and, for a
+/// tool call, the tool's name. Everything else is the protocol layer's.
+#[derive(Deserialize)]
+struct Message {
+    method: Option<String>,
+    params: Option<MessageParams>,
+}
+
+#[derive(Deserialize)]
+struct MessageParams {
+    name: Option<String>,
+}
+
+/// The caller [`admit`] put on the request the transport handed the handler.
+///
+/// The bearer layer runs before every request reaches the protocol, so a
+/// request without one is a composition bug, logged where it is found.
+fn request_parts(context: &RequestContext<RoleServer>) -> Option<(&Parts, Bearer)> {
+    let parts = context.extensions.get::<Parts>()?;
+    let caller = parts.extensions.get::<Bearer>()?.clone();
+    Some((parts, caller))
 }
 
 /// The `rmcp` handler: the registry, answering the protocol's tool calls.
@@ -135,17 +256,6 @@ async fn require_bearer(bearer: Bearer, mut request: Request, next: Next) -> Res
 struct Handler {
     registry: Arc<Registry>,
     pool: DbPool,
-}
-
-impl Handler {
-    /// The protocol's description of one tool.
-    fn definition(tool: &Tool) -> rmcp::model::Tool {
-        rmcp::model::Tool::new(
-            tool.name.clone(),
-            tool.description.clone(),
-            Arc::new(tool.input_schema.clone()),
-        )
-    }
 }
 
 impl ServerHandler for Handler {
@@ -161,19 +271,36 @@ impl ServerHandler for Handler {
         }
     }
 
+    /// The tools the connection's scopes allow, in registration order.
+    ///
+    /// The specification lets the list vary by the authorization a request
+    /// presents, and a model plans better around tools it can call. A tool
+    /// left out is still answered with a step-up challenge if a client calls
+    /// it by name. The list goes out with the transport's default `private`
+    /// cache scope, which is what a list that differs per caller needs.
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let tools = self.registry.tools.iter().map(Self::definition).collect();
+        let Some((_parts, caller)) = request_parts(&context) else {
+            tracing::error!("an MCP tool listing arrived without a bearer caller");
+            return Err(ErrorData::internal_error("The caller is unknown.", None));
+        };
+        let tools = self
+            .registry
+            .tools
+            .iter()
+            .filter(|tool| tool.is_granted_to(&caller))
+            .map(Tool::definition)
+            .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
 
     /// Lets the transport read a tool's input schema, which it uses to check
     /// the 2026 revision's `Mcp-Param-*` headers against the body.
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        self.registry.find(name).map(Self::definition)
+        self.registry.find(name).map(Tool::definition)
     }
 
     async fn call_tool(
@@ -188,15 +315,7 @@ impl ServerHandler for Handler {
             ));
         };
 
-        // The bearer middleware runs before every request reaches the
-        // protocol, and the transport hands the request's parts to the
-        // handler, so a call without a caller is a composition bug.
-        let Some(caller) = context
-            .extensions
-            .get::<axum::http::request::Parts>()
-            .and_then(|parts| parts.extensions.get::<Bearer>())
-            .cloned()
-        else {
+        let Some((parts, caller)) = request_parts(&context) else {
             tracing::error!(
                 mcp.tool = %request.name,
                 "an MCP tool call arrived without a bearer caller: {{mcp.tool}}",
@@ -204,6 +323,10 @@ impl ServerHandler for Handler {
             return Err(ErrorData::internal_error("The caller is unknown.", None));
         };
 
+        // The bearer layer already answered a call lacking a scope with a
+        // step-up challenge; this is the backstop for a message it could not
+        // read as one, and a tool error rather than a protocol error, so the
+        // caller's model reads which scope it needs.
         if let Some(missing) = tool.scopes.iter().find(|scope| !caller.has_scope(scope)) {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                 ContentBlock::text(format!(
@@ -226,15 +349,31 @@ impl ServerHandler for Handler {
         }
 
         let call = ToolCall {
+            carried: dispatch::carried(parts, &caller),
             caller,
             arguments,
             pool: self.pool.clone(),
+            routes: self.registry.routes.clone(),
         };
-        let result = match (tool.run)(call).await {
-            Ok(value) => CallToolResult::structured(value),
-            Err(error) => CallToolResult::error(vec![ContentBlock::text(error.message())]),
+        let answer = match (tool.run)(call).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(error.message()),
+                ])));
+            }
         };
-        Ok(CallToolResponse::Complete(result))
+        if let Err(broken) = tool.check_answer(&answer) {
+            tracing::error!(
+                mcp.tool = %tool.name,
+                mcp.violation = %broken,
+                "the MCP tool {{mcp.tool}} broke its output schema: {{mcp.violation}}",
+            );
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text(ToolError::internal().message()),
+            ])));
+        }
+        Ok(CallToolResponse::Complete(answer.into_result()))
     }
 }
 

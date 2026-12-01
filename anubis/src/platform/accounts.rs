@@ -142,10 +142,11 @@ impl Accounts {
                 // Whoever holds a session for this account now may be the
                 // reason it needed rescuing, and so may a program somebody
                 // connected in its name. The sessions end last, below.
-                crate::oauth_server::revoke_every_grant(
+                crate::oauth_server::revoke_grants(
                     transaction,
                     &context.by(&operator.user),
                     user.id,
+                    None,
                 )
                 .await?;
 

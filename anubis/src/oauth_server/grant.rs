@@ -44,6 +44,8 @@ pub(crate) struct Grant {
     pub(crate) id: Uuid,
     pub(crate) user_id: Uuid,
     pub(crate) scopes: Vec<String>,
+    /// The resource every token of this grant is bound to (RFC 8707).
+    pub(crate) resource: String,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) last_used_at: DateTime<Utc>,
 }
@@ -304,30 +306,37 @@ async fn record_as(
     Ok(())
 }
 
-/// Ends every live grant `user_id` holds, recording each as revoked.
+/// Ends the live grants `user_id` holds, recording each as revoked: every one,
+/// or only those bound to `resource` when it names one.
 ///
 /// Called inside the transaction that replaces an account's password when the
 /// old credentials may be in the wrong hands: an operator's temporary password
 /// and a completed password reset. A connected client is a credential like a
 /// session, so it goes with the sessions; a voluntary password change keeps
-/// both, because the person proved they hold the old password. Each grant
-/// records [`audit::OAUTH_REVOKED`] under `attributed`, the actor the caller
-/// names, and the request id ties it to the credential event beside it.
+/// both, because the person proved they hold the old password. And called
+/// through [`super::Server::revoke_grants`], for one resource, when the
+/// person's standing on that endpoint ends while the rest of their account
+/// stays. Each grant records [`audit::OAUTH_REVOKED`] under `attributed`, the
+/// actor the caller names, and the request id ties it to the event beside it.
 ///
 /// # Errors
 /// Returns the database's error; the caller's transaction rolls back with it.
-pub(crate) async fn revoke_every_grant(
+pub(crate) async fn revoke_grants(
     connection: &mut AsyncPgConnection,
     attributed: &audit::Context,
     user_id: Uuid,
+    resource: Option<&str>,
 ) -> QueryResult<usize> {
-    let live: Vec<(Grant, String)> = oauth_grants::table
+    let mut live = oauth_grants::table
         .inner_join(oauth_clients::table)
         .filter(oauth_grants::user_id.eq(user_id))
         .filter(oauth_grants::revoked_at.is_null())
         .select((Grant::as_select(), oauth_clients::name))
-        .load(connection)
-        .await?;
+        .into_boxed();
+    if let Some(resource) = resource {
+        live = live.filter(oauth_grants::resource.eq(resource));
+    }
+    let live: Vec<(Grant, String)> = live.load(connection).await?;
 
     let mut ended = 0;
     for (revoked, client_name) in &live {
