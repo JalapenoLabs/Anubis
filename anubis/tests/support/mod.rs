@@ -25,6 +25,7 @@
 pub mod console;
 mod database;
 mod harness;
+pub mod interaction;
 pub mod machines;
 pub mod oauth;
 mod passkey;

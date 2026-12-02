@@ -52,9 +52,23 @@
 //!   `rmcp` advertises a schema without enforcing it.
 //! - **Answers**, validated against a tool's output schema before they leave,
 //!   because the specification says a server MUST answer what it promised.
+//!
+//! # Beyond a call and its answer
+//!
+//! - **Asking the person** mid-call, through multi round-trip requests: a tool
+//!   answers [`InputRequests`] of [`Elicitation`]s and reads the answers on the
+//!   retry through [`ToolCall::elicited`].
+//! - **Tasks**, for work that outlasts a request, offered to a client that
+//!   declared the extension; see [`tasks`].
+//! - **Resources and skills**, read rather than called; see [`Resource`] and
+//!   [`Skill`].
 
 mod answer;
 mod dispatch;
+mod elicit;
+mod reply;
+mod resources;
+pub mod tasks;
 mod tool;
 
 use std::sync::Arc;
@@ -69,8 +83,11 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Router};
 use http_body_util::{BodyExt, LengthLimitError};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities,
+    ContentBlock, GetSkillRequestParams, GetSkillResult, GetTaskParams, GetTaskResult,
+    Implementation, ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    ServerCapabilities, ServerConfig, UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
@@ -80,13 +97,24 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
-use crate::db::DbPool;
+use crate::mcp::elicit::{Answers, Origin, StateRefusal};
+use crate::mcp::tool::Abilities;
 use crate::oauth_server::{Bearer, Server};
 
 #[doc(inline)]
 pub use answer::{Answer, ResourceLink};
 #[doc(inline)]
+pub use elicit::{Elicitation, ElicitationMode, Elicited, InputRequests};
+#[doc(inline)]
+pub use reply::Reply;
+#[doc(inline)]
+pub use resources::{Resource, Skill};
+#[doc(inline)]
 pub use tool::{Registry, Tool, ToolCall, ToolError, ToolResult};
+
+/// A connection checked out of the application's pool.
+type PooledConnection =
+    diesel_async::pooled_connection::deadpool::Object<diesel_async::AsyncPgConnection>;
 
 /// The largest request body the endpoint reads.
 ///
@@ -119,7 +147,7 @@ pub fn router(server: &Server, registry: Registry) -> Router {
     let registry = Arc::new(registry);
     let handler = Handler {
         registry: Arc::clone(&registry),
-        pool: server.pool().clone(),
+        server: server.clone(),
     };
     let service = StreamableHttpService::new(
         move || Ok(handler.clone()),
@@ -251,20 +279,83 @@ fn request_parts(context: &RequestContext<RoleServer>) -> Option<(&Parts, Bearer
     Some((parts, caller))
 }
 
-/// The `rmcp` handler: the registry, answering the protocol's tool calls.
+/// The `rmcp` handler: the registry, answering the protocol's requests.
 #[derive(Clone)]
 struct Handler {
     registry: Arc<Registry>,
-    pool: DbPool,
+    /// The handle the endpoint protects: the pool, and the key a retry's
+    /// state is sealed under.
+    server: Server,
+}
+
+/// What the client declared it can do on the request `context` carries.
+///
+/// Input requests and tasks are answers of the 2026-07-28 revision, which a
+/// client on an earlier one cannot read, so a request on an earlier revision
+/// declares neither whatever it says. An `elicitation` capability naming no
+/// mode is form mode alone, as the specification reads it for clients that
+/// predate URL mode. Tasks count only on an endpoint that `offers_tasks`.
+fn abilities(context: &RequestContext<RoleServer>, offers_tasks: bool) -> Abilities {
+    let modern = context
+        .protocol_version()
+        .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+    let declared: Option<ClientCapabilities> = context.client_capabilities();
+    let (Some(declared), true) = (declared, modern) else {
+        return Abilities::default();
+    };
+    let elicitation = declared.elicitation.as_ref();
+    let names_no_mode =
+        elicitation.is_some_and(|modes| modes.form.is_none() && modes.url.is_none());
+    Abilities {
+        form: elicitation.is_some_and(|modes| modes.form.is_some()) || names_no_mode,
+        url: elicitation.is_some_and(|modes| modes.url.is_some()),
+        // A task needs this endpoint to answer `tasks/get`, which it does only
+        // once its registry offered tasks; a client declaring the extension to
+        // an endpoint that never did gets results.
+        tasks: offers_tasks && declared.supports_tasks(),
+    }
+}
+
+/// The sentence a retry whose sealed state is refused reads.
+fn refused_state(refusal: &StateRefusal) -> ToolError {
+    match refusal {
+        StateRefusal::Expired => {
+            ToolError::new("The answer came too late. Call the tool again from the start.")
+        }
+        StateRefusal::Unreadable | StateRefusal::Elsewhere => ToolError::new(
+            "This retry does not belong to an earlier call of this tool with these arguments. \
+             Call the tool again from the start.",
+        ),
+    }
 }
 
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
-        let config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                self.registry.name.clone(),
-                self.registry.version.clone(),
-            ));
+        let mut capabilities = ServerCapabilities::builder().enable_tools().build();
+        let mut extensions = rmcp::model::ExtensionCapabilities::new();
+        if !self.registry.resources.is_empty() || !self.registry.skills.is_empty() {
+            capabilities.resources = Some(rmcp::model::ResourcesCapability::default());
+        }
+        if !self.registry.skills.is_empty() {
+            extensions.insert(
+                rmcp::model::SKILLS_EXTENSION_ID.to_owned(),
+                serde_json::Map::new(),
+            );
+        }
+        if self.registry.tasks {
+            extensions.insert(
+                rmcp::model::TASKS_EXTENSION_ID.to_owned(),
+                serde_json::Map::new(),
+            );
+        }
+        if !extensions.is_empty() {
+            capabilities.extensions = Some(extensions);
+        }
+
+        let config = ServerConfig::new(capabilities).with_server_info(Implementation::new(
+            self.registry.name.clone(),
+            self.registry.version.clone(),
+        ));
         match &self.registry.instructions {
             Some(instructions) => config.with_instructions(instructions.clone()),
             None => config,
@@ -348,33 +439,293 @@ impl ServerHandler for Handler {
             ])));
         }
 
+        // A retry brings the person's answers and the state the first call
+        // sealed, which it is held to before the tool sees either.
+        let origin = Origin {
+            grant: caller.grant_id,
+            tool: &tool.name,
+            arguments: &arguments,
+        };
+        let answers = match request.request_state.as_deref() {
+            None => Answers::default(),
+            Some(sealed) => match elicit::read_answers(
+                self.server.secret_key(),
+                &origin,
+                sealed,
+                request.input_responses.as_ref(),
+            ) {
+                Ok(answers) => answers,
+                Err(refusal) => {
+                    tracing::debug!(
+                        mcp.tool = %tool.name,
+                        mcp.refusal = ?refusal,
+                        "an MCP retry's state was refused: {{mcp.refusal}}",
+                    );
+                    return Ok(CallToolResponse::Complete(
+                        refused_state(&refusal).into_result(),
+                    ));
+                }
+            },
+        };
+
+        let abilities = abilities(&context, self.registry.tasks);
         let call = ToolCall {
             carried: dispatch::carried(parts, &caller),
             caller,
-            arguments,
-            pool: self.pool.clone(),
+            arguments: arguments.clone(),
+            pool: self.server.pool().clone(),
             routes: self.registry.routes.clone(),
+            tool: tool.name.clone(),
+            abilities,
+            answers,
         };
-        let answer = match (tool.run)(call).await {
-            Ok(answer) => answer,
-            Err(error) => {
-                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                    ContentBlock::text(error.message()),
-                ])));
+        Ok(match (tool.run)(call).await {
+            Ok(reply) => self.respond(tool, reply, &origin, abilities),
+            Err(error) => CallToolResponse::Complete(error.into_result()),
+        })
+    }
+
+    /// The resources the endpoint serves. Skill files are read through
+    /// `resources/read` but discovered through `skills/list`, so they are not
+    /// listed here.
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let resources = self
+            .registry
+            .resources
+            .iter()
+            .map(Resource::listing)
+            .collect();
+        Ok(ListResourcesResult::with_all_items(resources))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let contents = self
+            .registry
+            .resources
+            .iter()
+            .find(|resource| resource.uri() == request.uri)
+            .map(Resource::contents)
+            .or_else(|| {
+                self.registry
+                    .skills
+                    .iter()
+                    .find_map(|skill| skill.read(&request.uri))
+            });
+        match contents {
+            Some(contents) => Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
+                vec![contents],
+            ))),
+            None => Err(ErrorData::invalid_params(
+                format!("There is no resource at {}.", request.uri),
+                None,
+            )),
+        }
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, ErrorData> {
+        let skills = self.registry.skills.iter().map(Skill::entry).collect();
+        Ok(ListSkillsResult::with_all_items(skills))
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, ErrorData> {
+        self.registry
+            .skills
+            .iter()
+            .find(|skill| skill.uri() == request.uri)
+            .map(|skill| GetSkillResult::new(skill.entry()))
+            .ok_or_else(|| {
+                ErrorData::invalid_params(format!("There is no skill at {}.", request.uri), None)
+            })
+    }
+
+    /// A task of this connection's, with its result once it has one.
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        let caller = caller(&context)?;
+        let id = task_id(&request.task_id)?;
+        let mut connection = self.connection().await?;
+        let task = tasks::find(&mut connection, caller.grant_id, id)
+            .await
+            .map_err(|error| query_failed(&error))?
+            .ok_or_else(|| no_such_task(&request.task_id))?;
+
+        let result = task
+            .result
+            .as_ref()
+            .map(|stored| self.held_result(&task.tool, stored));
+        Ok(GetTaskResult::new(task.into_detailed(result)))
+    }
+
+    /// Records the client's wish to cancel; the job decides when it stops.
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let caller = caller(&context)?;
+        let id = task_id(&request.task_id)?;
+        let mut connection = self.connection().await?;
+        let exists = tasks::cancel(&mut connection, caller.grant_id, id)
+            .await
+            .map_err(|error| query_failed(&error))?;
+        if !exists {
+            return Err(no_such_task(&request.task_id));
+        }
+        Ok(())
+    }
+
+    /// Acknowledges answers to a task's input requests. A task here never
+    /// asks for input mid-flight, so there is nothing outstanding to answer,
+    /// and the extension says to ignore what nothing asked for.
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let caller = caller(&context)?;
+        let id = task_id(&request.task_id)?;
+        let mut connection = self.connection().await?;
+        tasks::find(&mut connection, caller.grant_id, id)
+            .await
+            .map_err(|error| query_failed(&error))?
+            .map(|_task| ())
+            .ok_or_else(|| no_such_task(&request.task_id))
+    }
+}
+
+impl Handler {
+    /// The protocol's answer to what a tool replied, or the generic refusal
+    /// when the reply is one this server must not send: an answer breaking
+    /// its output schema, an input request the client cannot show, or a task
+    /// for a client that did not declare tasks. Each is a bug in the tool,
+    /// logged here.
+    fn respond(
+        &self,
+        tool: &Tool,
+        reply: Reply,
+        origin: &Origin<'_>,
+        abilities: Abilities,
+    ) -> CallToolResponse {
+        let broken = match reply {
+            Reply::Answer(answer) => match tool.check_answer(&answer) {
+                Ok(()) => return CallToolResponse::Complete(answer.into_result()),
+                Err(broken) => format!("it broke its output schema: {broken}"),
+            },
+            Reply::InputRequired(requests) => {
+                let sealed = requests.into_result(self.server.secret_key(), origin, |mode| {
+                    abilities.allows(mode)
+                });
+                match sealed {
+                    Ok(result) => return CallToolResponse::InputRequired(result),
+                    Err(failure) => format!("its input request is not one to send: {failure}"),
+                }
+            }
+            Reply::Task(task) if abilities.tasks => {
+                return CallToolResponse::Task(task.into_result());
+            }
+            Reply::Task(_task) => {
+                "it answered a task to a client that did not declare tasks".to_owned()
             }
         };
-        if let Err(broken) = tool.check_answer(&answer) {
-            tracing::error!(
-                mcp.tool = %tool.name,
-                mcp.violation = %broken,
-                "the MCP tool {{mcp.tool}} broke its output schema: {{mcp.violation}}",
-            );
-            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                ContentBlock::text(ToolError::internal().message()),
-            ])));
-        }
-        Ok(CallToolResponse::Complete(answer.into_result()))
+        tracing::error!(
+            mcp.tool = %tool.name,
+            mcp.violation = %broken,
+            "the MCP tool {{mcp.tool}} answered what cannot be sent: {{mcp.violation}}",
+        );
+        CallToolResponse::Complete(ToolError::internal().into_result())
     }
+
+    async fn connection(&self) -> Result<PooledConnection, ErrorData> {
+        self.server.pool().get().await.map_err(|error| {
+            tracing::error!(
+                error.message = %error,
+                "the MCP endpoint could not reach the database: {{error.message}}",
+            );
+            ErrorData::internal_error(ToolError::internal().message().to_owned(), None)
+        })
+    }
+
+    /// The result a completed task of `tool` answers, held to the tool's
+    /// output schema here, where the registry is, since the job that completed
+    /// it had none.
+    fn held_result(
+        &self,
+        tool: &str,
+        stored: &serde_json::Value,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let checked = match serde_json::from_value::<CallToolResult>(stored.clone()) {
+            Err(error) => Err(format!("its stored result does not parse: {error}")),
+            Ok(result) if result.is_error == Some(true) => Ok(result),
+            Ok(result) => match self.registry.find(tool) {
+                None => Ok(result),
+                Some(registered) => registered
+                    .check_structured(result.structured_content.as_ref())
+                    .map(|()| result)
+                    .map_err(|broken| format!("it broke its output schema: {broken}")),
+            },
+        };
+        let result = checked.unwrap_or_else(|broken| {
+            tracing::error!(
+                mcp.tool = tool,
+                mcp.violation = %broken,
+                "a task of the MCP tool {{mcp.tool}} cannot be answered: {{mcp.violation}}",
+            );
+            ToolError::internal().into_result()
+        });
+        match serde_json::to_value(result) {
+            Ok(serde_json::Value::Object(object)) => object,
+            _ => serde_json::Map::new(),
+        }
+    }
+}
+
+/// The caller the bearer layer put on the request, for a request that is not
+/// a tool call.
+fn caller(context: &RequestContext<RoleServer>) -> Result<Bearer, ErrorData> {
+    request_parts(context)
+        .map(|(_parts, caller)| caller)
+        .ok_or_else(|| {
+            tracing::error!("an MCP request arrived without a bearer caller");
+            ErrorData::internal_error("The caller is unknown.", None)
+        })
+}
+
+/// The task id a request names, which this server always mints as a UUID.
+fn task_id(raw: &str) -> Result<uuid::Uuid, ErrorData> {
+    raw.parse().map_err(|_error| no_such_task(raw))
+}
+
+/// The refusal for a task that does not exist for this connection, which is
+/// every task of another connection's too.
+fn no_such_task(raw: &str) -> ErrorData {
+    ErrorData::invalid_params(format!("There is no task {raw}."), None)
+}
+
+fn query_failed(error: &diesel::result::Error) -> ErrorData {
+    tracing::error!(
+        error.message = %error,
+        "an MCP task query failed: {{error.message}}",
+    );
+    ErrorData::internal_error(ToolError::internal().message().to_owned(), None)
 }
 
 /// The framework's own tool: who this connection acts for.

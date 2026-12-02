@@ -77,6 +77,7 @@ use diesel::QueryResult;
 use diesel_async::AsyncPgConnection;
 use uuid::Uuid;
 
+use crate::auth::secret_box::SecretKey;
 use crate::config::{AppConfig, Environment};
 use crate::db::DbPool;
 use crate::rate_limit::{Budget, RateLimiter};
@@ -113,6 +114,9 @@ pub struct Server {
 
 struct Inner {
     pool: DbPool,
+    /// Seals what an MCP tool call carries to its retry; see
+    /// `crate::mcp::elicit`.
+    secret_key: SecretKey,
     issuer: String,
     /// In declaration order; the first is the default a request naming no
     /// resource is granted.
@@ -199,6 +203,7 @@ impl Server {
         Self {
             inner: Arc::new(Inner {
                 pool,
+                secret_key: config.secret_key.clone(),
                 issuer,
                 resources: declared,
                 documents: document::Fetcher::new(allow_loopback),
@@ -327,6 +332,10 @@ impl Server {
 
     pub(crate) fn pool(&self) -> &DbPool {
         &self.inner.pool
+    }
+
+    pub(crate) fn secret_key(&self) -> &SecretKey {
+        &self.inner.secret_key
     }
 
     pub(crate) fn documents(&self) -> &document::Fetcher {

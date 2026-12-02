@@ -180,5 +180,15 @@ pub fn tools(routes: Router) -> Registry {
             }))
             .requires(SCOPE_READ),
         )
+        .tool(Tool::new(
+            "probe_abilities",
+            "Say what this endpoint lets the calling client do.",
+            |call: ToolCall| async move {
+                Ok(json!({
+                    "tasks": call.supports_tasks(),
+                    "form": call.can_elicit(anubis::mcp::ElicitationMode::Form),
+                }))
+            },
+        ))
         .routes(routes)
 }
