@@ -722,6 +722,16 @@ fn an_application_without_a_frontend_scaffolds_its_backend() {
     let app = copy_starter("no-frontend");
     std::fs::remove_dir_all(app.join("frontend")).expect("the frontend is removable");
 
+    // A full-stack run names the flag rather than saying it found no application.
+    let refused = scaffold(&app, &["Invoice", "Team"]);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("has no frontend/")
+            && stderr(&refused).contains("--backend-only"),
+        "a full-stack run in an app with no frontend must name the flag: {}",
+        stderr(&refused),
+    );
+
     let model = scaffold(&app, &["Invoice", "Team", "--backend-only"]);
     assert!(
         model.status.success(),
@@ -739,6 +749,97 @@ fn an_application_without_a_frontend_scaffolds_its_backend() {
     let field = scaffold_field(&app, &["Invoice", "due_date:date_field", "--backend-only"]);
     assert!(field.status.success(), "{}", stderr(&field));
     assert!(read(&app.join("backend/src/invoices/model.rs")).contains("pub due_date:"));
+
+    std::fs::remove_dir_all(&app).expect("scratch directories are removable");
+}
+
+/// Full-stack and backend-only runs mix in one application, and a full-stack
+/// run that would import from, or insert into, pages a backend-only model never
+/// had stops before writing anything and names the flag.
+#[test]
+fn a_full_stack_run_refuses_what_a_backend_only_model_lacks() {
+    let app = copy_starter("mixed");
+
+    let project = scaffold(&app, &["Project", "Team", "name:text_field"]);
+    assert!(project.status.success(), "{}", stderr(&project));
+    let tag = scaffold(&app, &["Tag", "Team", "name:text_field", "--backend-only"]);
+    assert!(tag.status.success(), "{}", stderr(&tag));
+    let project_form = read(&app.join("frontend/src/components/ProjectForm.tsx"));
+
+    // A full-stack join's route module imports its target's, which Tag lacks.
+    let join = scaffold_join(
+        &app,
+        &[
+            "ProjectTag",
+            "project_id{class_name=Project}",
+            "tag_id{class_name=Tag}",
+        ],
+    );
+    assert!(!join.status.success());
+    assert!(
+        stderr(&join).contains("frontend/src/api/routes/tagRoutes.ts is missing")
+            && stderr(&join).contains("--backend-only"),
+        "a full-stack join to a backend-only target must refuse: {}",
+        stderr(&join),
+    );
+    assert!(!app.join("backend/src/project_tags").exists());
+
+    // Backend-only, the join goes through; a full-stack association over it
+    // would import the join's route module, so it refuses.
+    let join = scaffold_join(
+        &app,
+        &[
+            "ProjectTag",
+            "project_id{class_name=Project}",
+            "tag_id{class_name=Tag}",
+            "--backend-only",
+        ],
+    );
+    assert!(join.status.success(), "{}", stderr(&join));
+    let association = scaffold_field(&app, &["Project", "tag_ids:super_select{class_name=Tag}"]);
+    assert!(!association.status.success());
+    assert!(
+        stderr(&association).contains("projectTagRoutes.ts is missing"),
+        "a full-stack association over a backend-only join must refuse: {}",
+        stderr(&association),
+    );
+    assert_eq!(
+        read(&app.join("frontend/src/components/ProjectForm.tsx")),
+        project_form,
+        "the refused run must leave the form alone",
+    );
+
+    // A full-stack field on a backend-only model writes nothing at all.
+    let field = scaffold_field(&app, &["Tag", "color:text_field"]);
+    assert!(!field.status.success());
+    assert!(
+        stderr(&field).contains("Tag was scaffolded without its pages"),
+        "{}",
+        stderr(&field),
+    );
+    assert!(!read(&app.join("backend/src/tags/model.rs")).contains("pub color:"));
+
+    // A full-stack model nested under a backend-only parent has no page to
+    // attach to, and is told so rather than to scaffold the parent again.
+    let nested = scaffold(&app, &["Label", "Tag,Team", "name:text_field"]);
+    assert!(!nested.status.success());
+    assert!(
+        stderr(&nested).contains("frontend/src/pages/TagPage.tsx is missing")
+            && stderr(&nested).contains("--backend-only"),
+        "{}",
+        stderr(&nested),
+    );
+    assert!(!app.join("backend/src/labels").exists());
+
+    // A backend-only field names only the table its model's depth has.
+    let field = scaffold_field(&app, &["Project", "priority:text_field", "--backend-only"]);
+    assert!(field.status.success(), "{}", stderr(&field));
+    let printed = stdout(&field);
+    assert!(
+        printed.contains("frontend/src/pages/ProjectsPage.tsx"),
+        "{printed}"
+    );
+    assert!(!printed.contains("ProjectsSection.tsx"), "{printed}");
 
     std::fs::remove_dir_all(&app).expect("scratch directories are removable");
 }

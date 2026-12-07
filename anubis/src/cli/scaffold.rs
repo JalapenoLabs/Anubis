@@ -64,12 +64,35 @@ impl Slice {
     }
 
     /// The application root the run works in, found as this slice needs it.
+    ///
+    /// A full-stack run inside an application with no `frontend/` names the
+    /// flag that serves it, rather than saying it found no application.
     fn root(self) -> Result<PathBuf, String> {
         match self {
-            Self::FullStack => app_root(),
+            Self::FullStack => app_root().map_err(|reason| match backend_root() {
+                Ok(root) => format!(
+                    "{} has no frontend/, so there is nowhere to stamp pages; scaffold its \
+                     backend alone with `--backend-only`",
+                    root.display(),
+                ),
+                Err(_no_backend) => reason,
+            }),
             Self::BackendOnly => backend_root(),
         }
     }
+}
+
+/// The refusal a full-stack run earns on meeting a model with no pages.
+///
+/// A model scaffolded `--backend-only` has no route module, form, or pages, so
+/// a full-stack run that would import from them, or insert into them, stops
+/// before writing anything and says how to go on.
+fn missing_pages(model: &Names, missing: &str) -> String {
+    format!(
+        "{missing} is missing: {} was scaffolded without its pages (`--backend-only`). Run this \
+         with `--backend-only` too, or build its pages first.",
+        model.pascal(),
+    )
 }
 
 /// Runs `anubis scaffold model <Model> <ParentChain> [field:type ...]`.
@@ -411,6 +434,18 @@ fn update_frontend(
     if let Some(attachment) = scaffold.child_attachment()
         && !root.join(&attachment.page).is_file()
     {
+        let parent = scaffold
+            .ancestors()
+            .first()
+            .expect("a model with an attachment has a parent");
+        // A parent scaffolded backend-only exists without its page, and
+        // scaffolding it again would only say it already exists.
+        if root
+            .join(format!("backend/src/{}/model.rs", parent.snake_plural()))
+            .is_file()
+        {
+            return Err(missing_pages(parent, &attachment.page));
+        }
         return Err(format!(
             "{} is missing; scaffold the parent model before the models it owns, so there is a \
              show page for this one to attach to",
@@ -781,7 +816,15 @@ pub(crate) fn field(model: &str, argument: &str, slice: Slice) -> ExitCode {
     let parsed = match parsed.association() {
         None => parsed,
         Some(association) => match resolve_join(&root, &names, association.target()) {
-            Ok(join) => parsed.through(join),
+            Ok(join) => {
+                // The owner's form reads its options from the join's route
+                // module, which a backend-only join never wrote.
+                let module = format!("frontend/src/api/routes/{}Routes.ts", join.camel());
+                if slice == Slice::FullStack && !root.join(&module).is_file() {
+                    return fail(&missing_pages(&join, &module));
+                }
+                parsed.through(join)
+            }
             Err(reason) => return fail(&reason),
         },
     };
@@ -825,10 +868,8 @@ fn plan_field(
 ) -> Result<FieldPlan, String> {
     let module = names.snake_plural();
     let table = names.snake_plural();
-    if !root
-        .join(format!("backend/src/{module}/model.rs"))
-        .is_file()
-    {
+    let model_path = root.join(format!("backend/src/{module}/model.rs"));
+    if !model_path.is_file() {
         return Err(format!(
             "no model named `{}` in this application: backend/src/{module}/model.rs does not \
              exist. Generate the model first with `anubis scaffold model {} Team`.",
@@ -836,6 +877,20 @@ fn plan_field(
             names.pascal(),
         ));
     }
+    let locale = locale_file(names);
+
+    // A model scaffolded backend-only has neither its route module nor its
+    // locale file. A full-stack run on it would write the backend half and
+    // call the rest missing, so it stops first and names the flag.
+    let route_module = format!("frontend/src/api/routes/{}Routes.ts", names.camel());
+    if slice == Slice::FullStack
+        && !root.join(&route_module).is_file()
+        && !root.join(&locale).is_file()
+    {
+        return Err(missing_pages(names, &route_module));
+    }
+    // A team-owned model's table is its list page, a nested one's its section.
+    let is_team_owned = read(&model_path)?.contains("pub team_id: Uuid,");
 
     // A has-many-through adds no column to this model's table: its values are
     // rows in the join table, so the run writes no migration and touches no
@@ -854,7 +909,11 @@ fn plan_field(
     let mut left_out = Vec::new();
     for (relative, artifact) in model_artifacts(names) {
         if slice == Slice::BackendOnly && artifact.is_frontend() {
-            left_out.push(relative);
+            let is_list_page = relative.starts_with("frontend/src/pages/");
+            // Only the table this model's depth would have is left out.
+            if artifact != Artifact::Table || is_list_page == is_team_owned {
+                left_out.push(relative);
+            }
             continue;
         }
         let path = root.join(&relative);
@@ -866,7 +925,6 @@ fn plan_field(
         updated.push((PathBuf::from(relative), contents));
     }
 
-    let locale = locale_file(names);
     if slice == Slice::BackendOnly {
         left_out.push(locale);
     } else if root.join(&locale).is_file() {
@@ -1266,6 +1324,16 @@ fn plan_join(root: &Path, scaffold: &JoinScaffold, slice: Slice) -> Result<Plan,
             scaffold.owner().pascal(),
             scaffold.target().pascal(),
         ));
+    }
+
+    // The join's route module imports the target's own, which a backend-only
+    // target never wrote.
+    let target_module = format!(
+        "frontend/src/api/routes/{}Routes.ts",
+        scaffold.target().camel()
+    );
+    if slice == Slice::FullStack && !root.join(&target_module).is_file() {
+        return Err(missing_pages(scaffold.target(), &target_module));
     }
 
     let template = scaffold.template();

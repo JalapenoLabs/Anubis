@@ -146,6 +146,7 @@ restore_pages() {
       mv "$aside/$page" "starter/$page"
     fi
   done
+  rm -rf "${aside:?}"
 }
 trap restore_pages EXIT
 for page in $template_pages; do

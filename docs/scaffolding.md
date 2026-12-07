@@ -335,7 +335,7 @@ A full-stack scaffold stamps its pages from the starter's own, so an application
 - `scaffold field` edits the model, its routes, and its narrative, and leaves the route module, form, table, show page, and locale file alone.
 - `scaffold join` writes the join's backend and leaves out its route module.
 
-Every run prints what it left out, under `left out (--backend-only)`, beside what it wrote, so nobody mistakes a backend-only model for a finished slice; a join's next step names the association field with the same flag. The run takes no setting from the application: the flag is explicit on every command, and forgetting it fails safe, since the full-stack run stops before writing anything.
+Every run prints what it left out, under `left out (--backend-only)`, beside what it wrote, so nobody mistakes a backend-only model for a finished slice; a join's next step names the association field with the same flag. The run takes no setting from the application: the flag is explicit on every command, and forgetting it fails safe, since the full-stack run stops before writing anything. Full-stack and backend-only models can live in one application, and a full-stack run stops the same way, naming the flag, wherever it would reach pages a backend-only model never had: a join to it, an association field over a backend-only join, a field on it, or a model nested under it. In an application with no `frontend/` at all, a full-stack run says so and names the flag.
 
 The screens are then the application's own, reading the model's account routes or its `/api/v1` surface. The scaffold proof runs a backend-only domain with every template page moved aside ([Proving the generators](#proving-the-generators)).
 
