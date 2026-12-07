@@ -1,6 +1,10 @@
 // Copyright © 2026 Jalapeno Labs
 
-import type { PlatformCredential, PlatformCredentialCheck } from '@jalapenolabs/anubis'
+import type {
+  PlatformCredential,
+  PlatformCredentialCheck,
+  PlatformCredentialValue,
+} from '@jalapenolabs/anubis'
 
 // Core
 import { useState } from 'react'
@@ -39,7 +43,9 @@ export function CredentialsList(props: Props) {
   const credentials = usePlatformCredentials()
   const [ editing, setEditing ] = useState<Editing | null>(null)
   const [ verifying, setVerifying ] = useState<string | null>(null)
-  const [ lastChecks, setLastChecks ] = useState<Record<string, PlatformCredentialCheck>>({})
+  // Keyed by name; a check of a value since replaced or cleared is undefined,
+  // because it says nothing about what is stored now.
+  const [ lastChecks, setLastChecks ] = useState<Record<string, PlatformCredentialCheck | undefined>>({})
 
   if (credentials.isLoading) {
     return <Spinner />
@@ -85,6 +91,18 @@ export function CredentialsList(props: Props) {
     finally {
       setVerifying(null)
     }
+  }
+
+  async function onSave(name: string, value: PlatformCredentialValue) {
+    const change = await credentials.set(name, value)
+    setLastChecks((checks) => ({ ...checks, [name]: undefined }))
+    return change
+  }
+
+  async function onClear(name: string) {
+    const change = await credentials.clear(name)
+    setLastChecks((checks) => ({ ...checks, [name]: undefined }))
+    return change
   }
 
   return <>
@@ -136,7 +154,7 @@ export function CredentialsList(props: Props) {
     }
     <SetCredentialModal
       credential={editing?.kind === 'value' ? editing.credential : null}
-      onSave={credentials.set}
+      onSave={onSave}
       onClose={() => setEditing(null)}
     />
     <CredentialExpiryModal
@@ -146,7 +164,7 @@ export function CredentialsList(props: Props) {
     />
     <ClearCredentialModal
       credential={editing?.kind === 'clear' ? editing.credential : null}
-      onClear={credentials.clear}
+      onClear={onClear}
       onClose={() => setEditing(null)}
     />
   </>

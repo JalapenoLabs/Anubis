@@ -191,9 +191,22 @@ async fn set(
     credentials.refresh().await?;
 
     // Checked at once, so the operator who pasted it reads whether it works
-    // before they leave the screen.
+    // before they leave the screen. The value is stored and in use by now, so
+    // a check that cannot be made or recorded is said, never answered as a
+    // failed save.
     let check = if checkable {
-        Some(credentials.verify(&name).await?)
+        let verdict = credentials.verify(&name).await.unwrap_or_else(|error| {
+            tracing::error!(
+                credential.name = %name,
+                error.message = %error,
+                "{{credential.name}} was stored, and its check could not be recorded: \
+                 {{error.message}}",
+            );
+            Verdict::Unavailable(
+                "Saved. Its check could not be recorded; check it again.".to_owned(),
+            )
+        });
+        Some(verdict)
     } else {
         None
     };
@@ -309,15 +322,22 @@ async fn connection(credentials: &Credentials) -> Result<Object<AsyncPgConnectio
     Ok(backing.pool.get().await.map_err(Error::pool)?)
 }
 
-/// What an operator reads about `definition`, from its row and what this process holds.
+/// What an operator reads about `definition`, from its row and this process's key.
 fn view(
     credentials: &Credentials,
     definition: &Definition,
     stored: Option<(Row, Option<Setter>)>,
 ) -> CredentialView {
     let (row, setter) = stored.unzip();
-    let held = credentials.get(definition.name()).is_some();
-    let status = status(row.as_ref(), held, Utc::now());
+    // Asked of the row rather than of the values in use: a process still
+    // serving a value it opened before the key changed must say that what is
+    // stored is beyond it.
+    let readable = row.as_ref().is_some_and(|row| {
+        credentials
+            .backing()
+            .is_ok_and(|backing| super::opened(&backing.key, row).is_ok())
+    });
+    let status = status(row.as_ref(), readable, Utc::now());
 
     let row = row.as_ref();
     CredentialView {
@@ -347,13 +367,13 @@ fn view(
 
 /// One word for where a credential stands, most urgent first.
 ///
-/// `held` is whether this process could open the value; a value it holds
-/// in the row and cannot open is lost to the current key.
-fn status(row: Option<&Row>, held: bool, now: DateTime<Utc>) -> &'static str {
+/// `readable` is whether this process's key opens the stored value; one it
+/// cannot open was sealed under a key it does not have.
+fn status(row: Option<&Row>, readable: bool, now: DateTime<Utc>) -> &'static str {
     let Some(row) = row.filter(|row| row.has_value()) else {
         return "unset";
     };
-    if !held {
+    if !readable {
         return "unreadable";
     }
     if row.refused_at.is_some() {

@@ -36,7 +36,7 @@ impl github::Credentials for Credentials {
         })
     }
 
-    fn record<'a>(&'a self, usage: Usage<'a>) -> CredentialsFuture<'a, ()> {
+    fn record<'a>(&'a self, target: &'a Target, usage: Usage<'a>) -> CredentialsFuture<'a, ()> {
         Box::pin(async move {
             if !self.is_stored() {
                 // The environment's token has no screen to report to, the
@@ -49,7 +49,9 @@ impl github::Credentials for Credentials {
             };
             // Must not fail the filing it describes: a bookkeeping write that
             // cannot be made is logged and the filing goes on.
-            if let Err(error) = Credentials::record(self, REPORTING_GITHUB_TOKEN, &verdict).await {
+            let recorded =
+                Credentials::record(self, REPORTING_GITHUB_TOKEN, target.token(), &verdict).await;
+            if let Err(error) = recorded {
                 tracing::warn!(
                     error.message = %error,
                     "how GitHub answered could not be recorded against the token: \

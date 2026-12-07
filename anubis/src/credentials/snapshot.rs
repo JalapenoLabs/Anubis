@@ -14,7 +14,7 @@ use std::fmt::{self, Debug, Formatter};
 
 use zeroize::Zeroizing;
 
-use crate::auth::oauth::OauthProviderConfig;
+use crate::auth::oauth::{OauthProviderConfig, known_providers};
 use crate::config::{self, AppConfig, SmtpConfig, StripeConfig};
 
 /// A credential's value, kept out of `Debug` and cleared from memory when dropped.
@@ -49,6 +49,7 @@ pub(super) struct Held {
 /// Every value a process holds, and the framework's groups built from them.
 #[derive(Debug, Default)]
 pub(super) struct Snapshot {
+    /// Which read of the table this is; a newer read replaces an older one.
     pub(super) generation: u64,
     pub(super) values: BTreeMap<String, Held>,
     pub(super) stripe: Option<StripeConfig>,
@@ -83,12 +84,32 @@ impl Snapshot {
         });
         let smtp = config::smtp_config(&lookup).unwrap_or_else(|error| {
             problems.push(error.message().to_owned());
-            None
+            if !config::DKIM_VARS.contains(&error.variable()) {
+                return None;
+            }
+            // Signing is what does not fit together, not the relay: send
+            // unsigned rather than not at all, while an operator stores one
+            // DKIM value after another or fixes the one that is wrong.
+            let unsigned =
+                |name: &str| (!config::DKIM_VARS.contains(&name)).then(|| lookup(name))?;
+            config::smtp_config(&unsigned).ok().flatten()
         });
-        let oauth = config::oauth_providers(&lookup).unwrap_or_else(|error| {
-            problems.push(error.message().to_owned());
-            Vec::new()
-        });
+
+        // Provider by provider, so one half-configured provider is the only
+        // one switched off.
+        let mut oauth = Vec::new();
+        for provider in known_providers() {
+            let names = [
+                provider.client_id_var,
+                provider.client_secret_var,
+                provider.issuer_var,
+            ];
+            let only_this = |name: &str| names.contains(&name).then(|| lookup(name))?;
+            match config::oauth_providers(&only_this) {
+                Ok(configured) => oauth.extend(configured),
+                Err(error) => problems.push(error.message().to_owned()),
+            }
+        }
 
         Self {
             generation,
@@ -192,6 +213,51 @@ mod tests {
         let smtp = snapshot.smtp.expect("a relay and a sender configure email");
         assert_eq!(smtp.from(), "Acme <no-reply@acme.example>");
         assert!(snapshot.problems.is_empty(), "{:?}", snapshot.problems);
+    }
+
+    #[test]
+    fn signing_that_does_not_fit_together_sends_unsigned_rather_than_not_at_all() {
+        let key = include_str!("../../tests/support/dkim_test_key.pem");
+        let values = BTreeMap::from([
+            (
+                "SMTP_URL".to_owned(),
+                held("smtps://user:generated@smtp.example.com:465"),
+            ),
+            ("MAIL_FROM".to_owned(), held("Acme <no-reply@acme.example>")),
+            ("DKIM_PRIVATE_KEY".to_owned(), held(key)),
+        ]);
+
+        let snapshot = Snapshot::build(1, values, "https://api.stripe.com", Vec::new());
+
+        let smtp = snapshot.smtp.expect("the relay still delivers");
+        assert!(
+            smtp.dkim().is_none(),
+            "unsigned until the selector is stored"
+        );
+        assert_eq!(snapshot.problems.len(), 1, "{:?}", snapshot.problems);
+        assert!(
+            snapshot.problems[0].contains("DKIM_SELECTOR"),
+            "{:?}",
+            snapshot.problems
+        );
+    }
+
+    #[test]
+    fn a_half_configured_provider_is_the_only_one_switched_off() {
+        let values = BTreeMap::from([(
+            "GOOGLE_OAUTH_CLIENT_ID".to_owned(),
+            held("generated.apps.example"),
+        )]);
+
+        let snapshot = Snapshot::build(1, values, "https://api.stripe.com", Vec::new());
+
+        assert!(snapshot.oauth.is_empty());
+        assert_eq!(snapshot.problems.len(), 1, "{:?}", snapshot.problems);
+        assert!(
+            snapshot.problems[0].contains("GOOGLE_OAUTH_CLIENT_SECRET"),
+            "{:?}",
+            snapshot.problems
+        );
     }
 
     #[test]

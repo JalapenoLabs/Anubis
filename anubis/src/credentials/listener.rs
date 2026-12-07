@@ -26,6 +26,15 @@ use crate::db::DbPool;
 /// exactly like a quiet one; a query every minute is what tells them apart.
 const KEEPALIVE: Duration = Duration::from_mins(1);
 
+/// How long a query on the listening connection may take before the connection is given up.
+///
+/// The keepalive and a reload are each one small query. A connection a
+/// network device dropped silently would otherwise keep them waiting for as
+/// long as TCP takes to give up (about fifteen minutes on Linux), serving
+/// stale values all the while; past this, the listener reconnects, and the
+/// reconnect reloads everything.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The first wait before listening again after the connection failed.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 
@@ -107,8 +116,10 @@ async fn reconnect(store: &Weak<Inner>, pool: &DbPool) -> Option<AsyncPgConnecti
             return None;
         }
     };
-    reload(store, &mut connection).await?;
-    Some(connection)
+    match reload(store, &mut connection).await {
+        Ok(()) => Some(connection),
+        Err(_ended) => None,
+    }
 }
 
 /// Waits for notices on `connection`, reloading on each, until it ends.
@@ -132,8 +143,8 @@ async fn session(
 
         match notice {
             Some(Some(Ok(_notice))) => {
-                if reload(store, &mut connection).await.is_none() {
-                    return Ended::Stopped;
+                if let Err(ended) = reload(store, &mut connection).await {
+                    return ended;
                 }
             }
             Some(Some(Err(error))) => {
@@ -148,11 +159,14 @@ async fn session(
                 return Ended::Disconnected;
             }
             None => {
-                if let Err(error) = diesel::sql_query("SELECT 1").execute(&mut connection).await {
+                let answered = tokio::time::timeout(
+                    QUERY_TIMEOUT,
+                    diesel::sql_query("SELECT 1").execute(&mut connection),
+                )
+                .await;
+                if !matches!(answered, Ok(Ok(_rows))) {
                     tracing::warn!(
-                        error.message = %error,
-                        "the credentials listener's connection stopped answering: \
-                         {{error.message}}",
+                        "the credentials listener's connection stopped answering its keepalive",
                     );
                     return Ended::Disconnected;
                 }
@@ -161,19 +175,28 @@ async fn session(
     }
 }
 
-/// Reloads the store's values over `connection`, or answers `None` once the store is gone.
+/// Reloads the store's values over `connection`.
 ///
-/// A reload that fails is logged and left for the next notice or reconnect:
-/// the values held stay the last good ones, which is better than none.
-async fn reload(store: &Weak<Inner>, connection: &mut AsyncPgConnection) -> Option<()> {
+/// Answers how the session ends instead when the store is gone, or when the
+/// connection fails or does not answer in time, which the reconnect (listen,
+/// then reload everything) is what recovers from. Until then the values held
+/// stay the last good ones, which is better than none.
+async fn reload(store: &Weak<Inner>, connection: &mut AsyncPgConnection) -> Result<(), Ended> {
     let credentials = Credentials {
-        inner: store.upgrade()?,
+        inner: store.upgrade().ok_or(Ended::Stopped)?,
     };
-    if let Err(error) = credentials.reload(connection).await {
-        tracing::error!(
-            error.message = %error,
-            "the credentials store could not reload after a change: {{error.message}}",
-        );
+    match tokio::time::timeout(QUERY_TIMEOUT, credentials.reload(connection)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            tracing::error!(
+                error.message = %error,
+                "the credentials store could not reload after a change: {{error.message}}",
+            );
+            Err(Ended::Disconnected)
+        }
+        Err(_elapsed) => {
+            tracing::warn!("the credentials store's reload did not answer in time");
+            Err(Ended::Disconnected)
+        }
     }
-    Some(())
 }

@@ -370,7 +370,7 @@ const DKIM_DOMAIN_FORM: &str =
     "the MAIL_FROM domain or one of its parents, e.g. `acme.com` for `no-reply@mail.acme.com`";
 
 /// The variables that ask for DKIM signing, which is a group or nothing.
-const DKIM_VARS: [&str; 3] = [DKIM_PRIVATE_KEY_VAR, DKIM_SELECTOR_VAR, DKIM_DOMAIN_VAR];
+pub(crate) const DKIM_VARS: [&str; 3] = [DKIM_PRIVATE_KEY_VAR, DKIM_SELECTOR_VAR, DKIM_DOMAIN_VAR];
 
 /// Directory of built frontend assets the server hands the browser.
 const SPA_DIR_VAR: &str = "SPA_DIR";

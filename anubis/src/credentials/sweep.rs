@@ -72,7 +72,7 @@ impl Job for CheckCredentials {
 }
 
 impl Credentials {
-    /// Runs one daily pass, then queues the next.
+    /// Queues the next daily pass, then runs this one.
     ///
     /// Each check's verdict is recorded as [`Credentials::verify`] records it,
     /// so a first refusal warns operators. A check that cannot run is logged
@@ -88,6 +88,13 @@ impl Credentials {
             "checking every stored credential that declares a check \
              (scheduled for {{credentials.scheduled_for}})",
         );
+
+        // Queued first, so a pass that fails and runs out of attempts still
+        // leaves tomorrow's waiting. A retry of this one finds it there and
+        // queues no other.
+        let backing = self.backing()?;
+        let mut connection = backing.pool.get().await?;
+        schedule(&mut connection, Utc::now() + CHECK_INTERVAL).await?;
 
         let names: Vec<String> = self
             .catalog()
@@ -106,10 +113,7 @@ impl Credentials {
             }
         }
 
-        let backing = self.backing()?;
-        let mut connection = backing.pool.get().await?;
         warn_about_expiries(&mut connection, backing, self.catalog()).await?;
-        schedule(&mut connection, Utc::now() + CHECK_INTERVAL).await?;
         Ok(())
     }
 }
@@ -164,6 +168,20 @@ pub(super) async fn seed(
         let Some(value) = lookup(name).filter(|value| !value.trim().is_empty()) else {
             continue;
         };
+        // A name the store holds is never read from the environment again, so
+        // a variable left behind is not held to anything either.
+        let held: bool = diesel::select(diesel::dsl::exists(
+            credentials::table.filter(credentials::name.eq(name)),
+        ))
+        .get_result(&mut connection)
+        .await?;
+        if held {
+            tracing::debug!(
+                credential.name = name,
+                "{{credential.name}} is in the environment and the store; the store's is used",
+            );
+            continue;
+        }
         definition
             .validated(&value)
             .map_err(|refusal| Error::invalid(format!("{name}: {refusal}")))?;
@@ -306,17 +324,38 @@ pub(super) async fn set_expiry(
     Ok(())
 }
 
-/// Records what a provider said about the value under `name`.
+/// How a verdict was reached: by checking the value, or by using it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// A [`super::Check`] asked the provider.
+    Check,
+    /// The value was used for real, such as a filing GitHub answered.
+    Use,
+}
+
+/// What a verdict is about: the credential, and the value the provider saw.
+pub(super) struct About<'a> {
+    pub(super) name: &'a str,
+    pub(super) label: &'a str,
+    /// The value that was checked or used, opened.
+    pub(super) value: &'a str,
+    pub(super) origin: Origin,
+}
+
+/// Records what a provider said about a stored value.
 ///
-/// Answers nothing for an unavailable verdict, which says nothing about the
-/// value, and nothing for a name holding no value, whose verdict is stale.
+/// Records nothing for an unavailable verdict, which says nothing about the
+/// value, for a name holding no value, and for a value replaced since it was
+/// checked or used: a verdict is about the value the provider saw, and
+/// recording it against its replacement would mark a working key refused, or
+/// a refused one working.
 pub(super) async fn record(
     connection: &mut AsyncPgConnection,
     backing: &Backing,
-    name: &str,
-    label: &str,
+    about: About<'_>,
     verdict: &Verdict,
 ) -> QueryResult<()> {
+    let name = about.name;
     let Some(row) = store::lock(connection, name).await?.filter(Row::has_value) else {
         tracing::debug!(
             credential.name = name,
@@ -324,67 +363,125 @@ pub(super) async fn record(
         );
         return Ok(());
     };
-    let now = Utc::now();
+    let still_stored =
+        super::opened(&backing.key, &row).is_ok_and(|stored| stored.expose() == about.value);
+    if !still_stored {
+        tracing::debug!(
+            credential.name = name,
+            "a verdict about {{credential.name}} arrived after its value was replaced; ignored",
+        );
+        return Ok(());
+    }
 
     match verdict {
         Verdict::Working { expires_at } => {
-            diesel::update(credentials::table.find(row.id))
-                .set((
-                    credentials::checked_at.eq(now),
-                    credentials::verified_at.eq(now),
-                    credentials::refused_at.eq(None::<DateTime<Utc>>),
-                    credentials::refusal.eq(None::<String>),
-                ))
-                .execute(connection)
-                .await?;
-
-            // The provider's word beats one typed in, and moving it forgets the
-            // warnings the old date earned.
-            let stated = expires_at.filter(|expiry| row.expires_at != Some(*expiry));
-            if let Some(expiry) = stated {
-                diesel::update(credentials::table.find(row.id))
-                    .set((
-                        credentials::expires_at.eq(expiry),
-                        credentials::expiry_source.eq(EXPIRY_PROVIDER),
-                        credentials::warned_days_before_expiry.eq(None::<i32>),
-                    ))
-                    .execute(connection)
-                    .await?;
-            }
+            record_working(connection, backing, &about, &row, *expires_at).await
         }
         Verdict::Refused(refusal) => {
-            diesel::update(credentials::table.find(row.id))
-                .set((
-                    credentials::checked_at.eq(now),
-                    credentials::refused_at.eq(row.refused_at.unwrap_or(now)),
-                    credentials::refusal.eq(refusal),
-                ))
-                .execute(connection)
-                .await?;
-
-            // Only the first refusal since it last worked is news; the daily
-            // pass refusing it again tomorrow is not.
-            if row.refused_at.is_none() {
-                let title = format!("{label} was refused");
-                tell_operators(
-                    connection,
-                    backing,
-                    notifications::CREDENTIAL_FAILED,
-                    &title,
-                    Some(refusal),
-                )
-                .await?;
-                let event = Event::Failed {
-                    name: name.to_owned(),
-                    label: label.to_owned(),
-                    refusal: refusal.clone(),
-                };
-                relay(connection, backing, event).await?;
-            }
+            record_refusal(connection, backing, &about, &row, refusal).await
         }
-        Verdict::Unavailable(_reason) => {}
+        Verdict::Unavailable(_reason) => Ok(()),
     }
-    Ok(())
+}
+
+/// Records that the provider accepted the value, and the expiry it stated.
+async fn record_working(
+    connection: &mut AsyncPgConnection,
+    backing: &Backing,
+    about: &About<'_>,
+    row: &Row,
+    stated: Option<DateTime<Utc>>,
+) -> QueryResult<()> {
+    let now = Utc::now();
+    // A check proves only what it asks: a passing one leaves a refusal met
+    // in use standing, since the use asked for something the check did not.
+    let clears_refusal = about.origin == Origin::Use || !row.refused_in_use;
+    if clears_refusal {
+        diesel::update(credentials::table.find(row.id))
+            .set((
+                credentials::checked_at.eq(now),
+                credentials::verified_at.eq(now),
+                credentials::refused_at.eq(None::<DateTime<Utc>>),
+                credentials::refusal.eq(None::<String>),
+                credentials::refused_in_use.eq(false),
+            ))
+            .execute(connection)
+            .await?;
+    } else {
+        diesel::update(credentials::table.find(row.id))
+            .set(credentials::checked_at.eq(now))
+            .execute(connection)
+            .await?;
+    }
+
+    // The provider's word beats one typed in. Moving it forgets the warnings
+    // the old date earned, and is a change like any other: audited, and
+    // relayed, as the system's.
+    let Some(expiry) = stated.filter(|expiry| row.expires_at != Some(*expiry)) else {
+        return Ok(());
+    };
+    diesel::update(credentials::table.find(row.id))
+        .set((
+            credentials::expires_at.eq(expiry),
+            credentials::expiry_source.eq(EXPIRY_PROVIDER),
+            credentials::warned_days_before_expiry.eq(None::<i32>),
+        ))
+        .execute(connection)
+        .await?;
+    let changed = Changed {
+        id: row.id,
+        name: about.name,
+        label: about.label,
+        change: Change::ExpiryChanged,
+        changes: audit::Changes::new().field(
+            "expires_at",
+            row.expires_at.map(|moment| moment.to_rfc3339()),
+            Some(expiry.to_rfc3339()),
+        ),
+    };
+    self::changed(connection, backing, &audit::Context::system(), changed).await
+}
+
+/// Records that the provider refused the value, telling operators the first time.
+async fn record_refusal(
+    connection: &mut AsyncPgConnection,
+    backing: &Backing,
+    about: &About<'_>,
+    row: &Row,
+    refusal: &str,
+) -> QueryResult<()> {
+    let now = Utc::now();
+    let in_use = about.origin == Origin::Use || (row.refused_at.is_some() && row.refused_in_use);
+    diesel::update(credentials::table.find(row.id))
+        .set((
+            credentials::checked_at.eq(now),
+            credentials::refused_at.eq(row.refused_at.unwrap_or(now)),
+            credentials::refusal.eq(refusal),
+            credentials::refused_in_use.eq(in_use),
+        ))
+        .execute(connection)
+        .await?;
+
+    // Only the first refusal since it last worked is news; the daily pass
+    // refusing it again tomorrow is not.
+    if row.refused_at.is_some() {
+        return Ok(());
+    }
+    let title = format!("{} was refused", about.label);
+    tell_operators(
+        connection,
+        backing,
+        notifications::CREDENTIAL_FAILED,
+        &title,
+        Some(refusal),
+    )
+    .await?;
+    let event = Event::Failed {
+        name: about.name.to_owned(),
+        label: about.label.to_owned(),
+        refusal: refusal.to_owned(),
+    };
+    relay(connection, backing, event).await
 }
 
 /// Warns about every expiry that has reached a threshold it was not yet warned at.
@@ -407,7 +504,7 @@ async fn warn_about_expiries(
         let label = catalog
             .get(&row.name)
             .map_or_else(|| row.name.clone(), label);
-        connection
+        let warned = connection
             .transaction::<_, diesel::result::Error, _>(async |transaction| {
                 // Marked under the row's lock, so two passes running at once
                 // (a slow one and its retry) warn once between them.
@@ -445,7 +542,17 @@ async fn warn_about_expiries(
                 };
                 relay(transaction, backing, event).await
             })
-            .await?;
+            .await;
+        // One row that cannot be warned about (a relay that refuses the event,
+        // a notification that cannot be written) must not stop the warnings
+        // for every row after it.
+        if let Err(error) = warned {
+            tracing::error!(
+                credential.name = %row.name,
+                error.message = %error,
+                "the expiry warning for {{credential.name}} could not be sent: {{error.message}}",
+            );
+        }
     }
     Ok(())
 }

@@ -796,6 +796,7 @@ diesel::table! {
         verified_at -> Nullable<Timestamptz>,
         refused_at -> Nullable<Timestamptz>,
         refusal -> Nullable<Text>,
+        refused_in_use -> Bool,
         value_set_at -> Nullable<Timestamptz>,
         value_set_by -> Nullable<Uuid>,
         created_at -> Timestamptz,

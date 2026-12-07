@@ -107,9 +107,9 @@ fn warn_about_risky_defaults(config: &AppConfig) {
         );
     }
 
-    // Stripe and the mail relay are credentials, kept in the database rather
-    // than the environment, so whether they are configured is the store's to
-    // say once it has loaded; see `anubis::credentials`.
+    // Stripe and the mail relay are credentials, which may be kept in the
+    // database rather than the environment, so whether they are configured is
+    // said by `anubis::credentials` once its values are in hand.
 }
 
 /// The global tracing subscriber could not be installed.

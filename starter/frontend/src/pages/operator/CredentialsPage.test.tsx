@@ -5,7 +5,7 @@ import { App } from '../../App'
 
 // Utility
 import { describe, expect, it } from 'vitest'
-import { screen } from '@testing-library/react'
+import { fireEvent, screen, waitFor } from '@testing-library/react'
 
 // Misc
 import { renderWithProviders, stubFetch } from '../../testing/harness'
@@ -48,8 +48,14 @@ function credential(overrides: Record<string, unknown>) {
   }
 }
 
-function stubCredentials(platformRoles: string[], credentials: unknown[], problems: string[] = []) {
+function stubCredentials(
+  platformRoles: string[],
+  credentials: unknown[],
+  problems: string[] = [],
+  more: Parameters<typeof stubFetch>[0] = {},
+) {
   stubFetch({
+    ...more,
     '/auth/me': {
       status: 200,
       body: { user: user(platformRoles) },
@@ -109,6 +115,47 @@ describe('CredentialsPage', () => {
       screen.getByText('STRIPE_SECRET_KEY is required: set alongside STRIPE_WEBHOOK_SECRET.'),
     ).toBeDefined()
     expect(screen.getByRole('button', { name: 'Set' })).toBeDefined()
+  })
+
+  it('should forget a check of the value it replaced', async () => {
+    const working = credential({ status: 'working' })
+    stubCredentials([ 'operator' ], [ working ], [], {
+      '/platform/credentials/STRIPE_SECRET_KEY/verify': {
+        status: 200,
+        body: {
+          credential: working,
+          check: { outcome: 'unavailable', message: 'Stripe could not be reached.' },
+        },
+      },
+      '/platform/credentials/STRIPE_SECRET_KEY': {
+        status: 200,
+        body: {
+          credential: working,
+          check: { outcome: 'working', message: null },
+        },
+      },
+    })
+
+    renderWithProviders(<App />, UrlTree.operatorCredentials)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Check now' }))
+    const unavailable = 'Could not be checked: Stripe could not be reached.'
+    expect(await screen.findByText(unavailable)).toBeDefined()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Replace' }))
+    fireEvent.change(await screen.findByLabelText(/^Value/), {
+      target: { value: 'sk_test_generated_replacement' },
+    })
+    const save = screen.getByRole('button', { name: 'Save' })
+    await waitFor(() => {
+      expect(save.hasAttribute('disabled')).toBe(false)
+    })
+    fireEvent.click(save)
+
+    await waitFor(() => {
+      expect(screen.queryByText(unavailable)).toBeNull()
+    })
   })
 
   it('should not draw the credentials for an account without the grant', async () => {

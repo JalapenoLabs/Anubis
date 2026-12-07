@@ -158,7 +158,7 @@ pub fn router_with(
         oauth: crate::auth::oauth::Runtime::new(
             options
                 .credentials
-                .unwrap_or_else(|| Credentials::from_config(config)),
+                .unwrap_or_else(|| Credentials::environment(config)),
         ),
         rate_limit: rate_limit.clone(),
         hasher: password::Hasher::new(config.password_hash_concurrency),

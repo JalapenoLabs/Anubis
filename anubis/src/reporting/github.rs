@@ -17,11 +17,16 @@
 //!
 //! # What it tells the credentials
 //!
-//! After every call it reports how the token fared, through
-//! [`Credentials::record`]: accepted, or refused with a sentence that names the
-//! status and what to do about it. That is what lets a settings page show when
-//! the token last worked and why it stopped. An outage is not the token's
-//! fault, so it is not recorded against it.
+//! It reports how the token fared, through [`Credentials::record`], naming the
+//! [`Target`] it used so a token replaced in between is not blamed or
+//! credited: accepted after every write (a read cannot vouch for **Issues:
+//! write**, which is the permission a filing needs), and refused with a
+//! sentence naming the status and what to do about it when GitHub turns the
+//! token away (`401`, or a `403` that is not a spent rate limit). That is what
+//! lets a settings page show when the token last worked and why it stopped.
+//! An outage is not the token's fault, and neither is a request GitHub refuses
+//! for its content or a repository it cannot find, so none of those is
+//! recorded against it.
 
 use std::fmt::{self, Debug, Formatter};
 use std::pin::Pin;
@@ -99,6 +104,11 @@ impl Target {
     pub fn repository(&self) -> &str {
         &self.repository
     }
+
+    /// The token, for a [`Credentials`] matching a usage to the token it describes.
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
 }
 
 impl Debug for Target {
@@ -155,8 +165,8 @@ pub trait Credentials: Debug + Send + Sync + 'static {
     /// is refused.
     fn target(&self) -> CredentialsFuture<'_, Result<Option<Target>, TrackerError>>;
 
-    /// Records how the token fared. Must not fail the call it describes.
-    fn record<'a>(&'a self, usage: Usage<'a>) -> CredentialsFuture<'a, ()>;
+    /// Records how the token in `target` fared. Must not fail the call it describes.
+    fn record<'a>(&'a self, target: &'a Target, usage: Usage<'a>) -> CredentialsFuture<'a, ()>;
 }
 
 /// Credentials configured once, at boot.
@@ -181,7 +191,7 @@ impl Credentials for Fixed {
         })
     }
 
-    fn record<'a>(&'a self, _usage: Usage<'a>) -> CredentialsFuture<'a, ()> {
+    fn record<'a>(&'a self, _target: &'a Target, _usage: Usage<'a>) -> CredentialsFuture<'a, ()> {
         // Nowhere to record it: a token configured at boot has no screen.
         Box::pin(async {})
     }
@@ -248,6 +258,7 @@ impl GitHub {
             .ok_or_else(TrackerError::not_configured)?;
 
         let url = endpoint.url(&self.api_root, &target.repository)?;
+        let writes = method != Method::GET;
         let mut request = self
             .client
             .request(method, url)
@@ -280,13 +291,21 @@ impl GitHub {
 
         if !status.is_success() {
             let error = refusal(status, &headers, &bytes, &target.repository);
-            if let Some(reason) = error.is_refused().then(|| error.message()) {
-                self.credentials.record(Usage::Refused(reason)).await;
+            // Only a refusal of the token itself is the token's: a 404 names
+            // the repository, and a 422 the request.
+            let about_the_token =
+                matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+            if error.is_refused() && about_the_token {
+                self.credentials
+                    .record(&target, Usage::Refused(error.message()))
+                    .await;
             }
             return Err(error);
         }
 
-        self.credentials.record(Usage::Accepted).await;
+        if writes {
+            self.credentials.record(&target, Usage::Accepted).await;
+        }
         serde_json::from_slice(&bytes).map_err(|error| {
             TrackerError::unavailable(format!("GitHub answered with unreadable JSON: {error}"))
         })

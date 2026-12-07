@@ -22,8 +22,8 @@
 //! [`Mailer::from_credentials`] makes the same choice at every send, from the
 //! relay, sender, and DKIM key kept in [`crate::credentials`]: an operator who
 //! replaces the relay changes where the next email goes, with no restart. The
-//! transport is rebuilt only when a stored value changed, so its connection
-//! pool lives as long as the relay it belongs to.
+//! transport is rebuilt only when one of those values changed, so its
+//! connection pool lives as long as the relay it belongs to.
 //!
 //! # The SMTP backend
 //!
@@ -76,7 +76,7 @@ use lettre::message::dkim::{self, DkimSigningAlgorithm, DkimSigningKey, DkimSign
 use lettre::message::header::ContentType;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
-use crate::config::{AppConfig, DkimConfig};
+use crate::config::{AppConfig, DkimConfig, SmtpConfig};
 use crate::credentials::Credentials;
 
 /// Which email this is, independently of the words in it.
@@ -462,33 +462,36 @@ struct StoredSmtp {
     built: Arc<Mutex<Option<Built>>>,
 }
 
-/// The relay one generation of the store held, or `None` when it held none.
+/// The relay built from one stored configuration, or `None` when none was stored.
 struct Built {
-    generation: u64,
+    config: Option<SmtpConfig>,
     smtp: Option<Smtp>,
 }
 
 impl StoredSmtp {
-    /// The relay the store holds now, rebuilt only when a stored value changed.
+    /// The relay the store holds now, rebuilt only when its configuration changed.
+    ///
+    /// Compared by the relay's own values rather than by any change in the
+    /// store, so a Stripe key replaced or an operator reading the settings
+    /// screen never drops the relay's pooled connections.
     fn current(&self) -> Result<Option<Smtp>, Error> {
-        let generation = self.credentials.generation();
+        let config = self.credentials.smtp();
         let mut built = self
             .built
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(built) = built.as_ref()
-            && built.generation == generation
+            && built.config == config
         {
             return Ok(built.smtp.clone());
         }
 
-        let smtp = self
-            .credentials
-            .smtp()
+        let smtp = config
+            .as_ref()
             .map(|config| Smtp::new(config.url(), config.from(), config.dkim()))
             .transpose()?;
         *built = Some(Built {
-            generation,
+            config,
             smtp: smtp.clone(),
         });
         Ok(smtp)

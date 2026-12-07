@@ -118,7 +118,7 @@ pub use sweep::{CheckCredentials, QUEUE};
 
 use self::snapshot::{Held, Snapshot};
 use self::store::{Row, Write};
-use self::sweep::Changed;
+use self::sweep::{Changed, Origin};
 use crate::audit;
 use crate::auth::oauth::OauthProviderConfig;
 use crate::auth::secret_box::{self, SecretKey};
@@ -164,11 +164,11 @@ struct Inner {
     /// The one process setting a group reads: where Stripe's API lives.
     stripe_api_base: String,
     snapshot: RwLock<Arc<Snapshot>>,
-    /// Counts reloads, so each snapshot is a generation readers can compare.
-    generations: AtomicU64,
-    /// Held so reloads swap in strictly newer reads: two reloads racing could
-    /// otherwise finish in the wrong order and put an older read back.
-    reloading: tokio::sync::Mutex<()>,
+    /// Numbers every read of the table as it starts. A snapshot carries its
+    /// read's number and replaces only an older one, so two reads racing
+    /// cannot put the older one back, and no read holds a lock while it waits
+    /// on the database.
+    reads: AtomicU64,
     /// Dropped with the last handle, which is what stops the listener.
     _stop_listening: Option<oneshot::Sender<()>>,
 }
@@ -188,16 +188,28 @@ impl Credentials {
     /// Reads exactly as the store does, from the variables [`AppConfig`]
     /// already validated, and never changes. Writes, checks, and the operator
     /// routes refuse with [`Error::is_environment`].
+    ///
+    /// Announces in production what the environment leaves unset, as the
+    /// store does once it loads; build it once and hand it to every consumer.
     #[must_use]
     pub fn from_config(config: &AppConfig) -> Self {
+        let credentials = Self::environment(config);
+        warn_about_what_is_missing(&credentials, config.environment);
+        credentials
+    }
+
+    /// The environment's values, without the startup announcement.
+    ///
+    /// For the framework's own fallback when an application hands a consumer
+    /// no credentials, which would otherwise announce the same thing twice.
+    pub(crate) fn environment(config: &AppConfig) -> Self {
         Self {
             inner: Arc::new(Inner {
                 catalog: Catalog::framework(),
                 backing: None,
                 stripe_api_base: config.stripe_api_base.clone(),
                 snapshot: RwLock::new(Arc::new(Snapshot::environment(config))),
-                generations: AtomicU64::new(0),
-                reloading: tokio::sync::Mutex::new(()),
+                reads: AtomicU64::new(0),
                 _stop_listening: None,
             }),
         }
@@ -280,15 +292,6 @@ impl Credentials {
         self.snapshot().problems.clone()
     }
 
-    /// Which reload the values come from; it moves whenever a value changes.
-    ///
-    /// For a service that builds something expensive from a value (a mail
-    /// transport) and rebuilds it only when this moves.
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.snapshot().generation
-    }
-
     /// Whether the values come from the database, rather than the environment.
     #[must_use]
     pub fn is_stored(&self) -> bool {
@@ -336,9 +339,10 @@ impl Credentials {
     /// so hearing a change never waits on, or opens, a pooled connection.
     async fn reload(&self, connection: &mut AsyncPgConnection) -> Result<(), Error> {
         let backing = self.backing()?;
-        let _reloading = self.inner.reloading.lock().await;
+        let generation = self.inner.reads.fetch_add(1, Ordering::Relaxed) + 1;
         let rows = store::with_values(connection).await?;
 
+        let held = self.snapshot();
         let mut values = BTreeMap::new();
         let mut problems = Vec::new();
         for row in rows {
@@ -355,9 +359,11 @@ impl Credentials {
                     values.insert(row.name, Held { value, public });
                 }
                 Err(error) => {
-                    // The value is lost to this key: a rotation that dropped
-                    // the previous key too soon, or a key that changed. It
-                    // reads as unset, and the operator replaces it.
+                    // Sealed under a key this process does not have: a process
+                    // still on the old key while a rotation reseals, or a key
+                    // that changed. The value this process held before stays
+                    // in use, stale rather than switched off; with none, it
+                    // reads as unset and the operator replaces it.
                     tracing::error!(
                         credential.name = %row.name,
                         error.message = %error,
@@ -365,14 +371,17 @@ impl Credentials {
                          ANUBIS_SECRET_KEY: {{error.message}}",
                     );
                     problems.push(format!(
-                        "{} cannot be opened with the current ANUBIS_SECRET_KEY. Replace it.",
+                        "{} cannot be opened with this process's ANUBIS_SECRET_KEY. Give every \
+                         process the key it was sealed with, or replace it.",
                         row.name
                     ));
+                    if let Some(kept) = held.values.get(&row.name) {
+                        values.insert(row.name, kept.clone());
+                    }
                 }
             }
         }
 
-        let generation = self.inner.generations.fetch_add(1, Ordering::Relaxed) + 1;
         let snapshot = Snapshot::build(generation, values, &self.inner.stripe_api_base, problems);
         for problem in &snapshot.problems {
             tracing::warn!(
@@ -381,11 +390,16 @@ impl Credentials {
             );
         }
 
-        *self
+        let mut installed = self
             .inner
             .snapshot
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(snapshot);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A read that started before the installed one finished after it,
+        // so what it holds is older.
+        if installed.generation < generation {
+            *installed = Arc::new(snapshot);
+        }
         Ok(())
     }
 
@@ -513,9 +527,17 @@ impl Credentials {
         connection
             .transaction::<_, diesel::result::Error, _>(async |transaction| {
                 let Some(before) = store::lock(transaction, name).await? else {
+                    tracing::debug!(
+                        credential.name = name,
+                        "clearing {{credential.name}} did nothing: it was never stored",
+                    );
                     return Ok(());
                 };
                 if !before.has_value() {
+                    tracing::debug!(
+                        credential.name = name,
+                        "clearing {{credential.name}} did nothing: it holds no value",
+                    );
                     return Ok(());
                 }
 
@@ -554,23 +576,38 @@ impl Credentials {
         let value = self.get(name).ok_or_else(|| Error::unset(name))?;
 
         let verdict = check.check(value.expose(), self).await;
-        self.record(name, &verdict).await?;
+        self.recorded(name, value.expose(), &verdict, Origin::Check)
+            .await?;
         Ok(verdict)
     }
 
-    /// Records what a provider said about the value stored under `name`.
+    /// Records what a provider said when `value`, stored under `name`, was used.
     ///
     /// For a verdict reached by using the credential rather than checking it,
-    /// such as a filing GitHub refused. Working moves when it last worked and
-    /// takes the expiry the provider stated; refused keeps the provider's
-    /// words and, the first time since it last worked, tells operators and the
-    /// [`Relay`]; unavailable is logged and records nothing, since it says
-    /// nothing about the value.
+    /// such as a filing GitHub refused. `value` is the value that was used: a
+    /// verdict about a value since replaced is about nothing stored, and is
+    /// dropped. Working moves when it last worked and takes the expiry the
+    /// provider stated; refused keeps the provider's words and, the first time
+    /// since it last worked, tells operators and the [`Relay`]; unavailable is
+    /// logged and records nothing, since it says nothing about the value. A
+    /// refusal met in use is cleared only by a use that works or a new value,
+    /// never by a check, which proves only what it asks.
     ///
     /// # Errors
     /// Returns an [`Error`] that [`Error::is_environment`] reports for the
     /// environment's values, and a database failure otherwise.
-    pub async fn record(&self, name: &str, verdict: &Verdict) -> Result<(), Error> {
+    pub async fn record(&self, name: &str, value: &str, verdict: &Verdict) -> Result<(), Error> {
+        self.recorded(name, value, verdict, Origin::Use).await
+    }
+
+    /// Records a verdict about `value`, reached the way `origin` says.
+    async fn recorded(
+        &self,
+        name: &str,
+        value: &str,
+        verdict: &Verdict,
+        origin: Origin,
+    ) -> Result<(), Error> {
         let backing = self.backing()?;
         if let Verdict::Unavailable(reason) = verdict {
             tracing::warn!(
@@ -585,7 +622,13 @@ impl Credentials {
         let mut connection = backing.pool.get().await.map_err(Error::pool)?;
         connection
             .transaction::<_, diesel::result::Error, _>(async |transaction| {
-                sweep::record(transaction, backing, name, &label, verdict).await
+                let about = sweep::About {
+                    name,
+                    label: &label,
+                    value,
+                    origin,
+                };
+                sweep::record(transaction, backing, about, verdict).await
             })
             .await?;
         Ok(())
@@ -623,7 +666,7 @@ impl Debug for Credentials {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Credentials")
             .field("stored", &self.inner.backing.is_some())
-            .field("generation", &self.generation())
+            .field("generation", &self.snapshot().generation)
             .finish_non_exhaustive()
     }
 }
@@ -732,8 +775,7 @@ impl Builder {
                 backing: Some(backing),
                 stripe_api_base: self.stripe_api_base,
                 snapshot: RwLock::new(Arc::new(Snapshot::default())),
-                generations: AtomicU64::new(0),
-                reloading: tokio::sync::Mutex::new(()),
+                reads: AtomicU64::new(0),
                 _stop_listening: Some(stop_listening),
             }),
         };
@@ -772,7 +814,7 @@ impl Debug for Builder {
     }
 }
 
-/// Announces, in production, the framework credentials the store does not hold.
+/// Announces, in production, the framework credentials that are not configured.
 ///
 /// Each is a legitimate shape (an application that charges nothing, a first
 /// deploy that sends no mail), so these are warnings, but each is also the
@@ -785,24 +827,24 @@ fn warn_about_what_is_missing(credentials: &Credentials, environment: Environmen
     let stripe = credentials.stripe();
     if stripe.is_none() {
         tracing::warn!(
-            "STRIPE_SECRET_KEY is not stored: billing is disabled, every organization is on the \
-             free plan, and checkout and the customer portal answer 503 until an operator sets it",
+            "STRIPE_SECRET_KEY is not set: billing is disabled, every organization is on the \
+             free plan, and checkout and the customer portal answer 503 until it is",
         );
     }
     if stripe.is_some_and(|stripe| stripe.webhook_secret().is_none()) {
         // Billing that takes money without hearing what happened to it is
         // worse than billing that is switched off.
         tracing::warn!(
-            "STRIPE_WEBHOOK_SECRET is not stored while billing is enabled: the receiver refuses \
+            "STRIPE_WEBHOOK_SECRET is not set while billing is enabled: the receiver refuses \
              every event, so a completed checkout will charge the customer and leave this \
              application on the free plan",
         );
     }
     if credentials.smtp().is_none() {
         tracing::warn!(
-            "SMTP_URL is not stored: email delivery is disabled and every message is written to \
+            "SMTP_URL is not set: email delivery is disabled and every message is written to \
              the log instead, so verification, password reset, sign-in code, and invitation \
-             email reach nobody until an operator sets it",
+             email reach nobody until it is",
         );
     }
 }

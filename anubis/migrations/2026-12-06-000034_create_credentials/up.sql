@@ -40,6 +40,11 @@ CREATE TABLE credentials (
     -- first refusal is the one operators are warned about.
     refused_at TIMESTAMPTZ,
     refusal TEXT,
+    -- Whether a refusal was met using the value rather than checking it. A
+    -- check proves only what it asks (a GitHub check reads the repository; a
+    -- filing writes issues), so a check that passes never clears a refusal
+    -- met in use: only a use that works, or a new value, does.
+    refused_in_use BOOLEAN NOT NULL DEFAULT false,
     -- When the value was last written, and by whom: null for the system (the
     -- environment seed, a rotation) and for an account since deleted.
     value_set_at TIMESTAMPTZ,

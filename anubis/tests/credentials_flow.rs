@@ -24,12 +24,12 @@ use anubis::auth::secret_box::{self, SecretKey};
 use anubis::billing::PlanSet;
 use anubis::config::AppConfig;
 use anubis::credentials::{
-    Catalog, CheckCredentials, Credentials, Definition, Event, GitHubRepository, Relay,
-    RelayFuture, Verdict,
+    Catalog, Change, Check, CheckCredentials, CheckFuture, Credentials, Definition, Event,
+    GitHubRepository, Relay, RelayFuture, Verdict,
 };
 use anubis::db::DbPool;
 use anubis::mail::{Email, EmailKind, Mailer};
-use anubis::reporting::github::{self, Usage};
+use anubis::reporting::github::{self, Target, Usage};
 use anubis::roles::RoleSet;
 use anubis::schema::{audit_events, credentials, jobs, notifications, users};
 use axum::extract::State;
@@ -266,6 +266,62 @@ async fn fake_relay() -> (u16, tokio::task::JoinHandle<String>) {
         mail_from
     });
     (port, session)
+}
+
+/// A relay that refuses one kind of event, as a staff channel's queue might.
+#[derive(Debug, Clone)]
+struct RefusingRelay(&'static str);
+
+impl Relay for RefusingRelay {
+    fn relay<'a>(
+        &'a self,
+        _connection: &'a mut AsyncPgConnection,
+        event: &'a Event,
+    ) -> RelayFuture<'a> {
+        let refuses = event.kind() == self.0;
+        Box::pin(async move {
+            if refuses {
+                return Err(diesel::result::Error::QueryBuilderError(
+                    "the channel refused the event".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A check that waits to be released, then refuses whatever value it was asked about.
+#[derive(Debug, Clone, Default)]
+struct HeldCheck {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl Check for HeldCheck {
+    fn check<'a>(&'a self, value: &'a str, _credentials: &'a Credentials) -> CheckFuture<'a> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Verdict::Refused(format!("the provider refused {value}"))
+        })
+    }
+}
+
+/// Opens a store over `pool` with `catalog` and `relay`, seeding nothing.
+async fn open_with(
+    pool: &DbPool,
+    config: &AppConfig,
+    catalog: Catalog,
+    relay: impl Relay,
+) -> Credentials {
+    let roles = RoleSet::from_yaml(ROLES_YML).expect("roles must parse");
+    Credentials::builder(pool.clone(), config, &roles)
+        .catalog(catalog)
+        .relay(relay)
+        .seed_from(|_name| None)
+        .start()
+        .await
+        .expect("the store must open")
 }
 
 /// The configuration a deployment boots with, pointed at the fake Stripe.
@@ -705,6 +761,17 @@ async fn the_environment_seeds_each_credential_once() {
         "the store is the source of truth once it holds a name"
     );
 
+    // A variable left behind is not even validated once the store holds the
+    // name: a malformed one does not stop the boot.
+    let malformed = [("STRIPE_SECRET_KEY", "pk_live_left_behind")];
+    let fourth = open(&pool, &config, &github_base, &malformed, &relayed).await;
+    assert_eq!(
+        fourth
+            .get("STRIPE_SECRET_KEY")
+            .map(|value| value.expose().to_owned()),
+        Some("sk_test_seeded_generated".to_owned())
+    );
+
     // A cleared credential stays cleared, whatever the environment still says.
     let mut connection = pool.get().await.expect("a connection");
     second
@@ -1130,6 +1197,201 @@ async fn a_setting_declared_a_secret_later_is_sealed_and_never_served() {
 }
 
 #[tokio::test]
+async fn a_verdict_about_a_replaced_value_is_dropped() {
+    let Some(database) = TestDatabase::create("credentials_stale_verdict").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+    let (stripe_base, _stripe_log) = fake_stripe().await;
+    let config = config(&stripe_base, &SecretKey::generate());
+    let held = HeldCheck::default();
+    let catalog = Catalog::framework()
+        .define(Definition::secret("ACME_TOKEN", "Acme", "Token").check(held.clone()));
+    let credentials = open_with(&harness.pool, &config, catalog, Relayed::default()).await;
+    let (_operator, operator_id) = platform_account(&harness, "operator").await;
+
+    let mut connection = harness.pool.get().await.expect("a connection");
+    let context = anubis::audit::Context::system();
+    credentials
+        .set(&mut connection, &context, "ACME_TOKEN", "old-token", None)
+        .await
+        .expect("stored");
+    credentials.refresh().await.expect("reloads");
+
+    // The check of the old value is in flight when the operator replaces it.
+    let checking = tokio::spawn({
+        let credentials = credentials.clone();
+        async move { credentials.verify("ACME_TOKEN").await }
+    });
+    held.entered.notified().await;
+    credentials
+        .set(&mut connection, &context, "ACME_TOKEN", "new-token", None)
+        .await
+        .expect("replaced");
+    held.release.notify_one();
+    let verdict = checking
+        .await
+        .expect("the check finishes")
+        .expect("the check answers");
+    assert_eq!(
+        verdict,
+        Verdict::Refused("the provider refused old-token".to_owned())
+    );
+
+    // The refusal was about the old value, so nothing is recorded against the new one.
+    let refused_at: Option<chrono::DateTime<Utc>> = credentials::table
+        .filter(credentials::name.eq("ACME_TOKEN"))
+        .select(credentials::refused_at)
+        .first(&mut connection)
+        .await
+        .expect("the row reads");
+    assert!(refused_at.is_none(), "the replacement was never refused");
+    assert!(notices(&harness.pool, operator_id).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failing_pass_still_leaves_tomorrows_waiting() {
+    let Some(database) = TestDatabase::create("credentials_pass_chain").await else {
+        return;
+    };
+    let pool = database.pool().await;
+    let (stripe_base, _stripe_log) = fake_stripe().await;
+    let config = config(&stripe_base, &SecretKey::generate());
+    let credentials = open_with(
+        &pool,
+        &config,
+        Catalog::framework(),
+        RefusingRelay("credential.expiring"),
+    )
+    .await;
+
+    let mut connection = pool.get().await.expect("a connection");
+    let context = anubis::audit::Context::system();
+    for (name, value) in [
+        ("MAIL_FROM", "Acme <a@acme.example>"),
+        ("DKIM_SELECTOR", "mail"),
+    ] {
+        credentials
+            .set(
+                &mut connection,
+                &context,
+                name,
+                value,
+                Some(Utc::now() + TimeDelta::days(5)),
+            )
+            .await
+            .expect("stored");
+    }
+    diesel::delete(jobs::table.filter(jobs::kind.eq("check_credentials")))
+        .execute(&mut connection)
+        .await
+        .expect("the boot's pass is taken away");
+
+    // The relay refuses every expiry warning; the pass still finishes, and
+    // tomorrow's is waiting whatever happened to today's.
+    credentials
+        .run_checks(CheckCredentials {
+            scheduled_for: Utc::now(),
+        })
+        .await
+        .expect("one row's warning cannot fail the pass");
+    let waiting: Vec<chrono::DateTime<Utc>> = jobs::table
+        .filter(jobs::kind.eq("check_credentials"))
+        .select(jobs::run_at)
+        .load(&mut connection)
+        .await
+        .expect("the queue reads");
+    assert_eq!(waiting.len(), 1);
+    assert!(
+        waiting[0] > Utc::now() + TimeDelta::hours(23),
+        "{waiting:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_saved_value_answers_as_saved_when_its_check_cannot_be_recorded() {
+    let Some(database) = TestDatabase::create("credentials_saved_check").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+    let (stripe_base, _stripe_log) = fake_stripe().await;
+    let config = config(&stripe_base, &SecretKey::generate());
+    let credentials = open_with(
+        &harness.pool,
+        &config,
+        Catalog::framework(),
+        RefusingRelay("credential.failed"),
+    )
+    .await;
+    let routes = operator_routes(&harness.pool, &config, &credentials);
+    let (operator, _operator_id) = platform_account(&harness, "operator").await;
+
+    let (status, _headers, body) = send(
+        &routes,
+        "PUT",
+        "/platform/credentials/STRIPE_SECRET_KEY",
+        Some(&json!({ "value": REVOKED_STRIPE_KEY })),
+        Some(&operator),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the value is stored: {body}");
+    assert_eq!(body["check"]["outcome"], "unavailable", "body: {body}");
+    assert_eq!(body["credential"]["status"], "unverified", "body: {body}");
+}
+
+#[tokio::test]
+async fn a_process_on_the_old_key_keeps_the_values_it_held() {
+    let Some(database) = TestDatabase::create("credentials_old_key").await else {
+        return;
+    };
+    let pool = database.pool().await;
+    let (stripe_base, _stripe_log) = fake_stripe().await;
+    let github_base = fake_github().await;
+    let old_key = SecretKey::generate();
+    let relayed = Relayed::default();
+    let seeds = [("STRIPE_SECRET_KEY", "sk_test_before_rotation")];
+    let old_process = open(
+        &pool,
+        &config(&stripe_base, &old_key),
+        &github_base,
+        &seeds,
+        &relayed,
+    )
+    .await;
+
+    // A rotation reseals the value under a key this process does not have.
+    let new_key = SecretKey::generate();
+    let mut connection = pool.get().await.expect("a connection");
+    diesel::update(credentials::table.filter(credentials::name.eq("STRIPE_SECRET_KEY")))
+        .set(credentials::sealed_value.eq(secret_box::encrypt(&new_key, "sk_test_before_rotation")))
+        .execute(&mut connection)
+        .await
+        .expect("resealed");
+
+    let waited = tokio::time::timeout(PROPAGATION_TIMEOUT, async {
+        let unreadable = || {
+            old_process
+                .problems()
+                .iter()
+                .any(|problem| problem.starts_with("STRIPE_SECRET_KEY cannot be opened"))
+        };
+        while !unreadable() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "the old process never heard the reseal");
+    assert_eq!(
+        old_process
+            .get("STRIPE_SECRET_KEY")
+            .map(|value| value.expose().to_owned()),
+        Some("sk_test_before_rotation".to_owned()),
+        "stale rather than switched off"
+    );
+    assert!(old_process.stripe().is_some(), "billing stays on");
+}
+
+#[tokio::test]
 async fn rotating_the_key_reseals_every_stored_secret() {
     let Some(database) = TestDatabase::create("credentials_rotation").await else {
         return;
@@ -1196,6 +1458,10 @@ async fn rotating_the_key_reseals_every_stored_secret() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one narrative: a token stored, checked, refused in use, and accepted again"
+)]
 async fn error_reports_file_with_the_stored_github_token() {
     let Some(database) = TestDatabase::create("credentials_github").await else {
         return;
@@ -1269,29 +1535,72 @@ async fn error_reports_file_with_the_stored_github_token() {
     );
     assert_eq!(source.as_deref(), Some("provider"));
 
-    // A filing GitHub refuses is recorded against the token, and warns once.
-    tracker
-        .record(Usage::Refused("GitHub refused the token (401)."))
-        .await;
-    tracker
-        .record(Usage::Refused("GitHub refused the token (401)."))
-        .await;
-    assert_eq!(
-        notices(&harness.pool, operator_id).await,
-        [(
-            "credential.failed".to_owned(),
-            "Error reports GitHub token was refused".to_owned()
-        )]
-    );
-    tracker.record(Usage::Accepted).await;
-    let refused_at: Option<chrono::DateTime<Utc>> = credentials::table
-        .filter(credentials::name.eq("REPORTING_GITHUB_TOKEN"))
-        .select(credentials::refused_at)
-        .first(&mut connection)
+    // GitHub's own expiry replacing the typed one is a change like any other:
+    // audited, and relayed, as the system's.
+    let expiry_moves: Vec<Value> = audited(&harness.pool)
         .await
-        .expect("the row reads");
+        .into_iter()
+        .filter(|(action, _label, _changes)| action == "credential.expiry_changed")
+        .map(|(_action, _label, changes)| changes)
+        .collect();
+    assert_eq!(expiry_moves.len(), 1, "{expiry_moves:?}");
+    assert_eq!(
+        expiry_moves[0]["expires_at"]["new"],
+        "2027-03-01T12:00:00+00:00"
+    );
+    assert!(relayed.events().iter().any(|event| matches!(
+        event,
+        Event::Changed {
+            change: Change::ExpiryChanged,
+            by: None,
+            ..
+        }
+    )));
+
+    // A filing GitHub refuses is recorded against the token, and warns once.
+    let refused = Usage::Refused("GitHub refused the request (403). The token needs Issues.");
+    tracker.record(&target, refused).await;
+    tracker.record(&target, refused).await;
+    let failed = || async {
+        notices(&harness.pool, operator_id)
+            .await
+            .into_iter()
+            .filter(|(kind, _title)| kind == "credential.failed")
+            .count()
+    };
+    assert_eq!(failed().await, 1);
+    let refused_at = || async {
+        let mut connection = harness.pool.get().await.expect("a connection");
+        credentials::table
+            .filter(credentials::name.eq("REPORTING_GITHUB_TOKEN"))
+            .select(credentials::refused_at)
+            .first::<Option<chrono::DateTime<Utc>>>(&mut connection)
+            .await
+            .expect("the row reads")
+    };
+
+    // The daily check reads the repository, which says nothing of the write a
+    // filing was refused: the refusal stands, and nobody is told again.
+    credentials
+        .verify("REPORTING_GITHUB_TOKEN")
+        .await
+        .expect("the check runs");
+    tracker.record(&target, refused).await;
     assert!(
-        refused_at.is_none(),
+        refused_at().await.is_some(),
+        "a passing read does not clear it"
+    );
+    assert_eq!(failed().await, 1, "the same refusal is not news twice");
+
+    // What GitHub said about a token since replaced is about nothing stored.
+    let replaced = Target::new("acme/app", "github_pat_replaced_since").expect("a target");
+    tracker.record(&replaced, Usage::Accepted).await;
+    assert!(refused_at().await.is_some());
+
+    // A filing GitHub accepts clears it.
+    tracker.record(&target, Usage::Accepted).await;
+    assert!(
+        refused_at().await.is_none(),
         "a filing GitHub accepts clears the refusal"
     );
 }

@@ -31,6 +31,7 @@ pub(super) struct Row {
     pub(super) verified_at: Option<DateTime<Utc>>,
     pub(super) refused_at: Option<DateTime<Utc>>,
     pub(super) refusal: Option<String>,
+    pub(super) refused_in_use: bool,
     pub(super) value_set_at: Option<DateTime<Utc>>,
 }
 
@@ -59,6 +60,7 @@ pub(super) struct Write {
     pub(super) verified_at: Option<DateTime<Utc>>,
     pub(super) refused_at: Option<DateTime<Utc>>,
     pub(super) refusal: Option<String>,
+    pub(super) refused_in_use: bool,
     pub(super) value_set_at: Option<DateTime<Utc>>,
     pub(super) value_set_by: Option<Uuid>,
 }
@@ -98,6 +100,7 @@ impl Write {
             verified_at: None,
             refused_at: None,
             refusal: None,
+            refused_in_use: false,
             value_set_at: Some(Utc::now()),
             value_set_by: by,
         }
@@ -116,6 +119,7 @@ impl Write {
             verified_at: None,
             refused_at: None,
             refusal: None,
+            refused_in_use: false,
             value_set_at: Some(Utc::now()),
             value_set_by: by,
         }
