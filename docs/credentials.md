@@ -109,7 +109,7 @@ credentials.clear(&mut connection, &context, "OVH_APPLICATION_SECRET").await?;
 
 Each runs in a transaction on the caller's connection, or a savepoint of the caller's own, so a write joins the change it belongs to. A new value forgets everything known about the one it replaced: when it was checked, what the provider said, the warnings it earned, and its expiry unless a new one is given.
 
-A name nobody declared is accepted too, and stored as a secret. That is for a feature keeping values of its own, such as one staff channel's webhook address: the feature declares nothing, owns the name, and manages it through its own screens. The operator routes reach declared names only.
+A name nobody declared is accepted too, and stored as a secret. That is for a feature keeping values of its own, such as one [staff channel's](staff-channels.md) webhook address: the feature declares nothing, owns the name, and manages it through its own screens. The operator routes reach declared names only. Such a name is sealed, audited, and recorded against like any other, and the feature that owns it is the one to tell people about it: the store never relays it, never warns operators about it, and never names it in a notice, because the operators' screen does not list it and a notice naming `STAFF_CHANNEL_...` would lead nowhere.
 
 Every write is recorded in the audit log as `credential.set`, `credential.replaced`, `credential.expiry_changed`, or `credential.cleared` against the subject `Platform::Credential`, labelled with the name, at the platform tier (neither a team nor an organization). The only field a change set ever names is `expires_at`.
 
@@ -156,7 +156,7 @@ The same news goes beyond the application through a `Relay` the application hand
 | `Event::Expiring` | `credential.expiring` | Each expiry warning, with the days left |
 | `Event::Failed` | `credential.failed` | A provider's first refusal, with its words |
 
-No event carries a value. The staff channels relay them to Slack and Discord.
+No event carries a value, and a name nobody declared is never relayed. `anubis::staff_channels::CredentialRelay` is the relay that posts them to the [staff channels](staff-channels.md) subscribed to them; it holds nothing, so it is handed to the builder before anything needs the store.
 
 ## The operator surface
 

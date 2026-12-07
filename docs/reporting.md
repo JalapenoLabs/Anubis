@@ -65,6 +65,10 @@ A fingerprint is SHA-256 over the source, the kind, the subject, and the normali
 
 Counting is an upsert under the row's lock, so a burst of a new fault files once. A filing marks the row `create_unconfirmed` before the request goes out, and a later attempt that sees it searches the tracker for an open issue carrying the fingerprint in its body before creating, adopting what it finds.
 
+## In the staff channels
+
+A filing that opens an issue (a new fault, or one back after its issue was closed) posts `error_report.filed` to the [staff channels](staff-channels.md) that subscribe to it, linking to the issue, and the hourly recheck that tells an open issue how often its fault happened since posts `error_report.recurring` with the count. Each is written in the transaction that records the filing or the count, so a filing recorded is a filing announced, once. Both follow the tracker: a deployment with no tracker configured counts faults and posts nothing about them.
+
 ## Redaction
 
 Every text a report holds passes through `reporting::redact` as it is built: credential headers, bearer and basic credentials, secret-named fields in a query or JSON, credentials in a URL, vendor key shapes (`ghp_`, `github_pat_`, `sk-ant-`, `sk-`, `AIza`, `xox`, `AKIA`), JSON web tokens, PEM private keys, and every email address. Issue bodies render every value as a code span or a fenced block that cannot be escaped, so nothing a failure said renders as markdown or mentions anybody.
