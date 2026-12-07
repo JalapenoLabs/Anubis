@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anubis::billing::PlanSet;
 use anubis::config::AppConfig;
+use anubis::credentials::Credentials;
 use anubis::roles::RoleSet;
 use anubis::schema::{organization_memberships, organizations, subscriptions};
 use axum::extract::State;
@@ -188,9 +189,10 @@ fn config(api_base: &str) -> AppConfig {
 fn billing_router(pool: anubis::db::DbPool, config: &AppConfig) -> Router {
     let roles = RoleSet::from_yaml(ROLES_YML).expect("roles must parse");
     let plans = PlanSet::from_yaml(BILLING_YML).expect("plans must parse");
+    let credentials = Credentials::from_config(config);
     Router::new().nest(
         "/billing",
-        anubis::billing::router(pool, roles, plans, config),
+        anubis::billing::router(pool, roles, plans, config, &credentials),
     )
 }
 
@@ -210,6 +212,26 @@ async fn insert_subscription(
             subscriptions::plan_key.eq("pro"),
             subscriptions::stripe_subscription_id.eq(stripe_subscription_id.to_owned()),
             subscriptions::status.eq(status.to_owned()),
+            subscriptions::billing_interval.eq("monthly"),
+        ))
+        .execute(connection)
+        .await
+}
+
+/// Writes one subscription paying for a `Server` record, the way Stripe's events do.
+async fn insert_subject_subscription(
+    connection: &mut diesel_async::AsyncPgConnection,
+    organization_id: Uuid,
+    stripe_subscription_id: &str,
+    server_id: Uuid,
+) -> QueryResult<usize> {
+    diesel::insert_into(subscriptions::table)
+        .values((
+            subscriptions::organization_id.eq(organization_id),
+            subscriptions::subject_type.eq("Server"),
+            subscriptions::subject_id.eq(server_id),
+            subscriptions::stripe_subscription_id.eq(stripe_subscription_id.to_owned()),
+            subscriptions::status.eq("active"),
             subscriptions::billing_interval.eq("monthly"),
         ))
         .execute(connection)
@@ -478,6 +500,89 @@ async fn checkout_refuses_a_plan_nobody_can_buy() {
     );
 }
 
+/// A guest reaches only what was granted by name, so a role carrying
+/// `Billing::Subscription.update` organization-wide spends nothing in their
+/// hands and shows them none of the records the organization pays for: the
+/// organization standing counts only for full members and administrators.
+#[tokio::test]
+async fn a_guest_holding_the_billing_role_spends_nothing() {
+    let Some(database) = TestDatabase::create("billing_flow").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+    let (stripe_base, _stripe_log) = start_mock_stripe().await;
+    let config = config(&stripe_base);
+    let billing = billing_router(harness.pool.clone(), &config);
+
+    let owner = register(
+        &harness.router,
+        &format!("owner-{}@example.com", Uuid::new_v4()),
+    )
+    .await;
+    let organization_id = bootstrapped_organization(&harness.router, &owner).await;
+    let path = format!("/billing/organizations/{organization_id}");
+
+    let guest_email = format!("guest-{}@example.com", Uuid::new_v4());
+    let guest = register(&harness.router, &guest_email).await;
+    let mut connection = harness.pool.get().await.expect("a connection");
+    let guest_id: Uuid = anubis::schema::users::table
+        .filter(anubis::schema::users::email.eq(&guest_email))
+        .select(anubis::schema::users::id)
+        .first(&mut connection)
+        .await
+        .expect("the account must exist");
+    let membership_id: Uuid = diesel::insert_into(organization_memberships::table)
+        .values((
+            organization_memberships::organization_id.eq(organization_id),
+            organization_memberships::user_id.eq(guest_id),
+            organization_memberships::access.eq("guest"),
+        ))
+        .returning(organization_memberships::id)
+        .get_result(&mut connection)
+        .await
+        .expect("the membership must insert");
+
+    let roles_path = format!("/tenancy/organizations/{organization_id}/roles");
+    let (status, _headers, listing) =
+        send(&harness.router, "GET", &roles_path, None, Some(&owner)).await;
+    assert_eq!(status, StatusCode::OK, "body: {listing}");
+    let billing_role = listing["roles"]
+        .as_array()
+        .expect("the listing carries roles")
+        .iter()
+        .find(|role| role["key"] == "billing")
+        .and_then(|role| role["id"].as_str())
+        .expect("every organization is offered the billing role")
+        .to_owned();
+    let (status, _headers, body) = send(
+        &harness.router,
+        "PATCH",
+        &format!("/tenancy/organizations/{organization_id}/members/{membership_id}"),
+        Some(&json!({ "role_ids": [billing_role] })),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let (status, _headers, body) = send(&billing, "GET", &path, None, Some(&guest)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(
+        body["subscriptions"].is_null(),
+        "a guest is not shown what each record costs: {body}",
+    );
+    for endpoint in ["checkout", "portal", "reconcile"] {
+        let (status, _headers, body) = send(
+            &billing,
+            "POST",
+            &format!("{path}/{endpoint}"),
+            Some(&json!({ "plan_key": "pro", "interval": "monthly" })),
+            Some(&guest),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "for {endpoint}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn only_members_who_may_spend_money_reach_the_write_endpoints() {
     let Some(database) = TestDatabase::create("billing_flow").await else {
@@ -509,7 +614,6 @@ async fn only_members_who_may_spend_money_reach_the_write_endpoints() {
         .values((
             organization_memberships::organization_id.eq(organization_id),
             organization_memberships::user_id.eq(plain_id),
-            organization_memberships::roles.eq(vec!["default".to_owned()]),
         ))
         .execute(&mut harness.pool.get().await.expect("a connection"))
         .await
@@ -617,12 +721,16 @@ async fn without_a_stripe_key_reading_works_and_buying_says_so() {
     }
 }
 
-/// A subscription belongs to exactly one organization at a time.
+/// An organization holds one live plan subscription, and one per record beside it.
 ///
-/// The database enforces it rather than the handler, because two events
+/// The database enforces both rather than the handler, because two events
 /// arriving at once would otherwise each write a row and neither would know.
 #[tokio::test]
-async fn an_organization_holds_one_live_subscription_at_a_time() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one narrative walking both live-subscription rules and the plan-or-subject check"
+)]
+async fn an_organization_holds_one_live_plan_subscription_and_one_per_record() {
     let Some(database) = TestDatabase::create("billing_flow").await else {
         return;
     };
@@ -637,27 +745,102 @@ async fn an_organization_holds_one_live_subscription_at_a_time() {
 
     insert_subscription(&mut connection, organization_id, "sub_first", "active")
         .await
-        .expect("the first subscription must insert");
+        .expect("the first plan subscription must insert");
     insert_subscription(&mut connection, organization_id, "sub_second", "trialing")
         .await
-        .expect_err("a second live subscription must be refused");
+        .expect_err("a second live plan subscription must be refused");
+
+    // Subscriptions paying for the organization's records sit beside the plan
+    // subscription, as many as it has records, but a record is paid for once.
+    let first_server = Uuid::new_v4();
+    let second_server = Uuid::new_v4();
+    insert_subject_subscription(
+        &mut connection,
+        organization_id,
+        "sub_server_1",
+        first_server,
+    )
+    .await
+    .expect("a subscription for a record lives beside the plan one");
+    insert_subject_subscription(
+        &mut connection,
+        organization_id,
+        "sub_server_2",
+        second_server,
+    )
+    .await
+    .expect("and so does one for a second record");
+    insert_subject_subscription(
+        &mut connection,
+        organization_id,
+        "sub_server_3",
+        first_server,
+    )
+    .await
+    .expect_err("a second live subscription for one record must be refused");
+
+    // A subscription buys a plan or a record, never both and never neither.
+    let refused = diesel::insert_into(subscriptions::table)
+        .values((
+            subscriptions::organization_id.eq(organization_id),
+            subscriptions::plan_key.eq("pro"),
+            subscriptions::subject_type.eq("Server"),
+            subscriptions::subject_id.eq(Uuid::new_v4()),
+            subscriptions::stripe_subscription_id.eq("sub_both"),
+            subscriptions::status.eq("active"),
+            subscriptions::billing_interval.eq("monthly"),
+        ))
+        .execute(&mut connection)
+        .await;
+    refused.expect_err("a subscription naming a plan and a record must be refused");
+    let refused = diesel::insert_into(subscriptions::table)
+        .values((
+            subscriptions::organization_id.eq(organization_id),
+            subscriptions::stripe_subscription_id.eq("sub_neither"),
+            subscriptions::status.eq("active"),
+            subscriptions::billing_interval.eq("monthly"),
+        ))
+        .execute(&mut connection)
+        .await;
+    refused.expect_err("a subscription naming neither must be refused");
 
     // A subscription that is over holds no slot, so the next one may start.
     diesel::update(subscriptions::table)
-        .filter(subscriptions::stripe_subscription_id.eq("sub_first"))
+        .filter(subscriptions::stripe_subscription_id.eq_any(["sub_first", "sub_server_1"]))
         .set(subscriptions::status.eq("canceled"))
         .execute(&mut connection)
         .await
-        .expect("the subscription must update");
+        .expect("the subscriptions must update");
     insert_subscription(&mut connection, organization_id, "sub_second", "trialing")
         .await
-        .expect("a new subscription may start once the old one ended");
+        .expect("a new plan subscription may start once the old one ended");
+    insert_subject_subscription(
+        &mut connection,
+        organization_id,
+        "sub_server_3",
+        first_server,
+    )
+    .await
+    .expect("and a record may be paid for again once its subscription ended");
 
-    let live: Value = json!(
+    let plan: Value = json!(
         anubis::billing::Subscription::current_for_organization(&mut connection, organization_id)
             .await
             .expect("the query must run")
             .map(|subscription| subscription.stripe_subscription_id)
     );
-    assert_eq!(live, json!("sub_second"));
+    assert_eq!(plan, json!("sub_second"));
+
+    let live: Vec<String> =
+        anubis::billing::Subscription::live_for_organization(&mut connection, organization_id)
+            .await
+            .expect("the query must run")
+            .into_iter()
+            .map(|subscription| subscription.stripe_subscription_id)
+            .collect();
+    assert_eq!(
+        live,
+        ["sub_second", "sub_server_2", "sub_server_3"],
+        "the plan subscription first, then the records oldest first",
+    );
 }

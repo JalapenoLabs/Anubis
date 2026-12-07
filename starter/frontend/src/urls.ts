@@ -32,7 +32,55 @@ export const UrlTree = {
    * `/billing`: the backend reserves that prefix for the API itself.
    */
   organizationBilling: '/organizations/:organizationId/billing',
+  /** The prepaid credit ledger: every top-up, recharge, spend, and refund. */
+  organizationBillingActivity: '/organizations/:organizationId/billing/activity',
+  /** The organization's roles, highest first: the role editor's list. */
+  organizationRoles: '/organizations/:organizationId/roles',
+  /** One role's own page, where it is renamed, recoloured, and given permissions. */
+  organizationRole: '/organizations/:organizationId/roles/:roleId',
+  /** Making a role, on a page of its own. */
+  organizationRoleNew: '/organizations/:organizationId/roles/new',
+  /** Which teams reach the records the organization owns directly. */
+  organizationAccess: '/organizations/:organizationId/access',
   claimInvitation: '/claim-invitation',
+  /**
+   * Where a connecting program such as Claude Code sends the person to approve
+   * it.
+   *
+   * The backend redirects here from `/oauth/authorize`, so the path is a
+   * contract with `anubis::oauth_server::CONSENT_PATH` rather than a free
+   * choice, the same way the billing screen's is. Not under `/oauth`: the
+   * backend reserves that prefix for the protocol itself.
+   */
+  consent: '/consent',
+  /**
+   * Where a person types the code a device without a browser shows, such as a
+   * server agent signing in.
+   *
+   * The backend hands this URL to the device as its verification URI and
+   * returns the browser here once the person decided, so the path is a
+   * contract with `anubis::oauth_server::DEVICE_PATH`, like the consent
+   * screen's. Named for RFC 8628's verification URI rather than `device`,
+   * which is the key `anubis scaffold model Device` writes here.
+   */
+  deviceVerification: '/device',
+  /**
+   * The deployment's credentials: Stripe's keys, the mail relay, sign-in
+   * providers, and the application's own, for its operators.
+   *
+   * Not `/platform`: the backend reserves that prefix for the API itself, so a
+   * client route under it would answer JSON on a cold load. Operators' notices
+   * about a credential link here (`anubis::credentials::DEFAULT_NOTIFICATION_HREF`).
+   */
+  operatorCredentials: '/operator/credentials',
+  /**
+   * The deployment's staff channels: the Slack and Discord channels its events
+   * are posted to, for its operators. Operators' notices about a paused
+   * channel link here (`anubis::staff_channels::DEFAULT_NOTIFICATION_HREF`).
+   */
+  operatorStaffChannels: '/operator/staff-channels',
+  operatorStaffChannelNew: '/operator/staff-channels/new',
+  operatorStaffChannel: '/operator/staff-channels/:channelId',
   creativeConcepts: '/creative-concepts',
   creativeConcept: '/creative-concepts/:creativeConceptId',
   /**
@@ -67,6 +115,18 @@ export const DESTINATION_PARAM = 'next'
  * another system's failure; the page maps the code to a translated string.
  */
 export const AUTH_ERROR_PARAM = 'error'
+/** Query parameter naming the authorization request the consent screen shows. */
+export const CONSENT_REQUEST_PARAM = 'request'
+/**
+ * Query parameter a device's link to the code-entry page carries its code in,
+ * `anubis::oauth_server::USER_CODE_PARAM` on the backend.
+ */
+export const DEVICE_USER_CODE_PARAM = 'user_code'
+/**
+ * Query parameter the backend returns the browser to the code-entry page
+ * with once the person decided, `approved` or `denied`.
+ */
+export const DEVICE_RESULT_PARAM = 'result'
 
 // ///////////////////////////// //
 //         Link factories        //
@@ -133,6 +193,11 @@ export function getOauthStartUrl(provider: string, destination: string | null | 
   return `/auth/oauth/${provider}/start?${DESTINATION_PARAM}=${encodeURIComponent(safeDestination)}`
 }
 
+/** The consent screen for one authorization request. */
+export function getConsentRequestUrl(requestId: string): string {
+  return `${UrlTree.consent}?${CONSENT_REQUEST_PARAM}=${encodeURIComponent(requestId)}`
+}
+
 export function getTeamSettingsUrl(teamId: string): string {
   return UrlTree.teamSettings.replace(':teamId', teamId)
 }
@@ -151,6 +216,32 @@ export function getOrganizationSettingsUrl(organizationId: string): string {
 
 export function getOrganizationBillingUrl(organizationId: string): string {
   return UrlTree.organizationBilling.replace(':organizationId', organizationId)
+}
+
+export function getOrganizationBillingActivityUrl(organizationId: string): string {
+  return UrlTree.organizationBillingActivity.replace(':organizationId', organizationId)
+}
+
+export function getOrganizationRolesUrl(organizationId: string): string {
+  return UrlTree.organizationRoles.replace(':organizationId', organizationId)
+}
+
+export function getOrganizationAccessUrl(organizationId: string): string {
+  return UrlTree.organizationAccess.replace(':organizationId', organizationId)
+}
+
+export function getOrganizationRoleNewUrl(organizationId: string): string {
+  return UrlTree.organizationRoleNew.replace(':organizationId', organizationId)
+}
+
+export function getOrganizationRoleUrl(organizationId: string, roleId: string): string {
+  return UrlTree.organizationRole
+    .replace(':organizationId', organizationId)
+    .replace(':roleId', roleId)
+}
+
+export function getOperatorStaffChannelUrl(channelId: string): string {
+  return UrlTree.operatorStaffChannel.replace(':channelId', channelId)
 }
 
 export function getCreativeConceptUrl(creativeConceptId: string): string {

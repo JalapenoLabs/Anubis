@@ -94,12 +94,18 @@ enum Command {
 enum SecretCommand {
     /// Print a fresh `ANUBIS_SECRET_KEY`.
     Generate,
+    /// Seal every stored secret again under `ANUBIS_SECRET_KEY`.
+    ///
+    /// Opens what `ANUBIS_PREVIOUS_SECRET_KEY` sealed and seals it under the
+    /// current key: the credentials store, TOTP seeds, and outgoing webhook
+    /// signing secrets. Reads `DATABASE_URL`. Safe to run again.
+    Rotate,
 }
 
 #[derive(Debug, Subcommand)]
 enum ScaffoldCommand {
-    /// Generate a model's backend slice: migration, schema, model, routes,
-    /// permissions, and an integration test.
+    /// Generate a model's full-stack slice: migration, schema, model, routes,
+    /// permissions, an integration test, and its pages.
     Model {
         /// The model name, e.g. `Project`.
         model: String,
@@ -107,6 +113,10 @@ enum ScaffoldCommand {
         ownership: String,
         /// Fields as `name:type`, e.g. `name:text_field`.
         fields: Vec<String>,
+        /// Write the backend half alone, for an application that keeps a
+        /// frontend of its own (or has none) and so carries no template pages.
+        #[arg(long)]
+        backend_only: bool,
     },
     /// Print how to enable an OAuth sign-in provider: its redirect URI and the
     /// two variables that turn its button on. Writes no file.
@@ -123,6 +133,9 @@ enum ScaffoldCommand {
         owner: String,
         /// The side it reaches, e.g. `tag_id{class_name=Tag}`.
         target: String,
+        /// Write the backend half alone, leaving out the join's route module.
+        #[arg(long)]
+        backend_only: bool,
     },
     /// Generate a receiving endpoint for a third party's webhooks: the table
     /// they are stored in, the route that stores them, the signature check, and
@@ -138,6 +151,9 @@ enum ScaffoldCommand {
         model: String,
         /// The field as `name:type`, e.g. `priority:text_field`.
         field: String,
+        /// Write the backend half alone, leaving the model's pages untouched.
+        #[arg(long)]
+        backend_only: bool,
     },
 }
 
@@ -212,19 +228,40 @@ fn main() -> ExitCode {
                     model,
                     ownership,
                     fields,
+                    backend_only,
                 },
-        } => cli::scaffold::model(&model, &ownership, &fields),
+        } => cli::scaffold::model(
+            &model,
+            &ownership,
+            &fields,
+            cli::scaffold::Slice::from_backend_only(backend_only),
+        ),
         Command::Scaffold {
             command:
                 ScaffoldCommand::Join {
                     model,
                     owner,
                     target,
+                    backend_only,
                 },
-        } => cli::scaffold::join(&model, &owner, &target),
+        } => cli::scaffold::join(
+            &model,
+            &owner,
+            &target,
+            cli::scaffold::Slice::from_backend_only(backend_only),
+        ),
         Command::Scaffold {
-            command: ScaffoldCommand::Field { model, field },
-        } => cli::scaffold::field(&model, &field),
+            command:
+                ScaffoldCommand::Field {
+                    model,
+                    field,
+                    backend_only,
+                },
+        } => cli::scaffold::field(
+            &model,
+            &field,
+            cli::scaffold::Slice::from_backend_only(backend_only),
+        ),
         Command::Scaffold {
             command: ScaffoldCommand::Oauth { provider },
         } => cli::scaffold::oauth(&provider),
@@ -246,6 +283,9 @@ fn main() -> ExitCode {
         Command::Secret {
             command: SecretCommand::Generate,
         } => cli::secret::generate(),
+        Command::Secret {
+            command: SecretCommand::Rotate,
+        } => cli::secret::rotate(),
     }
 }
 

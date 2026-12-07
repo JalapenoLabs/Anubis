@@ -33,7 +33,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 
 Mounting is one call. `anubis::api::v1::router_with(pool, application_router, document)` serves the framework's endpoints, the application's, the merged document at `/api/v1/openapi.json`, and the Scalar docs at `/api/v1/docs`.
 
-**What a token may do.** A platform application is created by a team admin, belongs to the team rather than to any member, and therefore acts with that team's full rights: `ApiCaller::require` authorizes against the compiled `roles.yml` holding the `admin` role, exactly as Bullet Train scopes a team token. Authorization is still the one permissions module, so a model no role may touch is refused on the API too, and a future per-application scope narrows the role list rather than introducing a second permission system. The token's team is the whole ownership chain: a record belonging to another team answers `404`, identically to one that does not exist.
+**What a token may do.** A platform application is created by a team administrator, belongs to the team rather than to any member, and therefore acts with that team's full rights: `ApiCaller::require` authorizes against the compiled `admin` grants of `roles.yml`, exactly as Bullet Train scopes a team token. It never reads the organization's runtime roles, because a token has no rank on the organization's ladder and no hierarchy to answer to; that is also why minting one stays with the administrator role. Authorization is still the one permissions module, so a model no role may touch is refused on the API too, and a future per-application scope narrows the role list rather than introducing a second permission system. The token's team is the whole ownership chain: a record belonging to another team answers `404`, identically to one that does not exist.
 
 **One serializer, two surfaces.** The generated handlers share the account handlers' request bodies and their `View` struct, so a column added by `anubis scaffold field` reaches the published contract with no second declaration. The `serde(flatten)` in the view reaches OpenAPI as a composition of the record's own schema, and the generated TypeScript renders it as an intersection.
 
@@ -68,6 +68,8 @@ The framework implements the convention once: handlers take `anubis::http::ListP
 
 Every response, on every route, carries an `x-request-id` and the framework's security headers, and every request runs under a timeout. Cross-origin access is off until `CORS_ALLOWED_ORIGINS` names exact origins; the `/api/v1` bearer-token surface is what that exists for, since session cookies stay same-origin. [The server](server.md) covers the whole serve path, the headers, and the liveness and readiness probes.
 
+A route may also answer with a Server-Sent Events stream of its own, such as a record's log tail under `/api/v1`, through `anubis::realtime::Channels::stream` and the `Subscriber` extractor. Such a stream is session-authenticated, because a browser is what reads it, and it resumes, heartbeats, and drains exactly as `/realtime` does; [realtime.md](realtime.md#serving-a-stream-of-your-own) has the handler.
+
 ## Versioning
 
 `/api/v1` is stable once users build against it. A breaking change means minting `/api/v2` handlers and serializers while `/api/v1` continues to serve frozen behavior. The scaffolder always targets the newest version.
@@ -80,15 +82,35 @@ Handlers and serializers register with utoipa, producing an OpenAPI 3.1 document
 
 ## Authentication
 
-- **Browser**: Postgres-backed cookie sessions. The cookie carries an opaque 256-bit token (`HttpOnly`, `SameSite=Lax`, `Secure` in production); the database stores only the token's SHA-256, so a leaked database yields no usable sessions. Passwords hash with argon2id. Handlers require sign-in via the `CurrentUser` extractor.
+- **Browser**: cookie sessions, kept in Postgres by default or in Redis with `SESSION_STORE=redis`, behaving identically in either. The cookie carries an opaque 256-bit token (`HttpOnly`, `SameSite=Lax`, `Secure` in production); the store keeps only the token's SHA-256, so a leaked database or Redis snapshot yields no usable sessions. Passwords hash with argon2id. Handlers require sign-in via the `CurrentUser` extractor. See [sessions.md](sessions.md).
 - **Sign-in methods**: password; passwordless emailed 6-digit codes (10-minute life, attempt-limited, enumeration-safe); and passkeys (WebAuthn discoverable credentials, password-manager-first, cross-platform authenticators welcome).
 - **Second factor**: TOTP (authenticator apps) with QR enrollment and single-use recovery codes. When confirmed, password and email-code login answer a 5-minute challenge instead of a session; a passkey is multi-factor by construction and bypasses the challenge.
 - **OAuth**: OpenID Connect providers, one line of setup each. See [OAuth sign-in](#oauth-sign-in) below.
+- **Connected clients**: the other direction, a program such as Claude Code acting as the person through the MCP endpoint, with tokens from the framework's own OAuth 2.1 authorization server, and a program on a machine with no browser signing in with a device code. See [oauth-server.md](oauth-server.md) and [mcp.md](mcp.md).
 - **Secrets at rest**: recovery codes hash like every other token. A TOTP seed must be read back to compute the expected code, so it is encrypted instead, with AES-256-GCM under the application key in `ANUBIS_SECRET_KEY` (base64 for exactly 32 bytes, required in production; development and test fall back to a public built-in key and warn at startup). Stored values are versioned and self-describing, `v1:<nonce>:<ciphertext>`, so a future scheme can be added without a migration. Mint a key with `anubis secret generate`. A seed that no longer decrypts, because the key rotated, is discarded: the account drops back to single-factor login and the user enrolls again. Rotating therefore un-enrolls every second factor at once, by design; see [key rotation](architecture.md#secrets-at-rest-and-key-rotation). The same `anubis::auth::secret_box` module covers any later secret that needs recoverable storage.
 - **Account management routes**: profile (names, time zone, locale), avatar upload/serve/delete, signed-in password and email change, session listing and revocation, and password-confirmed account deletion.
-- **API**: per-team Platform Applications, each issuing bearer access tokens (Doorkeeper's role in Bullet Train). Tokens follow the framework discipline (256-bit, SHA-256 at rest, shown exactly once at creation or rotation) and do not expire; rotation and application deletion are the revocation paths. Management endpoints live under `/developers/teams/{team_id}/platform-applications` (create, list, delete, rotate-token), team-scoped through the `TeamMember` guard and restricted to the admin role. The `ApiCaller` extractor resolves `Authorization: Bearer` to the owning application and team, which scopes everything a v1 handler may touch, and `ApiCaller::require` authorizes the token's roles the way `TeamMember::require` authorizes a member's. The framework ships `GET /api/v1/team` as the pattern's reference endpoint; framework API serializers live in the version module (`TeamV1`) and freeze with it, and an application's live in each model's own module.
+- **Invitations from an operator**: `POST /auth/invitations/lookup` (`{token}`) answers `{email, expires_at}` for a live link, and `POST /auth/invitations/accept` (`{token, password, time_zone?, locale?}`) creates the invited account with its address verified and signs it in, answering `201` with the user like registration does. Every unusable token, whether unknown, used, revoked, or expired, answers the same `400` with the same sentence; an address that gained an account after the invitation went out answers `409`. The operator's half is `anubis::platform::Accounts`, behind the application's own routes. See [tenancy.md](tenancy.md#bringing-people-in).
+- **Temporary passwords**: an account an operator gave a temporary password signs in normally, and its user carries `password_change_required: true`. Until it changes its password, every authenticated route except `GET /auth/me` and `POST /auth/change-password` answers `403` with the code `password_change_required`; `POST /auth/logout` was never gated. Setting the temporary password also revokes every OAuth grant the account held, and so does completing a password reset; a voluntary password change keeps them (see [oauth-server.md](oauth-server.md#when-the-password-is-replaced)). A connected client's bearer token on `/mcp` is otherwise answered with the same `403`. Changing the password refuses a new one equal to the current one, and clears the flag. See [tenancy.md](tenancy.md#temporary-passwords).
+- **Preferences at sign-up**: `POST /auth/register` takes an optional `time_zone` and `locale` beside the credentials, so an account starts in the person's own zone rather than `UTC`. `register()` in `@jalapenolabs/anubis` sends the browser's zone (`Intl.DateTimeFormat().resolvedOptions().timeZone`) unless the caller names one, and sends a locale only when the application passes it, because only the application knows which languages it ships. Both are held to the bound `PATCH /auth/profile` applies, and a value outside it is dropped for the column default rather than refusing the sign-up: the browser chose it, not the person.
+- **API**: per-team Platform Applications, each issuing bearer access tokens (Doorkeeper's role in Bullet Train). Tokens follow the framework discipline (256-bit, SHA-256 at rest, shown exactly once at creation or rotation) and do not expire; rotation and application deletion are the revocation paths. Management endpoints live under `/developers/teams/{team_id}/platform-applications` (create, list, delete, rotate-token), team-scoped through the `TeamMember` guard and restricted to the administrator role. The `ApiCaller` extractor resolves `Authorization: Bearer` to the owning application and team, which scopes everything a v1 handler may touch, and `ApiCaller::require` authorizes the token's roles the way `TeamMember::require` authorizes a member's. The framework ships `GET /api/v1/team` as the pattern's reference endpoint; framework API serializers live in the version module (`TeamV1`) and freeze with it, and an application's live in each model's own module.
 
-Authorization is identical in both paths: the compiled `roles.yml` permissions module authorizes every request against the membership's roles and the resource's ownership chain.
+Authorization follows the same vocabulary in both paths: a session is authorized against the permissions the caller's roles carry where the resource sits (see [tenancy.md](tenancy.md#roles-and-permissions)), a token against the compiled `admin` grants, and both walk the resource's ownership chain.
+
+## Errors
+
+Every error, on every route, is `{"message": "..."}` with the status that classifies it, and the message is user-safe prose that may be reworded. A refusal a client has to react to by kind rather than by status also carries a stable `code`, which is the one part of the body a client may branch on:
+
+```json
+{ "message": "Choose a new password before you continue.", "code": "password_change_required" }
+```
+
+| Code | Status | Meaning |
+|---|---|---|
+| `password_change_required` | `403` | The account is signed in on a temporary password and must change it first |
+| `image_refused` | `400` | The application's image screen refused an uploaded image; nothing was stored |
+| `image_screen_unavailable` | `503` | The image screen failed to decide, so the upload was refused; trying again may succeed |
+
+A handler adds one with `ApiError::with_code`, and an application declares its own codes the same way, as `snake_case` constants it never renames. `getApiErrorCode(error)` in `@jalapenolabs/anubis` reads it, and `PASSWORD_CHANGE_REQUIRED`, `IMAGE_REFUSED` and `IMAGE_SCREEN_UNAVAILABLE` are the framework's codes as constants. The `/api/v1` bearer-token surface declares none today, so `ErrorV1` documents only the message.
 
 ## Rate limiting
 
@@ -96,18 +118,24 @@ Tokens are attempt-limited individually, but the endpoints that accept them woul
 
 | Endpoint | Budget | Keyed by |
 |---|---|---|
-| `POST /auth/login`, `POST /auth/mfa/verify`, `POST /auth/email-code/verify` | 10 per minute | Client address |
+| `POST /auth/login`, `POST /auth/mfa/verify`, `POST /auth/email-code/verify`, `POST /auth/invitations/lookup`, `POST /auth/invitations/accept` | 10 per minute | Client address |
 | `POST /auth/register` | 10 per hour | Client address |
 | `POST /auth/password-reset/request`, `POST /auth/email-code/request`, `POST /auth/verify-email/request` | 20 per hour | Client address |
 | `POST /auth/password-reset/request`, `POST /auth/email-code/request`, `POST /tenancy/invitations` | 5 per hour | Target email address |
+| `POST /oauth/register` | 10 per hour | Client address |
+| `GET /oauth/authorize`, `POST /oauth/device_authorization` | 30 per hour, one balance across both | Client address |
+| `POST /oauth/device_verification` | 30 per hour | Client address |
+| `POST /oauth/device_verification` | 30 per hour | Signed-in account |
 
-Each budget is a burst followed by a steady refill: ten credential attempts are available at once, then one more every six seconds. The confirm endpoints are absent on purpose, because guessing a 256-bit token is not an attack a budget improves on.
+Each budget is a burst followed by a steady refill: ten credential attempts are available at once, then one more every six seconds. The confirm endpoints are absent on purpose, because guessing a 256-bit token is not an attack a budget improves on. The invitation endpoints carry one anyway, because accepting hashes a password, which is the cost a stranger must not get at network speed.
 
 The mail endpoints carry two budgets because the two abuses differ. A client hammering the endpoint is caught per address; a campaign rotating addresses to bomb one inbox is caught per recipient, which is why that budget is the tighter of the two. The recipient is charged before the account lookup and only its SHA-256 becomes a key, so no address sits in memory in the clear and the answer never depends on whether the address is registered.
 
 **One limiter, every surface.** The inbox budget is one balance per address, not one per endpoint, so an application builds a single `RateLimiter` and passes it to both `anubis::auth::router` and `anubis::tenancy::router`. Inviting is a way to send mail to any address a request names, and re-inviting is deliberately allowed, so `POST /tenancy/invitations` charges the same recipient budget a password reset does. It charges after the inviter is shown to administer the target rather than before: this endpoint is authenticated, and charging first would let any signed-in account spend a stranger's inbox budget and so keep that stranger from receiving a reset link.
 
 **In the browser.** `@jalapenolabs/anubis` reads the wait with `getRetryAfterSeconds(error)`, which answers the whole seconds of a `429`'s `Retry-After` header and null for everything else, so a caller tells a rate-limited refusal from every other one in the same call. `useRetryCountdown()` turns that number into a live countdown (`remaining`, `done`, `start`). The starter's auth forms (sign-in by password, by email code, and by second factor, plus sign-up and the password reset request) render the countdown through their `RateLimitNotice` and keep the submit disabled until it reaches zero, which is what stops a user from spending the next attempt before the balance has refilled.
+
+**Resending verification has its own cooldown.** `POST /auth/verify-email/request` is signed in, so beside the per-client budget it waits five minutes per account, measured in the database from the latest link, the one registration sent included. A resend inside that window answers `429` with `Retry-After` naming what is left, and sends nothing. It is a database fact rather than a limiter balance because the limiter lives in one process and resets on every deploy, while what is rationed is one person's inbox; the account row is held for the decision, so two resends at once queue rather than both passing.
 
 Rate limiting is not an enumeration oracle. Budgets count requests, never outcomes, so the same volume from the same client produces the same `429` whether the accounts involved exist or not. That is a property of counting volume rather than a check anyone has to remember to add.
 
@@ -147,9 +175,56 @@ A new upload changes the version in the profile payload, so the next profile ref
 
 The bare URL is the one to hand to external consumers, email included: it names the account, stays valid forever, and costs one revalidation per hour.
 
+**What an upload may cost.** A compressed image is a promise about memory rather than a measure of it: a few megabytes of PNG can declare hundreds of megabytes of pixels. So an upload is bounded twice, by its body and by what that body decodes to, and both pixel limits are read from the image's header and enforced **before the decoder allocates the pixel buffer**. An image refused for its size costs a header parse.
+
+| Variable | Default | Bounds |
+|---|---|---|
+| `AVATAR_MAX_UPLOAD_BYTES` | `5242880` (5 MiB) | The request body |
+| `AVATAR_MAX_EDGE` | `8192` | The longest width or height, in pixels |
+| `AVATAR_MAX_PIXELS` | `16777216` (4096 squared) | Width times height |
+
+The pixel budget is the one that sets memory: an upload in flight holds about four bytes a pixel while it is decoded, so the default caps one near 64 MiB. Derive it from the instance rather than from the largest photo anybody might send. An image past either pixel limit answers `400` with a sentence saying it is too large; one that is not a JPEG, PNG, WebP or GIF, or is damaged, answers `400` saying so. The decoder is `anubis::images::decode`, public so an application bounds its own uploads with the same code.
+
+**Every avatar change is audited** against the account: `avatar.uploaded` and `avatar.removed` carry the `version` that moved, and `avatar.refused` records that a screen refused one. None carries the image. See [audit.md](audit.md#actions).
+
 Recovery codes appear exactly once, on the step after a confirmed enrollment, with a copy affordance. The server stores only their hashes, so there is no second chance to show them and the screen says so.
 
 WebAuthn needs binary where JSON has none, so the package exports the conversion both ceremonies need: `toCredentialCreationOptions` and `toCredentialRequestOptions` decode a challenge into what `navigator.credentials` accepts, `serializeRegistrationCredential` and `serializeAuthenticationCredential` encode the authenticator's answer back, and `base64UrlToArrayBuffer` and `arrayBufferToBase64Url` are the pair underneath. The serializers take `unknown` and validate, because an authenticator's answer is as much a runtime boundary as an HTTP response.
+
+### Screening uploaded images
+
+An application can look at every uploaded avatar before it is stored, typically to refuse explicit content with a classifier it runs in process. It implements `anubis::images::ImageScreen` and mounts the auth routes with `router_with` instead of `router`:
+
+```rust
+.nest(
+    "/auth",
+    anubis::auth::router_with(
+        pool.clone(),
+        mailer.clone(),
+        &config,
+        &rate_limit,
+        anubis::auth::Options::new().image_screen(screen),
+    ),
+)
+```
+
+`router` is `router_with` with `Options::default()`, so an application that sets no screen behaves exactly as before. The contract:
+
+- **When it runs.** Once per upload, after the image decoded within the limits above and before anything is written. An image refused for its size or its bytes never reaches it.
+- **What it sees.** An `anubis::images::DecodedImage`: the source as uploaded, uncropped and at full resolution (the first frame of an animation), with its `width()`, `height()` and the `format()` read off its bytes. `to_rgba8()` hands over the pixels as 8-bit RGBA, row-major from the top-left, `width * height * 4` bytes, transparency kept. The conversion happens on that call, so a screen copies once and runs its model on the copy; nothing decodes twice. Its `Debug` names the shape and never the pixels.
+- **What it answers.** `Ok(Verdict::Accept)` stores the picture as usual. `Ok(Verdict::Refuse)` answers `400` with the code `image_refused` and a sentence that says only that the image can't be used, never why or which check fired, and records `avatar.refused` against the account. `Err(ScreenError)` refuses too: a `503` with the code `image_screen_unavailable`, the error logged at `ERROR` (which error reporting files), and nothing recorded against the person, because the failure is the server's. **A screen that could not decide has not said yes**, so there is no path by which an unscreened image is stored while a screen is configured. In every refusal the account keeps the picture it had.
+- **How it is written.** `screen(&self, image: &DecodedImage) -> ScreenFuture<'_>`, a boxed future for the same dyn-compatibility reason as `mail::Transport`. Inference is CPU-bound: copy the pixels out with `to_rgba8()` and run the model under `tokio::task::spawn_blocking` rather than on a runtime thread. Load the model once at boot; `Arc<impl ImageScreen>` is itself a screen, so one loaded classifier can serve the avatar route and the application's own uploads. A `ScreenError` message is logged, so it describes the failure and never the image.
+- **How long it may take.** The request's own timeout bounds it, 30 seconds by default (see [server.md](server.md)); a screen that overruns it is answered `503` with nothing stored, like any other request that ran out of time.
+
+An application screening uploads of its own runs the same two steps: `anubis::images::decode(bytes, &limits)`, then its screen, answering with the same two codes so a client handles every surface alike.
+
+### The TypeScript client
+
+`createAnubisApi({ prefix, hooks })` builds the client every screen above calls. `prefix` is where the framework's routes are mounted, same-origin by default. `hooks` are [ky hooks](https://github.com/sindresorhus/ky#hooks), handed to the client's own `ky.create`, so an application can do to the framework's requests what it does to its own: add a header to each one in `beforeRequest`, or report a failure in `afterResponse`. The client sets no hooks of its own, so the application's are the only ones and nothing is merged or reordered.
+
+`createAnubisPlatformApi({ prefix, hooks })` is the client for the platform tier's operator routes (the credentials store's and the [staff channels'](staff-channels.md#the-operator-surface)), with the same options. It is a client of its own so that an application keeping its operator screens in a separate staff app builds it only there, and its customer-facing build carries none of those routes; `usePlatformCredentials(platformApi)`, `usePlatformStaffChannels(platformApi)`, and `usePlatformStaffChannelDeliveries(platformApi, channelId, page)` take it. The one public route under `/platform`, the public settings, is `createAnubisApi`'s `getPublicSettings`.
+
+The use the framework has in mind is `X-Reported-Location`: a frontend that looks the browser up with a geolocation service sends the answer on the sign-in requests, and the audit log records it as `reported_location` (see [client origin](server.md#client-origin)). A hook must never throw, because a throw rejects the request it was decorating, and a sign-in refused over a decoration is the worst trade available.
 
 ## OAuth sign-in
 
@@ -192,7 +267,7 @@ The session cookie is the one password login issues. Failures redirect to `/sign
 | `oauth_email_unverified` | The provider would not vouch for the address it returned |
 | `oauth_failed` | The code exchange, the ID token, or this application failed |
 
-Providers are OpenID Connect only, because a discovery document and a signed ID token are what make an identity verifiable. Google ships in the registry; each provider reads `<PROVIDER>_OAUTH_CLIENT_ID`, `<PROVIDER>_OAUTH_CLIENT_SECRET`, and an optional `<PROVIDER>_OAUTH_ISSUER` override, and is enabled by the presence of the first two. Register `<APP_URL>/auth/oauth/<provider>/callback` as the redirect URI. GitHub publishes no discovery document and issues no ID token, so it needs a plain OAuth 2 path with a provider-specific profile fetch, which the framework does not have.
+Providers are OpenID Connect only, because a discovery document and a signed ID token are what make an identity verifiable. Google ships in the registry; each provider reads `<PROVIDER>_OAUTH_CLIENT_ID`, `<PROVIDER>_OAUTH_CLIENT_SECRET`, and an optional `<PROVIDER>_OAUTH_ISSUER` override, and is enabled by the presence of the first two. With `auth::Options::credentials`, as the starter mounts it, the three are [credentials](credentials.md) read at every sign-in, so a provider is enabled the moment an operator stores its client id and secret; without it they are the environment's, read at boot. Register `<APP_URL>/auth/oauth/<provider>/callback` as the redirect URI. GitHub publishes no discovery document and issues no ID token, so it needs a plain OAuth 2 path with a provider-specific profile fetch, which the framework does not have.
 
 ## Tenancy endpoints
 
@@ -203,34 +278,48 @@ The framework mounts the tenancy surface under `/tenancy`. These are account (br
 | `GET /tenancy/memberships` | signed in | Everything the caller belongs to, grouped by organization |
 | `GET /tenancy/teams/{team_id}/members` | team member | The team roster, pending invitations included |
 | `GET /tenancy/organizations/{organization_id}/members` | org member | The organization roster, pending invitations included |
-| `POST /tenancy/invitations` | admin on the target | Invite an email to a team or an organization |
+| `POST /tenancy/invitations` | `Tenancy::Membership.create` on the target | Invite an email to a team or an organization, offering roles by id |
 | `POST /tenancy/invitations/claim` | signed in | Claim an invitation token |
 | `POST /tenancy/organizations` | signed in | Create an organization with its default team |
-| `PATCH /tenancy/organizations/{organization_id}` | org admin | Rename the organization |
-| `DELETE /tenancy/organizations/{organization_id}` | org admin | Delete the organization and everything under it |
-| `POST /tenancy/organizations/{organization_id}/teams` | org admin | Create a team |
-| `DELETE /tenancy/organizations/{organization_id}/teams/{team_id}` | org admin | Delete a team and its records |
-| `DELETE /tenancy/organizations/{organization_id}/members/{membership_id}` | org admin | Remove an organization member |
+| `PATCH /tenancy/organizations/{organization_id}` | org administrator | Rename the organization |
+| `DELETE /tenancy/organizations/{organization_id}` | org administrator | Delete the organization and everything under it |
+| `POST /tenancy/organizations/{organization_id}/teams` | org administrator | Create a team |
+| `DELETE /tenancy/organizations/{organization_id}/teams/{team_id}` | org administrator | Delete a team and its records |
+| `PATCH /tenancy/organizations/{organization_id}/members/{membership_id}` | `Tenancy::Membership.update` | Replace a member's organization-wide roles |
+| `DELETE /tenancy/organizations/{organization_id}/members/{membership_id}` | `Tenancy::Membership.destroy` | Remove an organization member |
 | `POST /tenancy/organizations/{organization_id}/leave` | org member | Leave the organization |
-| `DELETE /tenancy/organizations/{organization_id}/invitations/{invitation_id}` | org admin | Revoke a pending invitation in the organization |
-| `PATCH /tenancy/teams/{team_id}` | team admin | Rename the team |
-| `PATCH /tenancy/teams/{team_id}/members/{membership_id}` | team admin | Replace a member's roles |
-| `DELETE /tenancy/teams/{team_id}/members/{membership_id}` | team admin | Remove a member |
+| `DELETE /tenancy/organizations/{organization_id}/invitations/{invitation_id}` | `Tenancy::Membership.destroy` | Revoke a pending invitation in the organization |
+| `GET /tenancy/organizations/{organization_id}/roles` | org member | The organization's roles, the permission vocabulary, and the caller's standing |
+| `POST /tenancy/organizations/{organization_id}/roles` | `Tenancy::Role.create` | Make a role |
+| `PATCH /tenancy/organizations/{organization_id}/roles/{role_id}` | `Tenancy::Role.update` | Rename, recolour, or change a role's permissions; `permissions: null` returns a seeded role to following `roles.yml` |
+| `DELETE /tenancy/organizations/{organization_id}/roles/{role_id}` | `Tenancy::Role.destroy` | Delete a role, revoking it from everybody |
+| `PUT /tenancy/organizations/{organization_id}/role-order` | `Tenancy::Role.update` | Put every role but the two structural ones in a new order, highest first |
+| `GET /tenancy/organizations/{organization_id}/resource-grants` | org member | The kinds of record the application shares, the teams, and the grants of every kind the caller reaches |
+| `PUT /tenancy/organizations/{organization_id}/teams/{team_id}/resource-grants/{kind}` | `Tenancy::ResourceGrant.update`, and every permission on the kind | Replace what one team reaches of one kind: `{every, resource_ids}`, both required |
+| `GET /tenancy/organizations/{organization_id}/resource-grants/{kind}/options` | the same | The organization's records of a kind, fifty at a time, narrowed by `?search=` |
+| `PATCH /tenancy/teams/{team_id}` | team administrator | Rename the team |
+| `GET /tenancy/teams/{team_id}/roles` | team member | The organization's roles, with the caller's standing in the team |
+| `PATCH /tenancy/teams/{team_id}/members/{membership_id}` | `Tenancy::Membership.update` | Replace a member's roles in the team, or with `resource_id` on one record of it |
+| `DELETE /tenancy/teams/{team_id}/members/{membership_id}` | `Tenancy::Membership.destroy` | Remove a member |
 | `POST /tenancy/teams/{team_id}/leave` | team member | Leave the team |
-| `DELETE /tenancy/teams/{team_id}/invitations/{invitation_id}` | team admin | Revoke a pending team invitation |
+| `DELETE /tenancy/teams/{team_id}/invitations/{invitation_id}` | `Tenancy::Membership.destroy` | Revoke a pending team invitation |
 
-Guarded routes answer `401` when signed out, `404` when the caller is not a member of the named tenant, and `403` when a member lacks the role. A request that only the current state refuses, such as demoting a team's last admin, answers `409 Conflict`.
+Guarded routes answer `401` when signed out, `404` when the caller is not a member of the named tenant (and for any id of another organization), and `403` when a member lacks the permission or the [role hierarchy](tenancy.md#the-hierarchy) refuses. A request that only the current state refuses, such as taking a team's last administrator's role, answers `409 Conflict`.
 
 ### The tenancy screens
 
-Two screens cover the surface above, in the settings style the identity screens established, and the team switcher in the application frame reaches both:
+These screens cover the surface above, in the settings style the identity screens established; the team switcher in the application frame reaches the two settings screens, and the organization's settings reach the rest:
 
 | Screen | Route | What it does |
 |---|---|---|
 | Team settings | `/teams/{teamId}/settings` | Rename the team, edit the roster (roles, removal, revoking an invitation), invite, leave, and delete the team |
-| Organization settings | `/organizations/{organizationId}/settings` | Rename the organization, list and create and delete its teams, edit its roster, invite, leave, and delete the organization |
+| Organization settings | `/organizations/{organizationId}/settings` | Rename the organization, list and create and delete its teams, edit its roster and members' roles, invite, leave, and delete the organization |
+| Roles | `/organizations/{organizationId}/roles` | The ladder, highest first, reordered by dragging or with the move buttons |
+| New role | `/organizations/{organizationId}/roles/new` | Name, colour, and permission switches; a draft survives a reload |
+| Role | `/organizations/{organizationId}/roles/{roleId}` | Rename, recolour, and switch permissions, saved in the top right; return to the recommended permissions; delete |
+| Team access | `/organizations/{organizationId}/access` | Which teams reach the records the organization owns directly: nothing, every record of a kind, or only the ones picked by name, saved in the top right |
 
-Affordances come from the compiled role set rather than from hand-written role strings: `roles.generated.ts` types the admin key the management endpoints ask for, so a member without it sees the roster read-only and no danger zone. The screen only mirrors the server, which still answers `403`, and the refusals worth reading (`409` for the last admin, `400` for removing yourself instead of leaving) are surfaced verbatim where the action was taken.
+Affordances come from the access the server resolved, never from role names: `GET /tenancy/memberships` answers each organization and team with the roles that apply, their permission keys, the rank, and whether the administrator role applies, and the screens draw a control only when that allows it. The package's `outranks`, `assignability`, and `outranksMember` mirror the hierarchy, so a role the viewer may not hand out is shown locked with the reason beneath it rather than offered and refused. The role editor locks a permission switch the viewer does not hold, and, for everybody, one no role in `roles.yml` grants (the catalog's `grantable`), each with its reason. The screens only mirror the server, which still answers `403`, and the refusals worth reading (`409` for the last administrator, `400` for removing yourself instead of leaving) are surfaced verbatim where the action was taken.
 
 Creating and dissolving tenants revalidates the membership overview, which is the switcher's own source, so a new team appears and a deleted one disappears everywhere at once; a selection that no longer resolves falls back to a team the user still belongs to.
 
@@ -241,12 +330,12 @@ The framework mounts the billing surface under `/billing`, beside tenancy and fo
 | Route | Guard | Effect |
 |---|---|---|
 | `GET /billing/organizations/{organization_id}` | org member | The plan in force, the subscription behind it, and whether billing is configured |
-| `POST /billing/organizations/{organization_id}/checkout` | org `admin` or `billing` | Opens a Stripe Checkout session, answers with its URL |
-| `POST /billing/organizations/{organization_id}/portal` | org `admin` or `billing` | Opens the Stripe customer portal, answers with its URL |
+| `POST /billing/organizations/{organization_id}/checkout` | `Billing::Subscription.update` | Opens a Stripe Checkout session, answers with its URL |
+| `POST /billing/organizations/{organization_id}/portal` | `Billing::Subscription.update` | Opens the Stripe customer portal, answers with its URL |
 
-The two write routes answer `503` when `STRIPE_SECRET_KEY` is unset, naming the variable, and `409` when the request collides with the current state (a second subscription, or a portal for an organization that has never bought anything). Reading works either way, because an application with no Stripe account is on the free plan and that is a complete answer.
+The two write routes answer `503` while `STRIPE_SECRET_KEY` is not stored, naming it, and `409` when the request collides with the current state (a second subscription, or a portal for an organization that has never bought anything). Reading works either way, because an application with no Stripe account is on the free plan and that is a complete answer.
 
 ## Webhooks
 
-- **Outgoing**: a team subscribes an HTTPS endpoint to event types under `/developers`, and every matching domain event arrives there as an HMAC-signed POST carrying the same serializer `/api/v1` answers with. Delivery runs through the background job queue with retries, and a debugging screen shows every attempt. [Webhooks](webhooks.md) is the full statement: the subscription model, the event catalog convention, the signature scheme with verification code for receivers, the delivery semantics, and the security posture.
+- **Outgoing**: a team subscribes an HTTPS endpoint to event types under `/developers`, and every matching domain event arrives there as an HMAC-signed POST carrying the same serializer `/api/v1` answers with, or as a Discord or Slack message. Endpoints can be filtered to one of the application's records, and the application declares events of its own and may gate new endpoints. Delivery runs through the background job queue with retries, and a debugging screen shows every attempt and sends tests. [Webhooks](webhooks.md) is the full statement: the subscription model, formats and filters, declaring an event, the signature scheme with verification code for receivers, the delivery semantics, and the security posture.
 - **Incoming**: `anubis scaffold webhook <Provider>` generates a receiving endpoint for one third party: the table its requests are stored in, the route that stores them and queues their processing in one transaction, the signature check, the background job, and the test. [Webhooks](webhooks.md#incoming-receiving-a-third-partys-events) is the full statement.

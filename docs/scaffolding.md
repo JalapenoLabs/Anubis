@@ -149,7 +149,7 @@ Application migrations live in `starter/backend/migrations/`, are embedded with 
 
 ### Authorization in generated handlers
 
-Collection routes hang off the team (`/account/teams/{team_id}/creative-concepts`) and use the `TeamMember` guard directly. Member routes are shallow (`/account/creative-concepts/{id}`, `/account/tangible-things/{id}`, `/account/granular-details/{id}`), so they resolve the chain with the model's own `load_for_member`, then authorize against the compiled `RoleSet` held in router state. Both paths answer `404` for records the caller cannot reach, so an id probe cannot tell a missing record from another tenant's.
+Collection routes hang off the team (`/account/teams/{team_id}/creative-concepts`) and use the `TeamMember` guard directly. Member routes are shallow (`/account/creative-concepts/{id}`, `/account/tangible-things/{id}`, `/account/granular-details/{id}`), so they resolve the chain with the model's own `load_for_member`, which ends in `anubis::tenancy::resolve_team_access` with the record and every parent of it as the records in hand, and authorize with the `Access` it answers: `access.require(Action::Update, MODEL)`. A role granted on the record, or on a record it is nested under, applies there and nowhere wider (see [tenancy.md](tenancy.md#grants-and-their-scope)). Both paths answer `404` for records the caller cannot reach, so an id probe cannot tell a missing record from another tenant's.
 
 The `/api/v1` handlers answer the same questions with a bearer token instead of a session: `ApiCaller` resolves the token to its team, `load_for_team` walks the chain in one comparison, and `ApiCaller::require` authorizes against the same `RoleSet`. [api.md](api.md#application-models) states what a token's roles are and why.
 
@@ -215,9 +215,9 @@ What a `scaffold model` run adds beyond the account slice is two lines in `lib.r
 | Command | Purpose |
 |---|---|
 | `anubis new <name> [--license mit]` | Stamp a new application from the starter template |
-| `anubis scaffold model <Model> <ParentChain> <field:type ...>` | Full-stack CRUD scaffold |
-| `anubis scaffold field <Model> <field:type>` | Add a field to an existing model, propagated everywhere |
-| `anubis scaffold join <JoinModel> <a_id{class_name=A}> <b_id{class_name=B}>` | Join model for has-many-through |
+| `anubis scaffold model <Model> <ParentChain> <field:type ...>` | Full-stack CRUD scaffold; `--backend-only` writes the backend half alone |
+| `anubis scaffold field <Model> <field:type>` | Add a field to an existing model, propagated everywhere; `--backend-only` leaves the pages alone |
+| `anubis scaffold join <JoinModel> <a_id{class_name=A}> <b_id{class_name=B}>` | Join model for has-many-through; `--backend-only` leaves out its route module |
 | `anubis scaffold oauth <provider>` | Print how to enable an OAuth login provider (the one-line Google Auth moment) |
 | `anubis scaffold webhook <Provider>` | Receiving endpoint for a third party's webhooks |
 | `anubis routes` | Print the route table |
@@ -259,13 +259,13 @@ anubis scaffold model Project Team name:text_field
 anubis scaffold model Goal Project,Team name:text_field description:text_area
 ```
 
-The command runs inside an application, which is a directory holding `backend/`, `frontend/`, and `config/roles.yml`; the search walks up from the working directory, so it works from anywhere inside one, and inside this repository it finds `starter/`. Anywhere else it stops and says so.
+The command runs inside an application, which is a directory holding `backend/`, `frontend/`, and `config/roles.yml` (a [backend-only](#backend-only-an-application-with-a-frontend-of-its-own) run asks for no `frontend/`); the search walks up from the working directory, so it works from anywhere inside one, and inside this repository it finds `starter/`. Anywhere else it stops and says so.
 
 ```
 anubis scaffold model Task Goal,Project,Team name:text_field
 ```
 
-The ownership chain ends in `Team`, because every application record reaches a team. Its length selects the living template: `Team` the team-owned one, `<Parent>,Team` the nested one, `<Parent>,<GrandParent>,Team` the deepest. A fourth level is refused by name, because [a depth is a template](#three-levels-of-ownership) rather than a flag. Every link must already exist, and no link may repeat.
+The ownership chain ends in `Team`. A record the organization owns directly and shares with its teams chains to `Organization` instead, and that root is written by hand today rather than scaffolded ([resource grants](tenancy.md#resource-grants), [#147](https://github.com/JalapenoLabs/Anubis/issues/147)). Its length selects the living template: `Team` the team-owned one, `<Parent>,Team` the nested one, `<Parent>,<GrandParent>,Team` the deepest. A fourth level is refused by name, because [a depth is a template](#three-levels-of-ownership) rather than a flag. Every link must already exist, and no link may repeat.
 
 One run produces, on the backend:
 
@@ -278,7 +278,7 @@ One run produces, on the backend:
 
 and on the frontend:
 
-- the ky route module (`frontend/src/api/routes/<model>Routes.ts`) with the wire type, the permission model key, and one function per endpoint
+- the ky route module (`frontend/src/api/routes/<model>Routes.ts`) with the wire type, the permission model key, and one function per endpoint; the pages ask `can(team.access.permissions, action, MODEL)`, the permissions the server resolved for the team
 - the form component (`frontend/src/components/<Model>Form.tsx`), one field component per attribute, creating or editing
 - the model's locale file (`frontend/src/locales/models/<models>.en-US.json`), and its import and spread in `i18n.ts`
 - the show page (`frontend/src/pages/<Model>Page.tsx`), its `UrlTree` entry and link factory in `urls.ts`, and its import and `<Route>` element in `App.tsx`
@@ -287,7 +287,7 @@ and on the frontend:
 
 Every artifact is a transformation of the application's own files: the migration comes from the migration that created the template's table, the schema block from the template's `table!` block, the module from the template module, the test from the template's narrative, the pages from the template model's pages. Improving a template improves every later scaffold.
 
-The run is planned before anything is written, so a missing template, a missing anchor, or an existing module stops the command with the application untouched. Anchor insertions are idempotent, and a model whose module already exists is refused rather than overwritten. Generated Rust is formatted with `rustfmt` when it is on `PATH`: transformation cannot preserve line widths, since a shorter model name lets a wrapped statement fit again, and the formatter settles it.
+The run is planned before anything is written, so a missing template, a missing anchor, or an existing module stops the command with the application untouched. Anchor insertions are idempotent, and a model whose module already exists is refused rather than overwritten. Generated Rust is formatted with `rustfmt` when it is on `PATH`: transformation preserves neither import order nor line width, since a shorter model name lets a wrapped statement fit again and a name that sorts elsewhere moves within its `use` block, and the formatter settles both. `anubis new` runs the same pass over the tree it stamps.
 
 ### Fields
 
@@ -320,6 +320,24 @@ Cosmetic limitation: prose in doc comments is transformed word for word, not rew
 The scoping rules `scaffold join` and `belongs_to` enforce are unchanged: both still require **team-owned** sides, so one comparison decides whether a submitted id is this tenant's. A model owned through a parent is refused by name on either. Lifting that is a separate piece of work, because a join whose sides sit at different depths needs a scope query per side rather than a shared one.
 
 The living templates are `CreativeConcept` (team-owned), `TangibleThing` (nested), and `GranularDetail` (nested twice), and the depth-three narrative in `backend/tests/granular_details_flow.rs` proves the whole chain against a real Postgres, refusal by refusal.
+
+## Backend only: an application with a frontend of its own
+
+```
+anubis scaffold model --backend-only Invoice Team name:text_field amount:number_field
+anubis scaffold field --backend-only Invoice paid:boolean
+anubis scaffold join --backend-only InvoiceTag "invoice_id{class_name=Invoice}" "tag_id{class_name=Tag}"
+```
+
+A full-stack scaffold stamps its pages from the starter's own, so an application whose frontend predates its backend, or that serves none, carries no template pages and cannot run one: it stops at the first page it would read and names the flag. `--backend-only` on `scaffold model`, `scaffold field`, and `scaffold join` plans and writes the backend half alone and reads no frontend file:
+
+- `scaffold model` writes the module, the migration, the `schema.rs` block, the `lib.rs` mounts and document merge, the `config/roles.yml` grants, and the narrative test, exactly as a full-stack run does. It regenerates `frontend/src/roles.generated.ts` when the application has one, because that file is compiled from `roles.yml` rather than stamped from a page, and a frontend of the application's own may still read it. A nested model attaches to no page, so its parent needs none.
+- `scaffold field` edits the model, its routes, and its narrative, and leaves the route module, form, table, show page, and locale file alone.
+- `scaffold join` writes the join's backend and leaves out its route module.
+
+Every run prints what it left out, under `left out (--backend-only)`, beside what it wrote, so nobody mistakes a backend-only model for a finished slice; a join's next step names the association field with the same flag. The run takes no setting from the application: the flag is explicit on every command, and forgetting it fails safe, since the full-stack run stops before writing anything. Full-stack and backend-only models can live in one application, and a full-stack run stops the same way, naming the flag, wherever it would reach pages a backend-only model never had: a join to it, an association field over a backend-only join, a field on it, or a model nested under it. In an application with no `frontend/` at all, a full-stack run says so and names the flag.
+
+The screens are then the application's own, reading the model's account routes or its `/api/v1` surface. The scaffold proof runs a backend-only domain with every template page moved aside ([Proving the generators](#proving-the-generators)).
 
 ## `anubis scaffold field`: one column, everywhere
 
@@ -511,11 +529,11 @@ anubis scaffold oauth google
 
 This is Bullet Train's one-line Google Auth moment, and it is the thinnest command in the family: **it writes no file at all**. Every part of the feature is framework behavior that arrives with the dependency: the three routes, the authorization-code flow with PKCE, the server-side state and nonce, the ID token verification, the identity linking, and the account bootstrap all live in `anubis::auth::oauth` and are described in [api.md](api.md#oauth-sign-in). The sign-in page renders one button per provider that `GET /auth/oauth/providers` reports, so even the button is not per-provider code.
 
-What the command does is print the two steps only a person can take: registering an OAuth client with the provider, using the redirect URI it spells out from `APP_URL`, and setting `<PROVIDER>_OAUTH_CLIENT_ID` and `<PROVIDER>_OAUTH_CLIENT_SECRET`.
+What the command does is print the two steps only a person can take: registering an OAuth client with the provider, using the redirect URI it spells out from `APP_URL`, and storing `<PROVIDER>_OAUTH_CLIENT_ID` and `<PROVIDER>_OAUTH_CLIENT_SECRET` as [credentials](credentials.md) on the operator screen, where they take effect with no restart.
 
 ### Why the command generates nothing
 
-An application declares its providers by setting their credentials, not by listing them somewhere. A generated button is exactly such a list: a second source of truth that disagrees with the environment the moment a deployment differs from development, and the failure mode of that disagreement is a button that always fails with `oauth_unavailable`. So the environment decides and the page follows: a provider with both credentials set is enabled and appears in discovery, a provider with one of the two refuses to start, and a provider with neither is simply absent from the page.
+An application declares its providers by setting their credentials, not by listing them somewhere. A generated button is exactly such a list: a second source of truth that disagrees with the environment the moment a deployment differs from development, and the failure mode of that disagreement is a button that always fails with `oauth_unavailable`. So the credentials decide and the page follows: a provider with both stored is enabled and appears in discovery, a provider with one of the two is not enabled and the operator screen says what is missing, and a provider with neither is simply absent from the page. From the environment, a provider with one of the two refuses to start.
 
 An application that wants a different arrangement owns `SignInPage.tsx` and can lay the buttons out however it likes; what it should keep is rendering the list the backend reports rather than a list of its own.
 
@@ -732,11 +750,17 @@ The engine does no file I/O; the CLI is its thin filesystem shell. That split ke
 
 The starter tree is embedded into the `anubis` binary at build time, so stamping is offline and always matches the installed framework version. Stamping rewrites the app name across every path and file, then overlays the files that make the result a standalone repository: a workspace `Cargo.toml` carrying the framework's lint bar, a standalone `backend/Cargo.toml`, a root `package.json`, `.yarnrc.yml`, `.gitignore`, `README.md`, `.env.example`, `.github/workflows/ci.yml`, and the toolchain and clippy pins. Until the crate and npm package are published, stamped apps depend on the framework from its git repository (Cargo git dependency; yarn `#workspace=` git protocol). Drift-gate tests pin the overlay's dependency versions to the framework workspace, the CI template's tool versions to this repository's workflow, and the `.env.example` overlay to the one this repository runs on.
 
+The stamped Rust is then formatted with `rustfmt`, for the same reason `scaffold model` formats its output: rewriting the crate name moves it inside every `use` block it appears in, since `axum` sorts after `acme` and before `zebra`, so no template order is right for every name a developer might type. A stamped tree therefore passes the `cargo fmt --check` its own CI runs first. A missing `rustfmt` is not fatal; the command says to run `cargo fmt --all` and carries on.
+
 The stamped workflow holds the application to the framework's own bar, on GitHub-hosted runners: see [ci.md](ci.md#ci-for-stamped-applications).
 
 ### Development configuration
 
 A stamped app configures development through one file. `.env.example` is committed and holds development values; `yarn dev` copies it to `.env` when there is none, then loads it, and passes it to `docker compose --env-file .env`. The database credentials therefore live in exactly one place: compose interpolates them (with the same values as defaults, so a bare `docker compose up` still works) and the backend reads `DATABASE_URL` from the same file. The database is named after the application, and each stamp mints its own development password, so no two applications ship the same default.
+
+### Build profile
+
+The stamped workspace `Cargo.toml` sets `[profile.dev]` to line tables only, with no debug info for dependencies and no incremental compilation, and the framework's own workspace does the same. Full debug info and incremental snapshots are what grow a `target/debug` to tens of gigabytes over a few weeks of rebuilds, since Cargo never deletes an old artifact. Backtraces still name file and line; an application that wants a debugger's variable view sets `debug = true` on its own crates.
 
 ### License
 
@@ -791,13 +815,13 @@ Still deferred for `scaffold field`:
 
 ## Proving the generators
 
-A generator is only as good as its last run, so the proof is continuous rather than ceremonial. `scripts/ci-scaffold-proof.sh` runs the whole family against the real `starter/` tree, in one sequence that covers every shape a template takes: a team-owned model with extra fields, a field added afterwards, every field type the templates prove, all three ownership depths with each nested model attaching itself to its parent's page, a field added at the deepest one, a join with the has-many-through field that reads through it, a membership assignment on two ownership depths, a model-backed assignment with `source` spelled out, a sign-in provider, and an incoming webhook receiver. It then holds the output to the bar the hand-written code is held to: `cargo fmt --check` on untouched generated Rust, clippy with warnings denied, the generated narratives against a real Postgres, and the frontend typecheck, lint, test, and production build over the generated TypeScript.
+A generator is only as good as its last run, so the proof is continuous rather than ceremonial. `scripts/ci-scaffold-proof.sh` runs the whole family against the real `starter/` tree, in one sequence that covers every shape a template takes: a team-owned model with extra fields, a field added afterwards, every field type the templates prove, all three ownership depths with each nested model attaching itself to its parent's page, a field added at the deepest one, a join with the has-many-through field that reads through it, a membership assignment on two ownership depths, a model-backed assignment with `source` spelled out, a sign-in provider, and an incoming webhook receiver, and then a second domain in backend-only mode with every template page moved aside. It then holds the output to the bar the hand-written code is held to: `cargo fmt --check` on untouched generated Rust, clippy with warnings denied, the generated narratives against a real Postgres, and the frontend typecheck, lint, test, and production build over the generated TypeScript.
 
 CI runs it on every push and pull request, and the job is blocking. Run it yourself before touching a living template, with `yarn dev` stopped so nothing else writes to the database it uses:
 
 ```sh
 docker compose --env-file .env.example -f starter/compose.yaml up -d --wait
-DATABASE_URL=postgres://anubis_starter:anubis-starter-dev-password@localhost:54321/anubis_starter_development \
+DATABASE_URL=postgres://anubis_starter:anubis-starter-dev-password@127.0.0.1:54321/anubis_starter_development \
   bash scripts/ci-scaffold-proof.sh
 ```
 

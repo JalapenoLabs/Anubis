@@ -42,8 +42,6 @@
 //! public and unauthenticated, so a table anyone on the internet can write to
 //! is a liability rather than evidence.
 
-use std::sync::Arc;
-
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -56,7 +54,8 @@ use serde_json::{Value as JsonValue, json};
 
 use super::event::{NewStripeBillingEvent, StripeBillingEvent};
 use super::lifecycle::ProcessStripeEvent;
-use crate::config::AppConfig;
+use super::stripe;
+use crate::credentials::Credentials;
 use crate::db::DbPool;
 use crate::http::ApiError;
 use crate::webhooks::signature;
@@ -87,26 +86,24 @@ pub const WEBHOOK_SECRET_VAR: &str = "STRIPE_WEBHOOK_SECRET";
 ///
 /// ```ignore
 /// let app = Router::new()
-///     .nest("/webhooks", anubis::billing::webhook_router(pool.clone(), &config))
+///     .nest("/webhooks", anubis::billing::webhook_router(pool.clone(), &credentials))
 ///     .nest("/webhooks", my_app::webhooks_router(&pool));
 /// ```
-pub fn router(pool: DbPool, config: &AppConfig) -> Router {
-    let secret = config
-        .stripe
-        .as_ref()
-        .and_then(|stripe| stripe.webhook_secret())
-        .map(Arc::from);
-
+pub fn router(pool: DbPool, credentials: &Credentials) -> Router {
     Router::new()
         .route(ROUTE, post(receive))
-        .with_state(WebhookState { pool, secret })
+        .with_state(WebhookState {
+            pool,
+            stripe: stripe::Access::new(credentials),
+        })
 }
 
 #[derive(Clone)]
 struct WebhookState {
     pool: DbPool,
-    /// Read once at boot: the value cannot change without a restart anyway.
-    secret: Option<Arc<str>>,
+    /// Where the signing secret is read, at every request: a secret an
+    /// operator replaces verifies the very next event.
+    stripe: stripe::Access,
 }
 
 /// Stores one verified event and queues the job that will act on it.
@@ -115,7 +112,7 @@ async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let Some(secret) = state.secret.as_deref() else {
+    let Some(secret) = state.stripe.webhook_secret() else {
         // Nothing can be trusted without the secret, and acting on an
         // unverified event would let anyone with the URL grant themselves a
         // paid plan. Answering `503` rather than `200` also puts the problem in
@@ -138,7 +135,7 @@ async fn receive(
         .get(signature::STRIPE_SIGNATURE_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    if !signature::verify_stripe(secret, presented, &body, Utc::now().timestamp()) {
+    if !signature::verify_stripe(&secret, presented, &body, Utc::now().timestamp()) {
         tracing::warn!(
             http.request.body.size = body.len(),
             billing.signature.present = !presented.is_empty(),

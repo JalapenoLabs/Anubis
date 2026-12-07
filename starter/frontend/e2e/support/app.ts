@@ -1,6 +1,6 @@
 // Copyright © 2026 Jalapeno Labs
 
-import type { Page } from '@playwright/test'
+import type { Page, Response } from '@playwright/test'
 
 // Core
 import { expect } from '@playwright/test'
@@ -52,7 +52,10 @@ export function uniqueEmail(purpose: string): string {
  * Registers a fresh account and leaves the browser on the dashboard.
  *
  * Registration signs the new user straight in, so this is also how a spec that
- * needs a session gets one.
+ * needs a session gets one. It also waits for the realtime stream the
+ * notification bell opens, so every spec proves the browser's stream connects:
+ * the session cookie, the client's request, and the dev server's proxy, which
+ * no component test exercises.
  */
 export async function signUp(page: Page, purpose: string): Promise<Account> {
   const account: Account = {
@@ -62,17 +65,78 @@ export async function signUp(page: Page, purpose: string): Promise<Account> {
 
   await page.goto(UrlTree.signUp)
   await fillCredentials(page, account)
+  const registration = page.waitForResponse(byPath('/auth/register'))
+  // Registered before the click, because the bell mounts with the dashboard
+  // and opens its stream as soon as the signed-in user is known.
+  const stream = page.waitForResponse(byPath('/realtime'))
   await page.getByRole('button', { name: strings.auth.signUp.action }).click()
+  expectAuthAccepted(await registration)
   await expectDashboard(page)
+  await expectEventStream(await stream)
 
   return account
+}
+
+/**
+ * Fails with what came back when the realtime stream did not open.
+ *
+ * A stream that never opens costs nothing visible on any page, since every
+ * view still loads over REST, which is exactly why it has to be asserted.
+ */
+async function expectEventStream(response: Response): Promise<void> {
+  const contentType = await response.headerValue('content-type')
+  expect(
+    { status: response.status(), contentType },
+    'the realtime stream must open as an event stream',
+  ).toEqual({ status: 200, contentType: 'text/event-stream' })
 }
 
 /** Signs `account` in from the sign-in page the browser is already on. */
 export async function signIn(page: Page, account: Account): Promise<void> {
   await fillCredentials(page, account)
+  const login = page.waitForResponse(byPath('/auth/login'))
   // Exactly, because the page also offers "Sign in with a passkey".
   await page.getByRole('button', { name: strings.auth.signIn.action, exact: true }).click()
+  expectAuthAccepted(await login)
+}
+
+/** Matches the response to `path`, whatever origin the run is driving. */
+function byPath(path: string) {
+  return (response: Response) => new URL(response.url()).pathname === path
+}
+
+/**
+ * Fails with the reason when the backend refuses an auth request.
+ *
+ * Every spec starts by signing up and one of them signs back in, so a refusal
+ * leaves the browser on the form it submitted and every assertion after it
+ * times out against a screen that was never going to render. Read on its own,
+ * that failure says only that a heading is missing, which is the least useful
+ * true thing the suite could report.
+ *
+ * The rate limiter is the refusal that actually happens. The suite registers
+ * an account per spec, the limiter budgets registrations per client address,
+ * and a stack that enforces it therefore runs out partway through a few
+ * consecutive runs, which reads as a spec that passed twice and then failed
+ * for no reason.
+ */
+function expectAuthAccepted(response: Response): void {
+  if (response.ok()) {
+    return
+  }
+
+  const { pathname } = new URL(response.url())
+  if (response.status() === 429) {
+    throw new Error(
+      `${pathname} answered 429 Too Many Requests.\n`
+      + 'This suite spends auth budgets no person reaches: it registers an account per spec, and\n'
+      + 'the limiter counts registrations per client address, so a stack that enforces it runs out\n'
+      + 'after a few consecutive runs.\n'
+      + 'Start the backend with RATE_LIMIT_DISABLED=true, which is what `yarn e2e` and CI do.',
+    )
+  }
+
+  throw new Error(`${pathname} answered ${response.status()}, so the account never signed in.`)
 }
 
 /**

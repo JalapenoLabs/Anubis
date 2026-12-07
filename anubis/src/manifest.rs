@@ -60,8 +60,7 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
         path: "/users/{user_id}/avatar",
         area: "auth",
     },
-    // The realtime channel socket. A plain GET is answered `426 Upgrade
-    // Required` by axum once the session is accepted.
+    // The realtime event stream, carrying the channels its query names.
     RouteEntry {
         method: "GET",
         path: "/realtime",
@@ -106,6 +105,17 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "POST",
         path: "/auth/password-reset/confirm",
+        area: "auth",
+    },
+    // An operator's invitation, from the invitee's side.
+    RouteEntry {
+        method: "POST",
+        path: "/auth/invitations/lookup",
+        area: "auth",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/auth/invitations/accept",
         area: "auth",
     },
     // Profile and account management.
@@ -298,6 +308,11 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
         area: "tenancy",
     },
     RouteEntry {
+        method: "PATCH",
+        path: "/tenancy/organizations/{organization_id}/members/{membership_id}",
+        area: "tenancy",
+    },
+    RouteEntry {
         method: "DELETE",
         path: "/tenancy/organizations/{organization_id}/members/{membership_id}",
         area: "tenancy",
@@ -337,6 +352,52 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
         path: "/tenancy/teams/{team_id}/invitations/{invitation_id}",
         area: "tenancy",
     },
+    // An organization's runtime roles, behind the role editor.
+    RouteEntry {
+        method: "GET",
+        path: "/tenancy/organizations/{organization_id}/roles",
+        area: "tenancy",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/tenancy/organizations/{organization_id}/roles",
+        area: "tenancy",
+    },
+    RouteEntry {
+        method: "PATCH",
+        path: "/tenancy/organizations/{organization_id}/roles/{role_id}",
+        area: "tenancy",
+    },
+    RouteEntry {
+        method: "DELETE",
+        path: "/tenancy/organizations/{organization_id}/roles/{role_id}",
+        area: "tenancy",
+    },
+    RouteEntry {
+        method: "PUT",
+        path: "/tenancy/organizations/{organization_id}/role-order",
+        area: "tenancy",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/tenancy/organizations/{organization_id}/resource-grants",
+        area: "tenancy",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/tenancy/organizations/{organization_id}/resource-grants/{kind}/options",
+        area: "tenancy",
+    },
+    RouteEntry {
+        method: "PUT",
+        path: "/tenancy/organizations/{organization_id}/teams/{team_id}/resource-grants/{kind}",
+        area: "tenancy",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/tenancy/teams/{team_id}/roles",
+        area: "tenancy",
+    },
     // The signed-in user's own notification inbox, mounted beside the
     // application's account routes.
     RouteEntry {
@@ -353,6 +414,80 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
         method: "POST",
         path: "/account/notifications/{notification_id}/read",
         area: "notifications",
+    },
+    // The OAuth authorization server for connected clients: discovery,
+    // registration, consent, the device grant, tokens, and the account's
+    // connections.
+    RouteEntry {
+        method: "GET",
+        path: "/.well-known/oauth-authorization-server",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/.well-known/oauth-protected-resource",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/.well-known/oauth-protected-resource/mcp",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/oauth/register",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/oauth/authorize",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/oauth/device_authorization",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/oauth/device_verification",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/oauth/requests/{request_id}",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/oauth/requests/{request_id}",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/oauth/token",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/oauth/revoke",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/oauth/connections",
+        area: "oauth_server",
+    },
+    RouteEntry {
+        method: "DELETE",
+        path: "/oauth/connections/{grant_id}",
+        area: "oauth_server",
+    },
+    // The MCP endpoint the authorization server's tokens are bound to.
+    RouteEntry {
+        method: "POST",
+        path: "/mcp",
+        area: "mcp",
     },
     // Billing: the plan an organization is on, and the two Stripe redirects.
     RouteEntry {
@@ -382,6 +517,78 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
         path: "/webhooks/stripe-billing",
         area: "billing",
     },
+    // The deployment's credentials, for its operators, and the public settings.
+    RouteEntry {
+        method: "GET",
+        path: "/platform/credentials",
+        area: "credentials",
+    },
+    RouteEntry {
+        method: "PUT",
+        path: "/platform/credentials/{name}",
+        area: "credentials",
+    },
+    RouteEntry {
+        method: "DELETE",
+        path: "/platform/credentials/{name}",
+        area: "credentials",
+    },
+    RouteEntry {
+        method: "PUT",
+        path: "/platform/credentials/{name}/expiry",
+        area: "credentials",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/platform/credentials/{name}/verify",
+        area: "credentials",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/platform/public-settings",
+        area: "credentials",
+    },
+    // The staff channels operators point the deployment's events at.
+    RouteEntry {
+        method: "GET",
+        path: "/platform/staff-channels",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/platform/staff-channels",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/platform/staff-channel-events",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/platform/staff-channels/{channel_id}",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "PATCH",
+        path: "/platform/staff-channels/{channel_id}",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "DELETE",
+        path: "/platform/staff-channels/{channel_id}",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/platform/staff-channels/{channel_id}/test",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/platform/staff-channels/{channel_id}/deliveries",
+        area: "staff_channels",
+    },
     // Developer platform applications.
     RouteEntry {
         method: "GET",
@@ -403,7 +610,13 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
         path: "/developers/teams/{team_id}/platform-applications/{application_id}/rotate-token",
         area: "developers",
     },
-    // Outgoing webhook subscriptions and their delivery log.
+    // Outgoing webhooks: the events a team may subscribe to, its
+    // subscriptions, a test delivery, and the delivery log.
+    RouteEntry {
+        method: "GET",
+        path: "/developers/teams/{team_id}/webhook-events",
+        area: "developers",
+    },
     RouteEntry {
         method: "GET",
         path: "/developers/teams/{team_id}/webhook-endpoints",
@@ -422,6 +635,11 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "DELETE",
         path: "/developers/teams/{team_id}/webhook-endpoints/{endpoint_id}",
+        area: "developers",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/developers/teams/{team_id}/webhook-endpoints/{endpoint_id}/test",
         area: "developers",
     },
     RouteEntry {
@@ -503,7 +721,13 @@ plans:
         let config = AppConfig::from_lookup(|_| None).expect("defaults are valid");
         let roles = RoleSet::from_yaml(ROLES).expect("test roles are valid");
         let mailer = crate::mail::Mailer::log();
+        let credentials = crate::credentials::Credentials::from_config(&config);
         let rate_limit = crate::rate_limit::RateLimiter::new(&config.rate_limit);
+        let authorization = crate::oauth_server::Server::new(
+            pool.clone(),
+            &config,
+            crate::oauth_server::Scopes::new(),
+        );
 
         Router::new()
             .merge(crate::server::health_router(pool.clone()))
@@ -535,11 +759,25 @@ plans:
                     roles.clone(),
                     crate::billing::PlanSet::from_yaml(PLANS).expect("test plans are valid"),
                     &config,
+                    &credentials,
                 ),
             )
             .nest(
                 "/webhooks",
-                crate::billing::webhook_router(pool.clone(), &config),
+                crate::billing::webhook_router(pool.clone(), &credentials),
+            )
+            .nest("/platform", crate::credentials::router(credentials.clone()))
+            .nest(
+                "/platform",
+                crate::staff_channels::router(
+                    crate::staff_channels::StaffChannels::builder(
+                        pool.clone(),
+                        &config,
+                        &credentials,
+                        &roles,
+                    )
+                    .build(),
+                ),
             )
             .nest(
                 "/developers",
@@ -550,6 +788,11 @@ plans:
                 crate::webhooks::router(pool.clone(), roles.clone(), &config),
             )
             .nest("/api/v1", crate::api::v1::router(pool.clone()))
+            .merge(crate::oauth_server::router(&authorization, &rate_limit))
+            .merge(crate::mcp::router(
+                &authorization,
+                crate::mcp::Registry::new("Manifest", "0.0.0").tool(crate::mcp::whoami()),
+            ))
             .layer(crate::guard::layer(pool, roles))
     }
 

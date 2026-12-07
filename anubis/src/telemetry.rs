@@ -11,15 +11,19 @@
 //! process. Because it is the first thing with both a live subscriber and the
 //! configuration in hand, [`init`] also announces configuration that is fine
 //! locally and costly in a live deployment: the built-in `ANUBIS_SECRET_KEY`
-//! fallback, and a production deployment with no frontend, no mail relay, or
-//! no Stripe account.
+//! fallback, a key rotation left half done, and a production deployment with
+//! no frontend. Whether Stripe and a mail relay are configured is
+//! [`crate::credentials`]'s to announce, once the store has loaded.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt::{self, Display, Formatter};
 
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::config::AppConfig;
+use crate::reporting::{ErrorLayer, Reporter};
 
 /// Installs the global tracing subscriber for the application.
 ///
@@ -28,22 +32,46 @@ use crate::config::AppConfig;
 /// # Errors
 /// Returns an [`Error`] when a global subscriber is already installed.
 pub fn init(config: &AppConfig) -> Result<(), Error> {
+    tracing_subscriber::fmt()
+        .with_env_filter(filter(config))
+        .try_init()
+        .map_err(Error::from_source)?;
+
+    warn_about_risky_defaults(config);
+    Ok(())
+}
+
+/// [`init`], with every `ERROR` event also reported through `reporter`.
+///
+/// The subscriber an application installs when it files its own failures as
+/// issues; see [`crate::reporting`]. The formatter and the filter are the same
+/// as [`init`]'s, and the [`ErrorLayer`] sits beside them, so a line that is
+/// filtered out of the log is never reported either.
+///
+/// # Errors
+/// Returns an [`Error`] when a global subscriber is already installed.
+pub fn init_with_reporting(config: &AppConfig, reporter: &Reporter) -> Result<(), Error> {
+    tracing_subscriber::registry()
+        .with(filter(config))
+        .with(tracing_subscriber::fmt::layer())
+        .with(ErrorLayer::new(reporter.clone()))
+        .try_init()
+        .map_err(|error| Error::from_source(Box::new(error)))?;
+
+    warn_about_risky_defaults(config);
+    Ok(())
+}
+
+/// What is logged: `RUST_LOG` when it is set, otherwise the environment's
+/// default, `debug` in development and `info` everywhere else.
+fn filter(config: &AppConfig) -> EnvFilter {
     let default_directive = if config.environment.is_development() {
         "debug"
     } else {
         "info"
     };
 
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_error| EnvFilter::new(default_directive));
-
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .try_init()
-        .map_err(Error::from_source)?;
-
-    warn_about_risky_defaults(config);
-    Ok(())
+    EnvFilter::try_from_default_env().unwrap_or_else(|_error| EnvFilter::new(default_directive))
 }
 
 /// Announces defaults that are fine locally and costly anywhere else.
@@ -69,45 +97,19 @@ fn warn_about_risky_defaults(config: &AppConfig) {
         );
     }
 
-    // An application that does not charge for anything is a legitimate shape,
-    // so this is a warning too. It is still the likeliest reason a production
-    // deployment answers every checkout with a 503.
-    if config.stripe.is_none() && config.environment.is_production() {
+    // A rotation half done keeps the old key able to open everything it ever
+    // sealed, which is what a rotation exists to end.
+    if config.secret_key.has_previous() {
         tracing::warn!(
-            app.environment = %config.environment,
-            "STRIPE_SECRET_KEY is unset: billing is disabled, every organization is on the free \
-             plan, and checkout and the customer portal answer 503. (environment: \
-             {{app.environment}})",
+            "ANUBIS_PREVIOUS_SECRET_KEY is set: a key rotation is in progress. Run `anubis \
+             secret rotate` to seal every stored value under ANUBIS_SECRET_KEY, then remove \
+             ANUBIS_PREVIOUS_SECRET_KEY.",
         );
     }
 
-    // Billing that takes money without hearing what happened to it is worse
-    // than billing that is switched off: a customer pays, no event is believed,
-    // and the application keeps showing the free plan.
-    if config
-        .stripe
-        .as_ref()
-        .is_some_and(|stripe| stripe.webhook_secret().is_none())
-        && config.environment.is_production()
-    {
-        tracing::warn!(
-            app.environment = %config.environment,
-            "STRIPE_WEBHOOK_SECRET is unset while billing is enabled: the receiver refuses \
-             every event, so a completed checkout will charge the customer and leave this \
-             application on the free plan. (environment: {{app.environment}})",
-        );
-    }
-
-    // Deliberately a warning rather than a hard failure: a first deploy that
-    // sends no email should not be blocked on mail configuration.
-    if config.smtp.is_none() && config.environment.is_production() {
-        tracing::warn!(
-            app.environment = %config.environment,
-            "SMTP_URL is unset: email delivery is disabled and every message is written to the \
-             log instead. Verification, password reset, sign-in code, and invitation email will \
-             not reach anyone. (environment: {{app.environment}})",
-        );
-    }
+    // Stripe and the mail relay are credentials, which may be kept in the
+    // database rather than the environment, so whether they are configured is
+    // said by `anubis::credentials` once its values are in hand.
 }
 
 /// The global tracing subscriber could not be installed.

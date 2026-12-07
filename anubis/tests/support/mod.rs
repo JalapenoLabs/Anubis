@@ -22,11 +22,17 @@
     reason = "shared by several test binaries, each using a subset"
 )]
 
+pub mod console;
 mod database;
 mod harness;
+pub mod interaction;
+pub mod machines;
+pub mod oauth;
 mod passkey;
-pub mod socket;
+pub mod stream;
 
 pub use database::TestDatabase;
-pub use harness::{Harness, PASSWORD, invitation_token, register, send, serve, session_token};
+pub use harness::{
+    Harness, PASSWORD, invitation_token, register, role_id, send, serve, session_token, sign_in,
+};
 pub use passkey::SoftAuthenticator;

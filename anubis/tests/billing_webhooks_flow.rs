@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anubis::billing::{PlanSet, ProcessStripeEvent, Reconciler};
 use anubis::config::AppConfig;
+use anubis::credentials::Credentials;
 use anubis::roles::RoleSet;
 use anubis::schema::{jobs, organization_memberships, organizations, stripe_billing_events};
 use anubis::webhooks::signature;
@@ -169,7 +170,9 @@ fn subscription(id: &str, customer: &str, status: &str, price: &str) -> Value {
         "cancel_at_period_end": false,
         "current_period_end": (Utc::now() + chrono::Duration::days(30)).timestamp(),
         "items": { "object": "list", "data": [{
-            "id": "si_test",
+            // Stripe's item ids are unique across the account, as the
+            // projection's own index on them insists.
+            "id": format!("si_{id}"),
             "quantity": 1,
             "price": { "id": price, "recurring": { "interval": "month" } },
         }] },
@@ -293,17 +296,18 @@ fn plans() -> PlanSet {
 /// them, plus the reconciler its worker would run.
 fn mounted(pool: anubis::db::DbPool, config: &AppConfig) -> (Router, Reconciler) {
     let roles = RoleSet::from_yaml(ROLES_YML).expect("roles must parse");
+    let credentials = Credentials::from_config(config);
     let router = Router::new()
         .nest(
             "/billing",
-            anubis::billing::router(pool.clone(), roles, plans(), config),
+            anubis::billing::router(pool.clone(), roles, plans(), config, &credentials),
         )
         .nest(
             "/webhooks",
-            anubis::billing::webhook_router(pool.clone(), config),
+            anubis::billing::webhook_router(pool.clone(), &credentials),
         );
 
-    (router, Reconciler::new(pool, plans(), config))
+    (router, Reconciler::new(pool, plans(), &credentials))
 }
 
 /// The organization the registered account was bootstrapped into.
@@ -345,7 +349,7 @@ async fn rows_for(connection: &mut AsyncPgConnection, organization_id: Uuid) -> 
             subscriptions::status,
             subscriptions::billing_interval,
         ))
-        .load::<(String, String, String, String)>(connection)
+        .load::<(String, Option<String>, String, String)>(connection)
         .await
         .expect("the subscriptions must be readable")
         .into_iter()
@@ -355,7 +359,7 @@ async fn rows_for(connection: &mut AsyncPgConnection, organization_id: Uuid) -> 
         .collect()
 }
 
-/// The organization's one live subscription, as the endpoints resolve it.
+/// The organization's live plan subscription, as the endpoints resolve it.
 async fn live_subscription(
     connection: &mut AsyncPgConnection,
     organization_id: Uuid,
@@ -444,7 +448,7 @@ async fn stripes_events_write_the_subscription_and_keep_it_current() {
         .await
         .expect("the completed checkout must write a subscription");
     assert_eq!(live.stripe_subscription_id, "sub_lifecycle");
-    assert_eq!(live.plan_key, "pro");
+    assert_eq!(live.plan_key.as_deref(), Some("pro"));
     assert_eq!(live.status, "active");
     assert_eq!(live.billing_interval, "monthly");
 
@@ -495,7 +499,8 @@ async fn stripes_events_write_the_subscription_and_keep_it_current() {
         .await
         .expect("a past_due subscription is still live");
     assert_eq!(
-        live.plan_key, "scale",
+        live.plan_key.as_deref(),
+        Some("scale"),
         "the price Stripe reports names the plan, not the event's metadata",
     );
     assert_eq!(
@@ -603,7 +608,7 @@ async fn stripes_events_write_the_subscription_and_keep_it_current() {
         .expect("the new subscription is live");
     assert_eq!(live.stripe_subscription_id, "sub_second");
     assert_eq!(live.billing_interval, "yearly");
-    assert_eq!(live.plan_key, "pro");
+    assert_eq!(live.plan_key.as_deref(), Some("pro"));
 }
 
 #[tokio::test]
@@ -926,7 +931,7 @@ async fn reconciling_corrects_a_row_that_drifted_from_stripe() {
             .reconcile(organization_id)
             .await
             .expect("reconciliation must run")
-            .is_none(),
+            .is_empty(),
     );
     let rows = rows_for(&mut connection, organization_id).await;
     assert_eq!(rows.len(), 1, "converging twice writes one row: {rows:?}");
@@ -966,7 +971,6 @@ async fn only_members_who_may_spend_money_may_reconcile() {
         .values((
             organization_memberships::organization_id.eq(organization_id),
             organization_memberships::user_id.eq(plain_id),
-            organization_memberships::roles.eq(vec!["default".to_owned()]),
         ))
         .execute(&mut connection)
         .await

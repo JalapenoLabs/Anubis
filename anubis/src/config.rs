@@ -15,8 +15,10 @@
 //! | `PORT` | `3000` | TCP port the server binds to |
 //! | `DATABASE_URL` | unset | Postgres connection URL, e.g. `postgres://user:pass@host/db` |
 //! | `REDIS_URL` | unset | Redis connection URL, e.g. `redis://localhost:6379`; fans realtime channels out across instances |
+//! | `SESSION_STORE` | `postgres` | Where browser sessions are kept: `postgres` or `redis`. `redis` requires `REDIS_URL` |
 //! | `APP_URL` | `http://<host>:<port>` | Public base URL used in email links |
 //! | `ANUBIS_SECRET_KEY` | development key | Base64 for exactly 32 bytes; encrypts recoverable secrets at rest. Required in production |
+//! | `ANUBIS_PREVIOUS_SECRET_KEY` | unset | The key `ANUBIS_SECRET_KEY` replaced, kept readable while a rotation reseals what it sealed |
 //! | `SMTP_URL` | unset | SMTP relay, e.g. `smtps://user:password@smtp.example.com:465`; setting it delivers real email |
 //! | `MAIL_FROM` | unset | Sender of outgoing email, e.g. `Acme <no-reply@acme.com>`. Required when `SMTP_URL` is set |
 //! | `DKIM_PRIVATE_KEY` | unset | Private key that signs outgoing email; setting it signs every message |
@@ -24,6 +26,9 @@
 //! | `DKIM_DOMAIN` | the `MAIL_FROM` domain | Domain the signature claims responsibility for |
 //! | `RATE_LIMIT_DISABLED` | `false` | `true` switches off the abuse limits on the auth endpoints |
 //! | `PASSWORD_HASH_CONCURRENCY` | `64` | How many argon2 computations may run at once, each holding 19 MiB |
+//! | `AVATAR_MAX_UPLOAD_BYTES` | `5242880` | Largest avatar upload accepted, in bytes (5 MiB) |
+//! | `AVATAR_MAX_EDGE` | `8192` | Longest avatar width or height the decoder will touch, in pixels |
+//! | `AVATAR_MAX_PIXELS` | `16777216` | Most pixels an avatar may decode to, checked from the header before allocating |
 //! | `TRUSTED_PROXY_HEADER` | unset | Forwarding header a trusted proxy appends the client address to, e.g. `x-forwarded-for` |
 //! | `SPA_DIR` | unset | Directory of built frontend assets to serve, e.g. `frontend/dist`; unset serves no frontend |
 //! | `CORS_ALLOWED_ORIGINS` | unset | Comma-separated exact origins allowed to call the API from a browser, e.g. `https://app.example.com`; unset means same-origin only |
@@ -31,6 +36,8 @@
 //! | `STRIPE_SECRET_KEY` | unset | Stripe secret key, e.g. `sk_live_...`; setting it enables billing |
 //! | `STRIPE_WEBHOOK_SECRET` | unset | Secret Stripe signs billing events with, e.g. `whsec_...`; setting it enables the billing receiver |
 //! | `STRIPE_API_BASE` | `https://api.stripe.com` | Where Stripe's API lives; overridden only by tests and mocks |
+//! | `ANUBIS_INITIAL_ADMIN_EMAIL` | unset | Account granted the platform `operator` role at every boot, e.g. `ops@acme.com` |
+//! | `ANUBIS_INITIAL_ADMIN_PASSWORD` | unset | Password for that account, used only when the boot creates it. Required with the email |
 //!
 //! Each OpenID Connect provider in [`crate::auth::oauth::known_providers`]
 //! adds three more, named after the provider:
@@ -42,6 +49,18 @@
 //! | `GOOGLE_OAUTH_ISSUER` | `https://accounts.google.com` | Issuer whose discovery document configures the flow |
 //!
 //! The set grows milestone by milestone.
+//!
+//! # Credentials live in the database
+//!
+//! The secrets above (Stripe's keys, the SMTP relay, the DKIM key, and each
+//! sign-in provider's client) are read from the environment here, and an
+//! application that opens [`crate::credentials::Credentials`] keeps them in
+//! the database instead: the environment's values seed the store once, the
+//! first time it meets each name, and from then on the store is what every
+//! process reads, so an operator replaces one without a restart. What stays in
+//! the environment for good is what the process needs before it can reach the
+//! database (`DATABASE_URL`, `REDIS_URL`, `ANUBIS_SECRET_KEY`) and the process
+//! settings in the table above. See `docs/credentials.md`.
 //!
 //! # The secret key
 //!
@@ -59,18 +78,18 @@
 //!
 //! ## Rotation
 //!
-//! Rotation is a one-way door: every value sealed under the old key stops
-//! opening. That is the design rather than a limitation, because it makes
-//! stolen ciphertext worthless the moment the key is replaced. Concretely, a
-//! TOTP enrollment whose seed no longer opens is discarded and the user
-//! enrolls a second factor again (see [`crate::auth::mfa`]), and any other
-//! sealed secret has to be reissued the same way. Plan a rotation as user
-//! communication, not just a deploy.
+//! A rotation keeps the old key readable while everything is sealed again
+//! under the new one. Deploy the new key as `ANUBIS_SECRET_KEY` with the old
+//! one as `ANUBIS_PREVIOUS_SECRET_KEY`: every value still opens, because the
+//! previous key is tried when the current one fails, and everything sealed
+//! from then on uses the new key. `anubis secret rotate` then seals every
+//! stored value again under the new key, and the previous key can be dropped.
+//! See [`crate::auth::secret_box`] and `docs/credentials.md`.
 //!
-//! Rotating without that cost needs a dual-key read path: a second variable
-//! holding the previous key, tried when the current one fails, so values
-//! re-seal under the new key as they are read. That is future work; today
-//! there is one key.
+//! Replacing the key without keeping the old one is still a one-way door:
+//! every value sealed under it stops opening, TOTP enrollments are discarded
+//! and their users enroll again (see [`crate::auth::mfa`]), and every stored
+//! credential has to be pasted in again.
 //!
 //! # Email delivery
 //!
@@ -127,16 +146,37 @@
 //! # Realtime fanout
 //!
 //! `REDIS_URL` is the switch between the two realtime backends. Unset, the
-//! default, realtime channels are served inside the process: a publish reaches
-//! the browsers connected to this instance, which is everything a
-//! single-instance deployment needs. Set, publishes travel through Redis
-//! pub/sub, so every instance's subscribers hear them. Both `redis://` and
-//! `rediss://` (TLS) are understood, credentials ride in the URL, and the URL
-//! is a secret, so it is never echoed in errors or logs.
+//! default, realtime channels are served inside the process: the event
+//! sequence and the replay buffers live in memory, and a publish reaches the
+//! browsers connected to this instance, which is everything a single-instance
+//! deployment needs. Set, all three move into Redis, so every instance's
+//! streams hear every publish and a client resumes on whichever instance it
+//! reaches. Both `redis://` and `rediss://` (TLS) are understood, credentials
+//! ride in the URL, and the URL is a secret, so it is never echoed in errors
+//! or logs.
 //!
-//! Redis is a fanout here and nothing else. Nothing durable is stored in it,
-//! and losing it costs live delivery until it returns, never data. See
-//! [`crate::realtime`] and `docs/realtime.md`.
+//! For realtime, nothing durable is stored in Redis. Losing it costs live
+//! delivery until it returns and the replay buffers it held, so clients that
+//! resume afterwards refetch; it never costs data. See [`crate::realtime`] and
+//! `docs/realtime.md`.
+//!
+//! # Session store
+//!
+//! `SESSION_STORE` chooses where browser sessions are kept. Unset, or
+//! `postgres`, they live in the `sessions` table beside everything else, which
+//! is the default and needs nothing configured. `redis` keeps them in the Redis
+//! `REDIS_URL` names, so it requires that variable, and a configuration naming
+//! one without the other stops the boot. Any other value stops the boot too,
+//! because a typo that quietly fell back to Postgres would be a deployment
+//! nobody could explain.
+//!
+//! The choice is its own variable rather than a consequence of `REDIS_URL`
+//! because the two are separate decisions: an application fanning realtime
+//! channels out across instances need not want its sessions in Redis. Choosing
+//! Redis for sessions does put realtime fanout there too, since both read the
+//! one `REDIS_URL`. A Redis holding sessions has to persist them, because a
+//! restart without persistence signs everyone out; `anubis doctor` reports
+//! what the configured Redis does. See [`crate::server`] and `docs/sessions.md`.
 //!
 //! # Rate limiting
 //!
@@ -164,6 +204,18 @@
 //! queued. Lower it on a small instance, raise it only alongside the memory
 //! limit it is derived from, and see [`crate::auth::password`] for why a bound
 //! exists at all.
+//!
+//! # Avatar uploads
+//!
+//! The three `AVATAR_*` variables bound what one avatar upload may cost.
+//! `AVATAR_MAX_UPLOAD_BYTES` caps the request body, and the other two cap what
+//! those bytes may decode to, because a compressed image is a promise about
+//! memory rather than a measure of it: five megabytes of PNG can declare
+//! hundreds of megabytes of pixels. Both pixel limits are checked against the
+//! image's header before the decoder allocates anything; see
+//! [`crate::images::decode`]. The pixel budget is the one that matters for
+//! memory, about four bytes a pixel per upload in flight, so derive it from
+//! the instance rather than from the largest photo anybody might send.
 //!
 //! # Cross-origin access
 //!
@@ -233,6 +285,7 @@ use std::fmt::{self, Display, Formatter};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZero;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use axum::http::HeaderName;
 use url::{Origin, Url};
@@ -240,6 +293,7 @@ use url::{Origin, Url};
 use crate::auth::oauth::{OauthProviderConfig, known_providers};
 use crate::auth::password;
 use crate::auth::secret_box::SecretKey;
+use crate::images::DecodeLimits;
 use crate::rate_limit::RateLimitConfig;
 use crate::server::{self, CorsConfig, CspConfig};
 
@@ -262,6 +316,12 @@ const REDIS_URL_VAR: &str = "REDIS_URL";
 const REDIS_URL_FORM: &str =
     "a redis:// or rediss:// connection URL, e.g. `redis://localhost:6379`";
 
+/// Chooses where browser sessions are kept.
+const SESSION_STORE_VAR: &str = "SESSION_STORE";
+
+/// What a valid `SESSION_STORE` looks like, quoted back in errors.
+const SESSION_STORE_FORM: &str = "one of postgres, redis";
+
 /// Public base URL of the application, used when building email links.
 const APP_URL_VAR: &str = "APP_URL";
 
@@ -271,22 +331,25 @@ const SECRET_KEY_VAR: &str = "ANUBIS_SECRET_KEY";
 /// What a valid `ANUBIS_SECRET_KEY` looks like, quoted back in errors.
 const SECRET_KEY_FORM: &str = "base64 for exactly 32 random bytes, e.g. `openssl rand -base64 32`";
 
+/// The key `ANUBIS_SECRET_KEY` replaced, readable for the length of a rotation.
+const PREVIOUS_SECRET_KEY_VAR: &str = "ANUBIS_PREVIOUS_SECRET_KEY";
+
 /// SMTP relay URL, credentials included.
-const SMTP_URL_VAR: &str = "SMTP_URL";
+pub(crate) const SMTP_URL_VAR: &str = "SMTP_URL";
 
 /// What a valid `SMTP_URL` looks like, quoted back in errors.
 const SMTP_URL_FORM: &str =
     "an smtp:// or smtps:// relay URL, e.g. `smtps://user:password@smtp.example.com:465`";
 
 /// Sender address of outgoing email.
-const MAIL_FROM_VAR: &str = "MAIL_FROM";
+pub(crate) const MAIL_FROM_VAR: &str = "MAIL_FROM";
 
 /// What a valid `MAIL_FROM` looks like, quoted back in errors.
 const MAIL_FROM_FORM: &str =
     "an email address with an optional display name, e.g. `Acme <no-reply@acme.com>`";
 
 /// Private key that signs outgoing email.
-const DKIM_PRIVATE_KEY_VAR: &str = "DKIM_PRIVATE_KEY";
+pub(crate) const DKIM_PRIVATE_KEY_VAR: &str = "DKIM_PRIVATE_KEY";
 
 /// What a valid `DKIM_PRIVATE_KEY` looks like, quoted back in errors.
 const DKIM_PRIVATE_KEY_FORM: &str = "a PKCS#1 RSA private key in PEM form, from `openssl genrsa -traditional -out dkim.pem \
@@ -294,20 +357,20 @@ const DKIM_PRIVATE_KEY_FORM: &str = "a PKCS#1 RSA private key in PEM form, from 
      ed25519 key";
 
 /// Name the signing key is published under in DNS.
-const DKIM_SELECTOR_VAR: &str = "DKIM_SELECTOR";
+pub(crate) const DKIM_SELECTOR_VAR: &str = "DKIM_SELECTOR";
 
 /// What a valid `DKIM_SELECTOR` looks like, quoted back in errors.
 const DKIM_SELECTOR_FORM: &str = "the name the key is published under in DNS, e.g. `mail`";
 
 /// Domain the signature claims responsibility for.
-const DKIM_DOMAIN_VAR: &str = "DKIM_DOMAIN";
+pub(crate) const DKIM_DOMAIN_VAR: &str = "DKIM_DOMAIN";
 
 /// What a valid `DKIM_DOMAIN` looks like, quoted back in errors.
 const DKIM_DOMAIN_FORM: &str =
     "the MAIL_FROM domain or one of its parents, e.g. `acme.com` for `no-reply@mail.acme.com`";
 
 /// The variables that ask for DKIM signing, which is a group or nothing.
-const DKIM_VARS: [&str; 3] = [DKIM_PRIVATE_KEY_VAR, DKIM_SELECTOR_VAR, DKIM_DOMAIN_VAR];
+pub(crate) const DKIM_VARS: [&str; 3] = [DKIM_PRIVATE_KEY_VAR, DKIM_SELECTOR_VAR, DKIM_DOMAIN_VAR];
 
 /// Directory of built frontend assets the server hands the browser.
 const SPA_DIR_VAR: &str = "SPA_DIR";
@@ -324,6 +387,33 @@ const PASSWORD_HASH_CONCURRENCY_VAR: &str = "PASSWORD_HASH_CONCURRENCY";
 /// What a valid `PASSWORD_HASH_CONCURRENCY` looks like, quoted back in errors.
 const PASSWORD_HASH_CONCURRENCY_FORM: &str =
     "a positive number of concurrent hashes, each holding 19 MiB, e.g. `64`";
+
+/// Caps the request body of an avatar upload, in bytes.
+const AVATAR_MAX_UPLOAD_BYTES_VAR: &str = "AVATAR_MAX_UPLOAD_BYTES";
+
+/// What a valid `AVATAR_MAX_UPLOAD_BYTES` looks like, quoted back in errors.
+const AVATAR_MAX_UPLOAD_BYTES_FORM: &str = "a positive number of bytes, e.g. `5242880` for 5 MiB";
+
+/// Caps the longest edge of an avatar the decoder will touch.
+const AVATAR_MAX_EDGE_VAR: &str = "AVATAR_MAX_EDGE";
+
+/// What a valid `AVATAR_MAX_EDGE` looks like, quoted back in errors.
+const AVATAR_MAX_EDGE_FORM: &str = "a positive number of pixels, e.g. `8192`";
+
+/// Caps how many pixels an avatar may decode to.
+const AVATAR_MAX_PIXELS_VAR: &str = "AVATAR_MAX_PIXELS";
+
+/// What a valid `AVATAR_MAX_PIXELS` looks like, quoted back in errors.
+const AVATAR_MAX_PIXELS_FORM: &str =
+    "a positive number of pixels, e.g. `16777216` for 4096 squared";
+
+/// The avatar upload's body limit when `AVATAR_MAX_UPLOAD_BYTES` is unset.
+///
+/// Five MiB holds a phone photo at ordinary JPEG quality. The stored avatar
+/// is a 512 px JPEG of a few dozen kilobytes, so nothing is gained by
+/// accepting more than a picture needs to arrive intact.
+const DEFAULT_AVATAR_MAX_UPLOAD_BYTES: NonZero<usize> =
+    NonZero::new(5 * 1024 * 1024).expect("five mebibytes is not zero bytes");
 
 /// Lists the origins allowed to call the application from a browser.
 const CORS_ALLOWED_ORIGINS_VAR: &str = "CORS_ALLOWED_ORIGINS";
@@ -348,24 +438,33 @@ const CSP_SOURCE_FORM: &str = "an http, https, ws, or wss origin, optionally wil
      deep, e.g. `https://plausible.io` or `https://*.example.com`";
 
 /// The Stripe secret key that enables billing.
-const STRIPE_SECRET_KEY_VAR: &str = "STRIPE_SECRET_KEY";
+pub(crate) const STRIPE_SECRET_KEY_VAR: &str = "STRIPE_SECRET_KEY";
 
 /// What a valid `STRIPE_SECRET_KEY` looks like, quoted back in errors.
 const STRIPE_SECRET_KEY_FORM: &str =
     "a Stripe secret key, e.g. `sk_live_...`, or a restricted key, `rk_live_...`";
 
 /// Where Stripe's API lives, for tests and Stripe-compatible mocks.
-const STRIPE_API_BASE_VAR: &str = "STRIPE_API_BASE";
+pub(crate) const STRIPE_API_BASE_VAR: &str = "STRIPE_API_BASE";
 
 /// What a valid `STRIPE_API_BASE` looks like, quoted back in errors.
 const STRIPE_API_BASE_FORM: &str = "an http(s) base URL, e.g. `https://api.stripe.com`";
 
 /// The secret Stripe signs webhook requests to the billing receiver with.
-const STRIPE_WEBHOOK_SECRET_VAR: &str = "STRIPE_WEBHOOK_SECRET";
+pub(crate) const STRIPE_WEBHOOK_SECRET_VAR: &str = "STRIPE_WEBHOOK_SECRET";
 
 /// What a valid `STRIPE_WEBHOOK_SECRET` looks like, quoted back in errors.
 const STRIPE_WEBHOOK_SECRET_FORM: &str = "a Stripe webhook signing secret, e.g. `whsec_...`, from the endpoint's page in the \
      Stripe dashboard";
+
+/// Account granted the platform operator role at boot.
+const INITIAL_ADMIN_EMAIL_VAR: &str = "ANUBIS_INITIAL_ADMIN_EMAIL";
+
+/// What a valid `ANUBIS_INITIAL_ADMIN_EMAIL` looks like, quoted back in errors.
+const INITIAL_ADMIN_EMAIL_FORM: &str = "an email address, e.g. ops@acme.com";
+
+/// Password the boot gives the initial operator account when it creates one.
+const INITIAL_ADMIN_PASSWORD_VAR: &str = "ANUBIS_INITIAL_ADMIN_PASSWORD";
 
 /// What a valid `TRUSTED_PROXY_HEADER` looks like, quoted back in errors.
 const HEADER_NAME_FORM: &str = "an HTTP header name, e.g. `x-forwarded-for`";
@@ -378,6 +477,63 @@ const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// Matches the port the starter frontend proxies to during development.
 const DEFAULT_PORT: u16 = 3000;
+
+/// What an avatar upload may cost: the bytes it may send and the pixels those
+/// bytes may decode to.
+///
+/// Read from the `AVATAR_*` variables; see the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AvatarConfig {
+    /// The largest request body accepted, in bytes.
+    pub max_upload_bytes: NonZero<usize>,
+    /// The edge and pixel limits the upload is decoded under.
+    pub decode: DecodeLimits,
+}
+
+impl Default for AvatarConfig {
+    fn default() -> Self {
+        Self {
+            max_upload_bytes: DEFAULT_AVATAR_MAX_UPLOAD_BYTES,
+            decode: DecodeLimits::default(),
+        }
+    }
+}
+
+/// The operator account a deployment seeds at boot.
+///
+/// The password is a secret, so this type never exposes it through `Debug`;
+/// read it deliberately with [`InitialAdminConfig::password`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct InitialAdminConfig {
+    email: String,
+    password: String,
+}
+
+impl InitialAdminConfig {
+    /// The normalized address of the account to seed.
+    #[must_use]
+    pub fn email(&self) -> &str {
+        &self.email
+    }
+
+    /// The password the seed gives the account, when it has to create one.
+    ///
+    /// An account that already exists keeps the password it has; see
+    /// [`crate::platform::ensure_initial_admin`].
+    #[must_use]
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+}
+
+impl fmt::Debug for InitialAdminConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InitialAdminConfig")
+            .field("email", &self.email)
+            .field("password", &"...")
+            .finish()
+    }
+}
 
 /// The runtime environment an application is running in.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -422,6 +578,60 @@ impl Display for Environment {
     }
 }
 
+/// Where browser sessions are kept, from `SESSION_STORE`.
+///
+/// Postgres is the default and needs nothing configured; Redis keeps sessions
+/// in the Redis `REDIS_URL` names. Behaviour is identical either way: the
+/// cookie, the expiry, signing out, the session list, and the audit events.
+/// See the module docs and `docs/sessions.md`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionStore {
+    /// The `sessions` table, the default when `SESSION_STORE` is unset.
+    #[default]
+    Postgres,
+    /// The Redis `REDIS_URL` names.
+    Redis,
+}
+
+impl SessionStore {
+    /// The spelling `SESSION_STORE` takes for this store.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Redis => "redis",
+        }
+    }
+}
+
+impl Display for SessionStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SessionStore {
+    type Err = Error;
+
+    /// Reads a `SESSION_STORE` value, ignoring case and surrounding space.
+    ///
+    /// # Errors
+    /// Returns an [`Error`] naming `SESSION_STORE` for anything but `postgres`
+    /// or `redis`, so a typo stops the boot rather than choosing a store.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let trimmed = value.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "postgres" => Ok(Self::Postgres),
+            "redis" => Ok(Self::Redis),
+            _ => Err(Error::invalid(
+                SESSION_STORE_VAR,
+                trimmed,
+                SESSION_STORE_FORM,
+            )),
+        }
+    }
+}
+
 /// Where the application server binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -462,10 +672,12 @@ impl fmt::Debug for DatabaseConfig {
     }
 }
 
-/// Redis connection settings for the realtime fanout.
+/// Redis connection settings, for the realtime fanout and the session store.
 ///
 /// The URL may embed credentials, so this type never exposes it through
-/// `Debug` or `Display`; read it deliberately with [`RedisConfig::url`].
+/// `Debug` or `Display`; read it deliberately with [`RedisConfig::url`]. It is
+/// parsed when the configuration loads, so a URL held here always opens a
+/// client.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RedisConfig {
     url: String,
@@ -585,6 +797,18 @@ pub struct StripeConfig {
 }
 
 impl StripeConfig {
+    /// Credentials for calling Stripe at `api_base` with `secret_key`.
+    ///
+    /// Configuration builds these from validated input; the framework builds
+    /// one directly only to check a stored key. See [`crate::credentials`].
+    pub(crate) fn new(secret_key: &str, api_base: &str, webhook_secret: Option<&str>) -> Self {
+        Self {
+            secret_key: secret_key.trim().to_owned(),
+            api_base: api_base.to_owned(),
+            webhook_secret: webhook_secret.map(|secret| secret.trim().to_owned()),
+        }
+    }
+
     /// Returns the Stripe secret key.
     #[must_use]
     pub fn secret_key(&self) -> &str {
@@ -628,8 +852,14 @@ pub struct AppConfig {
     /// Redis connection settings, when `REDIS_URL` is set.
     ///
     /// Present fans realtime channels out across instances, absent serves them
-    /// inside the process; see the module docs and [`crate::realtime`].
+    /// inside the process; see the module docs and [`crate::realtime`]. It is
+    /// also where sessions live when [`AppConfig::session_store`] says Redis.
     pub redis: Option<RedisConfig>,
+    /// Where browser sessions are kept, from `SESSION_STORE`.
+    ///
+    /// [`SessionStore::Redis`] only ever appears beside a [`AppConfig::redis`],
+    /// because loading refuses the one without the other; see the module docs.
+    pub session_store: SessionStore,
     /// Public base URL of the application, without a trailing slash.
     ///
     /// Used when building links in outgoing email. Defaults to the bind
@@ -675,11 +905,26 @@ pub struct AppConfig {
     /// organization on the free plan; see the module docs and
     /// [`crate::billing`].
     pub stripe: Option<StripeConfig>,
+    /// Where Stripe's API lives, from `STRIPE_API_BASE`, without a trailing slash.
+    ///
+    /// Resolved whether or not the environment holds a Stripe key, because a
+    /// key kept in [`crate::credentials`] is sent to the same place.
+    pub stripe_api_base: String,
     /// How many argon2 computations may hold memory at once.
     ///
     /// Defaults to [`password::DEFAULT_CONCURRENCY`]; see the module docs and
     /// [`crate::auth::password`].
     pub password_hash_concurrency: NonZero<usize>,
+    /// What an avatar upload may cost.
+    ///
+    /// Defaults to [`AvatarConfig::default`]; see the module docs and
+    /// [`crate::images`].
+    pub avatar: AvatarConfig,
+    /// The operator account the deployment seeds, when it names one.
+    ///
+    /// Present makes every boot grant that address the platform `operator`
+    /// role; see the module docs and [`crate::platform::ensure_initial_admin`].
+    pub initial_admin: Option<InitialAdminConfig>,
 }
 
 impl AppConfig {
@@ -736,17 +981,18 @@ impl AppConfig {
             Some(url) => Some(DatabaseConfig { url }),
         };
 
-        let redis = match non_empty(lookup(REDIS_URL_VAR)) {
-            None => None,
-            Some(url) => {
-                let url = url.trim().to_owned();
-                if !url.starts_with("redis://") && !url.starts_with("rediss://") {
-                    // The URL may carry a password, so it is never quoted back.
-                    return Err(Error::invalid_secret(REDIS_URL_VAR, REDIS_URL_FORM));
-                }
-                Some(RedisConfig { url })
-            }
+        let redis = redis_config(&lookup)?;
+        let session_store = match non_empty(lookup(SESSION_STORE_VAR)) {
+            None => SessionStore::default(),
+            Some(value) => value.parse()?,
         };
+        if session_store == SessionStore::Redis && redis.is_none() {
+            return Err(Error::missing(
+                REDIS_URL_VAR,
+                "the Redis to keep sessions in, because SESSION_STORE is redis; e.g. \
+                 `redis://localhost:6379`",
+            ));
+        }
 
         let app_url = match lookup(APP_URL_VAR) {
             None => format!("http://{host}:{port}"),
@@ -759,17 +1005,7 @@ impl AppConfig {
             }
         };
 
-        let secret_key = match lookup(SECRET_KEY_VAR) {
-            Some(encoded) => SecretKey::from_base64(&encoded)
-                .map_err(|_error| Error::invalid_secret(SECRET_KEY_VAR, SECRET_KEY_FORM))?,
-            // Live deployments store real secrets, so the key is mandatory
-            // there; anywhere else the public development key keeps a fresh
-            // checkout running with no configuration.
-            None if environment.is_production() => {
-                return Err(Error::missing(SECRET_KEY_VAR, SECRET_KEY_FORM));
-            }
-            None => SecretKey::development(),
-        };
+        let secret_key = secret_key(&lookup, environment)?;
 
         let smtp = smtp_config(&lookup)?;
         let oauth = oauth_providers(&lookup)?;
@@ -780,6 +1016,7 @@ impl AppConfig {
         let cors = cors_config(&lookup)?;
         let csp = csp_config(&lookup)?;
         let stripe = stripe_config(&lookup)?;
+        let stripe_api_base = stripe_api_base(&lookup)?;
         let password_hash_concurrency = match non_empty(lookup(PASSWORD_HASH_CONCURRENCY_VAR)) {
             None => password::DEFAULT_CONCURRENCY,
             // Zero would refuse every sign-in, so it is a typo rather than a
@@ -793,11 +1030,15 @@ impl AppConfig {
             })?,
         };
 
+        let avatar = avatar_config(&lookup)?;
+        let initial_admin = initial_admin_config(&lookup)?;
+
         Ok(Self {
             environment,
             server: ServerConfig { host, port },
             database,
             redis,
+            session_store,
             app_url,
             secret_key,
             smtp,
@@ -807,9 +1048,164 @@ impl AppConfig {
             cors,
             csp,
             stripe,
+            stripe_api_base,
             password_hash_concurrency,
+            avatar,
+            initial_admin,
         })
     }
+}
+
+/// Resolves the key secrets are sealed with, and the one it replaced during a rotation.
+fn secret_key(
+    lookup: &impl Fn(&str) -> Option<String>,
+    environment: Environment,
+) -> Result<SecretKey, Error> {
+    let key = match lookup(SECRET_KEY_VAR) {
+        Some(encoded) => SecretKey::from_base64(&encoded)
+            .map_err(|_error| Error::invalid_secret(SECRET_KEY_VAR, SECRET_KEY_FORM))?,
+        // Live deployments store real secrets, so the key is mandatory
+        // there; anywhere else the public development key keeps a fresh
+        // checkout running with no configuration.
+        None if environment.is_production() => {
+            return Err(Error::missing(SECRET_KEY_VAR, SECRET_KEY_FORM));
+        }
+        None => SecretKey::development(),
+    };
+
+    // A rotation in progress: what the previous key sealed still opens until
+    // `anubis secret rotate` has sealed it again under the new one.
+    let Some(encoded) = non_empty(lookup(PREVIOUS_SECRET_KEY_VAR)) else {
+        return Ok(key);
+    };
+    let previous = SecretKey::from_base64(&encoded)
+        .map_err(|_error| Error::invalid_secret(PREVIOUS_SECRET_KEY_VAR, SECRET_KEY_FORM))?;
+    Ok(key.with_previous(&previous))
+}
+
+/// Resolves the Redis connection, when the environment names one.
+///
+/// The URL is parsed the way a Redis client parses it, not only checked for a
+/// scheme, so every service built from the configuration can open a client
+/// without a failure path of its own: a malformed URL stops the boot here,
+/// beside every other configuration mistake, rather than at the first publish
+/// or the first sign-in. The URL may carry a password, so it is never quoted
+/// back.
+fn redis_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<RedisConfig>, Error> {
+    let Some(url) = non_empty(lookup(REDIS_URL_VAR)) else {
+        return Ok(None);
+    };
+    let url = url.trim().to_owned();
+
+    // `unix://` and `redis+unix://` parse too, and are refused: the framework
+    // documents and tests the two network schemes only.
+    if !url.starts_with("redis://") && !url.starts_with("rediss://") {
+        return Err(Error::invalid_secret(REDIS_URL_VAR, REDIS_URL_FORM));
+    }
+    if redis::Client::open(url.as_str()).is_err() {
+        return Err(Error::invalid_secret(REDIS_URL_VAR, REDIS_URL_FORM));
+    }
+
+    Ok(Some(RedisConfig { url }))
+}
+
+/// Resolves what an avatar upload may cost.
+///
+/// Zero is refused for all three rather than read as "no limit": a limit of
+/// nothing would refuse every upload, so it can only be a typo, and an
+/// unbounded decode is the thing these variables exist to prevent.
+fn avatar_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<AvatarConfig, Error> {
+    let defaults = AvatarConfig::default();
+
+    let max_upload_bytes = match non_empty(lookup(AVATAR_MAX_UPLOAD_BYTES_VAR)) {
+        None => defaults.max_upload_bytes,
+        Some(value) => value.trim().parse().map_err(|_error| {
+            Error::invalid(
+                AVATAR_MAX_UPLOAD_BYTES_VAR,
+                value.trim(),
+                AVATAR_MAX_UPLOAD_BYTES_FORM,
+            )
+        })?,
+    };
+
+    let max_edge = match non_empty(lookup(AVATAR_MAX_EDGE_VAR)) {
+        None => defaults.decode.max_edge,
+        Some(value) => value
+            .trim()
+            .parse::<NonZero<u32>>()
+            .map_err(|_error| {
+                Error::invalid(AVATAR_MAX_EDGE_VAR, value.trim(), AVATAR_MAX_EDGE_FORM)
+            })?
+            .get(),
+    };
+
+    let max_pixels = match non_empty(lookup(AVATAR_MAX_PIXELS_VAR)) {
+        None => defaults.decode.max_pixels,
+        Some(value) => value
+            .trim()
+            .parse::<NonZero<u64>>()
+            .map_err(|_error| {
+                Error::invalid(AVATAR_MAX_PIXELS_VAR, value.trim(), AVATAR_MAX_PIXELS_FORM)
+            })?
+            .get(),
+    };
+
+    Ok(AvatarConfig {
+        max_upload_bytes,
+        decode: DecodeLimits {
+            max_edge,
+            max_pixels,
+        },
+    })
+}
+
+/// Resolves the operator account the deployment seeds, if it names one.
+///
+/// Both variables are read here rather than at the moment the seed runs, so a
+/// typo stops the boot beside every other configuration mistake instead of
+/// halfway through migrating a database.
+fn initial_admin_config(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<InitialAdminConfig>, Error> {
+    let Some(email) = non_empty(lookup(INITIAL_ADMIN_EMAIL_VAR)) else {
+        if non_empty(lookup(INITIAL_ADMIN_PASSWORD_VAR)).is_some() {
+            // A password with nobody to give it to is a half-written
+            // deployment, and guessing which half was meant is worse than
+            // saying so.
+            return Err(Error::missing(
+                INITIAL_ADMIN_EMAIL_VAR,
+                "the account the password belongs to",
+            ));
+        }
+        return Ok(None);
+    };
+
+    let email = crate::auth::normalize_email(&email).ok_or_else(|| {
+        Error::invalid(
+            INITIAL_ADMIN_EMAIL_VAR,
+            email.trim(),
+            INITIAL_ADMIN_EMAIL_FORM,
+        )
+    })?;
+
+    let Some(password) = non_empty(lookup(INITIAL_ADMIN_PASSWORD_VAR)) else {
+        return Err(Error::missing(
+            INITIAL_ADMIN_PASSWORD_VAR,
+            "a password for the account, in case this boot has to create it",
+        ));
+    };
+
+    // The same policy registration enforces, checked here so a password the
+    // seed could never store is refused before anything else runs. Only the
+    // rule it broke is reported, because the value is a secret.
+    if let Err(violation) = crate::auth::check_password_policy(&password) {
+        return Err(Error::new(
+            INITIAL_ADMIN_PASSWORD_VAR,
+            format!("invalid value for {INITIAL_ADMIN_PASSWORD_VAR}: expected {violation}"),
+        ));
+    }
+
+    Ok(Some(InitialAdminConfig { email, password }))
 }
 
 /// Resolves the abuse limits: whether they run, and how clients are addressed.
@@ -1008,7 +1404,9 @@ fn parse_csp_source(value: &str) -> Option<String> {
 /// A publishable key is refused by name rather than by its shape: it is the
 /// key a person reaches for first, it is not secret, and every call made with
 /// it would fail at Stripe with a message about the wrong key type.
-fn stripe_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<StripeConfig>, Error> {
+pub(crate) fn stripe_config(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<StripeConfig>, Error> {
     let webhook_secret = non_empty(lookup(STRIPE_WEBHOOK_SECRET_VAR)).map(|secret| {
         // Trimmed rather than validated by prefix: `whsec_` is the shape Stripe
         // hands out today, and refusing anything else would refuse a
@@ -1053,26 +1451,28 @@ fn stripe_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<Stri
         ));
     }
 
-    let api_base = match non_empty(lookup(STRIPE_API_BASE_VAR)) {
-        None => crate::billing::stripe::API_BASE.to_owned(),
-        Some(url) => {
-            let trimmed = url.trim().trim_end_matches('/');
-            if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-                return Err(Error::invalid(
-                    STRIPE_API_BASE_VAR,
-                    url.trim(),
-                    STRIPE_API_BASE_FORM,
-                ));
-            }
-            trimmed.to_owned()
-        }
-    };
-
     Ok(Some(StripeConfig {
         secret_key,
-        api_base,
+        api_base: stripe_api_base(lookup)?,
         webhook_secret,
     }))
+}
+
+/// Resolves where Stripe's API lives, defaulting to Stripe itself.
+fn stripe_api_base(lookup: &impl Fn(&str) -> Option<String>) -> Result<String, Error> {
+    let Some(url) = non_empty(lookup(STRIPE_API_BASE_VAR)) else {
+        return Ok(crate::billing::stripe::API_BASE.to_owned());
+    };
+
+    let trimmed = url.trim().trim_end_matches('/');
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(Error::invalid(
+            STRIPE_API_BASE_VAR,
+            url.trim(),
+            STRIPE_API_BASE_FORM,
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Reads the spellings of yes and no that environment variables use.
@@ -1089,7 +1489,9 @@ fn parse_bool(value: &str) -> Option<bool> {
 /// The URL is checked for a relay scheme only; the transport parses the rest
 /// when the mailer is built. A relay cannot deliver without a sender, so a URL
 /// without `MAIL_FROM` stops startup rather than failing every send later.
-fn smtp_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<SmtpConfig>, Error> {
+pub(crate) fn smtp_config(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<SmtpConfig>, Error> {
     let Some(url) = non_empty(lookup(SMTP_URL_VAR)) else {
         if DKIM_VARS
             .iter()
@@ -1204,12 +1606,12 @@ fn dkim_config(
 /// `.env` file, a platform's config-var field) hold one line only. Writing the
 /// key with `\n` escapes is the convention those places grew, so both forms are
 /// accepted and mean the same key.
-fn unescape_newlines(value: &str) -> String {
+pub(crate) fn unescape_newlines(value: &str) -> String {
     value.replace("\\n", "\n")
 }
 
 /// Returns `true` when `value` is a dotted sequence of DNS labels.
-fn is_dns_name(value: &str) -> bool {
+pub(crate) fn is_dns_name(value: &str) -> bool {
     !value.is_empty()
         && value.split('.').all(|label| {
             !label.is_empty()
@@ -1236,7 +1638,7 @@ fn domain_covers(domain: &str, from_domain: &str) -> bool {
 /// A provider with neither credential is simply not enabled. A provider with
 /// one of the two is a misconfiguration: the button would be rendered and
 /// every click would fail, so startup stops and names the missing variable.
-fn oauth_providers(
+pub(crate) fn oauth_providers(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<OauthProviderConfig>, Error> {
     let mut configured = Vec::new();
@@ -1340,6 +1742,12 @@ impl Error {
     pub fn variable(&self) -> &str {
         self.variable
     }
+
+    /// The failure on its own, without the backtrace [`Display`] adds.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 impl Display for Error {
@@ -1360,7 +1768,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::path::PathBuf;
 
-    use super::{AppConfig, Environment};
+    use super::{AppConfig, Environment, SessionStore};
     use crate::auth::secret_box::SecretKey;
 
     /// A syntactically valid `ANUBIS_SECRET_KEY`, for tests that need one.
@@ -1494,6 +1902,78 @@ mod tests {
         let rendered = error.to_string();
         assert!(!rendered.contains("hunter2"), "got: {rendered}");
         assert!(rendered.contains("rediss://"), "got: {rendered}");
+    }
+
+    #[test]
+    fn a_redis_url_no_client_could_open_is_rejected_without_echoing_it() {
+        let lookup = lookup_from(&[("REDIS_URL", "redis://default:hunter2@cache:not-a-port")]);
+
+        let error = AppConfig::from_lookup(lookup).expect_err("the port does not parse");
+
+        assert_eq!(error.variable(), "REDIS_URL");
+        let rendered = error.to_string();
+        assert!(!rendered.contains("hunter2"), "got: {rendered}");
+    }
+
+    #[test]
+    fn sessions_stay_in_postgres_until_the_store_is_named() {
+        let unset = AppConfig::from_lookup(|_name| None).expect("unset is fine");
+        assert_eq!(unset.session_store, SessionStore::Postgres);
+
+        // A Redis for realtime alone leaves the sessions where they were.
+        let fanout_only = lookup_from(&[("REDIS_URL", "redis://localhost:6379")]);
+        let config = AppConfig::from_lookup(fanout_only).expect("a fanout needs nothing else");
+        assert_eq!(config.session_store, SessionStore::Postgres);
+
+        let named = lookup_from(&[("SESSION_STORE", "postgres")]);
+        let config = AppConfig::from_lookup(named).expect("postgres is a store");
+        assert_eq!(config.session_store, SessionStore::Postgres);
+    }
+
+    #[test]
+    fn sessions_move_to_redis_when_the_store_and_the_url_are_both_set() {
+        for value in ["redis", " Redis ", "REDIS"] {
+            let lookup = lookup_from(&[
+                ("SESSION_STORE", value),
+                ("REDIS_URL", "redis://localhost:6379"),
+            ]);
+            let config = AppConfig::from_lookup(lookup).expect("redis with a URL is complete");
+            assert_eq!(config.session_store, SessionStore::Redis, "for {value:?}");
+        }
+    }
+
+    #[test]
+    fn a_redis_session_store_without_a_redis_url_stops_the_boot() {
+        let lookup = lookup_from(&[("SESSION_STORE", "redis")]);
+
+        let error = AppConfig::from_lookup(lookup).expect_err("redis needs somewhere to live");
+
+        assert_eq!(error.variable(), "REDIS_URL");
+        let rendered = error.to_string();
+        assert!(rendered.contains("SESSION_STORE"), "got: {rendered}");
+    }
+
+    #[test]
+    fn an_unknown_session_store_stops_the_boot_rather_than_choosing_one() {
+        let lookup = lookup_from(&[
+            ("SESSION_STORE", "memcached"),
+            ("REDIS_URL", "redis://localhost:6379"),
+        ]);
+
+        let error = AppConfig::from_lookup(lookup).expect_err("only two stores exist");
+
+        assert_eq!(error.variable(), "SESSION_STORE");
+        let rendered = error.to_string();
+        assert!(rendered.contains("memcached"), "got: {rendered}");
+        assert!(rendered.contains("postgres, redis"), "got: {rendered}");
+    }
+
+    #[test]
+    fn session_store_spellings_round_trip() {
+        for store in [SessionStore::Postgres, SessionStore::Redis] {
+            let parsed: SessionStore = store.to_string().parse().expect("a spelling parses back");
+            assert_eq!(parsed, store);
+        }
     }
 
     #[test]
@@ -1884,6 +2364,37 @@ mod tests {
                 "PASSWORD_HASH_CONCURRENCY",
                 "for input {value:?}"
             );
+        }
+    }
+
+    #[test]
+    fn avatar_uploads_are_bounded_by_default_and_tunable_per_deployment() {
+        let defaulted = AppConfig::from_lookup(|_name| None).expect("defaults must parse");
+        assert_eq!(defaulted.avatar.max_upload_bytes.get(), 5 * 1024 * 1024);
+        assert_eq!(defaulted.avatar.decode.max_edge, 8192);
+        assert_eq!(defaulted.avatar.decode.max_pixels, 4096 * 4096);
+
+        let lookup = lookup_from(&[
+            ("AVATAR_MAX_UPLOAD_BYTES", " 1048576 "),
+            ("AVATAR_MAX_EDGE", "2048"),
+            ("AVATAR_MAX_PIXELS", "1000000"),
+        ]);
+        let config = AppConfig::from_lookup(lookup).expect("the limits must parse");
+        assert_eq!(config.avatar.max_upload_bytes.get(), 1_048_576);
+        assert_eq!(config.avatar.decode.max_edge, 2048);
+        assert_eq!(config.avatar.decode.max_pixels, 1_000_000);
+
+        // Zero would refuse every upload, and the rest are typos.
+        for variable in [
+            "AVATAR_MAX_UPLOAD_BYTES",
+            "AVATAR_MAX_EDGE",
+            "AVATAR_MAX_PIXELS",
+        ] {
+            for value in ["0", "-1", "lots", "1.5"] {
+                let lookup = lookup_from(&[(variable, value)]);
+                let error = AppConfig::from_lookup(lookup).expect_err("junk limits are rejected");
+                assert_eq!(error.variable(), variable, "for input {value:?}");
+            }
         }
     }
 

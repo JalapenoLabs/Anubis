@@ -16,21 +16,29 @@ mod account;
 mod avatar;
 mod email_code;
 mod extract;
+mod invitation;
 mod mfa;
-mod model;
+pub(crate) mod model;
 mod passkey;
+mod policy;
 pub(crate) mod routes;
-mod session;
+pub(crate) mod session;
 pub(crate) mod token;
 mod user_token;
 
 #[doc(inline)]
 pub use avatar::public_router as avatar_router;
+pub(crate) use extract::refuse_temporary_password;
 #[doc(inline)]
-pub use extract::CurrentUser;
+pub use extract::{CurrentUser, PASSWORD_CHANGE_REQUIRED, SignedIn};
 #[doc(inline)]
 pub use model::{User, UserResponse};
+pub(crate) use policy::{check_password_policy, normalize_email};
 #[doc(inline)]
-pub use routes::router;
+pub use routes::{Options, router, router_with};
+/// What a Redis says about whether it can hold sessions, for `anubis doctor`
+/// to ask exactly what the server's boot asks. No application needs these.
+#[doc(hidden)]
+pub use session::{Eviction, Persistence, RedisInspection, inspect_redis};
 #[doc(inline)]
-pub use session::{SESSION_COOKIE, SESSION_TTL_DAYS};
+pub use session::{SESSION_COOKIE, SESSION_TTL_DAYS, SignInMethod};

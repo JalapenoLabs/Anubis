@@ -18,6 +18,28 @@ diesel::table! {
         last_name -> Nullable<Text>,
         time_zone -> Text,
         locale -> Text,
+        platform_roles -> Array<Text>,
+        password_change_required -> Bool,
+        session_generation -> Int8,
+    }
+}
+
+diesel::table! {
+    /// Invitations an operator sent to open an account on the deployment.
+    /// Rows hold a hash of the emailed token, never the token.
+    platform_invitations (id) {
+        id -> Uuid,
+        email -> Text,
+        platform_role -> Nullable<Text>,
+        invited_by -> Nullable<Uuid>,
+        invited_by_name -> Text,
+        token_hash -> Text,
+        created_at -> Timestamptz,
+        sent_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        accepted_at -> Nullable<Timestamptz>,
+        user_id -> Nullable<Uuid>,
+        revoked_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -44,6 +66,7 @@ diesel::table! {
         token_hash -> Text,
         created_at -> Timestamptz,
         expires_at -> Timestamptz,
+        generation -> Int8,
     }
 }
 
@@ -60,12 +83,16 @@ diesel::table! {
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         stripe_customer_id -> Nullable<Text>,
+        /// The `roles.yml` keys this organization has been offered, so a
+        /// recommended role it deleted never comes back.
+        offered_role_keys -> Array<Text>,
     }
 }
 
 diesel::table! {
-    /// Working tenants. All domain resources chain ownership back to a team.
-    teams (id) {
+    /// The tier between an organization and its teams: owns the work, its own
+    /// membership, and its own teams. Every organization has at least one.
+    sub_tenants (id) {
         id -> Uuid,
         organization_id -> Uuid,
         name -> Text,
@@ -75,25 +102,60 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// Joins users to organizations, carrying org-level role keys.
-    organization_memberships (id) {
+    /// Joins users to sub-tenants. A row is the explicit grant a guest
+    /// organization member reaches a sub-tenant through, and what sub-tenant
+    /// role grants hang off; `suspended_at` makes the row a deny instead.
+    sub_tenant_memberships (id) {
         id -> Uuid,
-        organization_id -> Uuid,
+        sub_tenant_id -> Uuid,
         user_id -> Uuid,
-        roles -> Array<Text>,
+        suspended_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
     }
 }
 
 diesel::table! {
-    /// Joins users to teams, carrying team-level role keys. `user_id` is
-    /// null for invited people who have not claimed the membership yet.
+    /// Working tenants. Domain resources chain ownership back to a team, apart
+    /// from the records an organization owns directly and shares through
+    /// `resource_grants`.
+    ///
+    /// `sub_tenant_id` is null for an organization-level team, which every
+    /// sub-tenant inherits; a set value scopes the team to one sub-tenant.
+    teams (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        name -> Text,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+        sub_tenant_id -> Nullable<Uuid>,
+    }
+}
+
+diesel::table! {
+    /// Joins users to organizations; organization-wide role grants hang off it.
+    ///
+    /// `access` says whether the membership cascades into every sub-tenant
+    /// (`full`) or reaches only the ones granted explicitly (`guest`), and
+    /// `suspended_at` cuts the member out of the organization entirely.
+    organization_memberships (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        user_id -> Uuid,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+        access -> Text,
+        suspended_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    /// Joins users to teams; team and record role grants hang off it.
+    /// `user_id` is null for invited people who have not claimed it yet.
     team_memberships (id) {
         id -> Uuid,
         team_id -> Uuid,
         user_id -> Nullable<Uuid>,
-        roles -> Array<Text>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
     }
@@ -108,7 +170,6 @@ diesel::table! {
         organization_id -> Uuid,
         team_id -> Nullable<Uuid>,
         team_membership_id -> Nullable<Uuid>,
-        roles -> Array<Text>,
         invited_by -> Nullable<Uuid>,
         token_hash -> Text,
         created_at -> Timestamptz,
@@ -260,9 +321,9 @@ diesel::table! {
 diesel::table! {
     /// Team-owned outgoing webhook subscriptions. See `docs/webhooks.md`.
     ///
-    /// `secret` holds the signing secret sealed with
-    /// [`crate::auth::secret_box`], not a hash: signing a body requires the
-    /// secret itself.
+    /// `secret` holds the credential a delivery needs, sealed with
+    /// [`crate::auth::secret_box`] rather than hashed: the signing secret of
+    /// a `json` endpoint, or the whole address of a `discord` or `slack` one.
     webhook_endpoints (id) {
         id -> Uuid,
         team_id -> Uuid,
@@ -273,6 +334,9 @@ diesel::table! {
         secret -> Text,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        format -> Text,
+        resource_kind -> Nullable<Text>,
+        resource_id -> Nullable<Uuid>,
     }
 }
 
@@ -296,12 +360,15 @@ diesel::table! {
 diesel::table! {
     /// An organization's subscription, mirroring Stripe's. See `docs/billing.md`.
     ///
-    /// The free plan is the absence of a row, and `plan_key` names a plan in
-    /// `config/billing.yml` rather than a row in another table.
+    /// The free plan is the absence of a plan subscription, which is the one
+    /// whose `subject_type` is null; `plan_key` names a plan in
+    /// `config/billing.yml` rather than a row in another table. A subscription
+    /// with a subject pays for one of the application's records and buys no
+    /// plan.
     subscriptions (id) {
         id -> Uuid,
         organization_id -> Uuid,
-        plan_key -> Text,
+        plan_key -> Nullable<Text>,
         stripe_subscription_id -> Text,
         status -> Text,
         billing_interval -> Text,
@@ -311,6 +378,73 @@ diesel::table! {
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         stripe_event_at -> Nullable<Timestamptz>,
+        subject_type -> Nullable<Text>,
+        subject_id -> Nullable<Uuid>,
+    }
+}
+
+diesel::table! {
+    /// A subscription's line items, one per Stripe price. See `docs/billing.md`.
+    ///
+    /// Written only beside their subscription, in the same guarded write, so
+    /// they are exactly as current as the row they belong to.
+    subscription_items (id) {
+        id -> Uuid,
+        subscription_id -> Uuid,
+        stripe_item_id -> Text,
+        stripe_price_id -> Text,
+        quantity -> Nullable<Int4>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// One prepaid credit balance per organization, with its auto-recharge
+    /// settings and the recharge in flight. See `docs/billing.md`.
+    ///
+    /// `balance_micros` is the sum of the organization's `wallet_entries`,
+    /// moved in the same transaction as each entry under this row's lock.
+    wallets (organization_id) {
+        organization_id -> Uuid,
+        currency -> Text,
+        balance_micros -> Int8,
+        auto_recharge_threshold_micros -> Nullable<Int8>,
+        auto_recharge_amount_micros -> Nullable<Int8>,
+        recharge_payment_method_id -> Nullable<Text>,
+        recharge_payment_method_saved_at -> Nullable<Timestamptz>,
+        recharge_attempt_id -> Nullable<Uuid>,
+        recharge_attempt_amount_micros -> Nullable<Int8>,
+        recharge_attempt_revision -> Int4,
+        recharge_armed_at -> Nullable<Timestamptz>,
+        recharge_queued_at -> Nullable<Timestamptz>,
+        recharge_charge_started_at -> Nullable<Timestamptz>,
+        recharge_failed_at -> Nullable<Timestamptz>,
+        recharge_failure -> Nullable<Text>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The wallet's append-only ledger: credits positive, debits negative.
+    ///
+    /// Nothing updates or deletes a row. `position` orders one organization's
+    /// entries as their balances chain. See `docs/billing.md`.
+    wallet_entries (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        position -> Int8,
+        kind -> Text,
+        amount_micros -> Int8,
+        balance_after_micros -> Int8,
+        requested_micros -> Nullable<Int8>,
+        idempotency_key -> Text,
+        stripe_payment_intent_id -> Nullable<Text>,
+        description -> Nullable<Text>,
+        subject_type -> Nullable<Text>,
+        subject_id -> Nullable<Uuid>,
+        created_at -> Timestamptz,
     }
 }
 
@@ -372,6 +506,35 @@ diesel::table! {
         changes -> Jsonb,
         request_id -> Nullable<Text>,
         created_at -> Timestamptz,
+        ip_address -> Nullable<Text>,
+        user_agent -> Nullable<Text>,
+        reported_location -> Nullable<Text>,
+        connected_client -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    /// One row per distinct fault the application noticed in itself, and the
+    /// issue it was filed as. Keyed by fingerprint, so an error in a loop is
+    /// one row counting occurrences rather than one row each. See
+    /// `anubis::reporting`.
+    error_reports (fingerprint) {
+        fingerprint -> Text,
+        source -> Text,
+        kind -> Text,
+        title -> Text,
+        sample -> Jsonb,
+        state -> Text,
+        issue_number -> Nullable<Int8>,
+        issue_url -> Nullable<Text>,
+        occurrences -> Int8,
+        reported_occurrences -> Int8,
+        failure -> Nullable<Text>,
+        create_unconfirmed -> Bool,
+        first_seen_at -> Timestamptz,
+        last_seen_at -> Timestamptz,
+        checked_at -> Timestamptz,
+        filed_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -387,23 +550,104 @@ diesel::joinable!(invitations -> organizations (organization_id));
 diesel::joinable!(invitations -> teams (team_id));
 diesel::joinable!(user_tokens -> users (user_id));
 diesel::joinable!(teams -> organizations (organization_id));
+diesel::joinable!(sub_tenants -> organizations (organization_id));
+diesel::joinable!(sub_tenant_memberships -> sub_tenants (sub_tenant_id));
+diesel::joinable!(sub_tenant_memberships -> users (user_id));
 diesel::joinable!(organization_memberships -> organizations (organization_id));
 diesel::joinable!(organization_memberships -> users (user_id));
 diesel::joinable!(team_memberships -> teams (team_id));
 diesel::joinable!(team_memberships -> users (user_id));
+diesel::table! {
+    /// An organization's roles: named, coloured, ordered bundles of
+    /// permission keys. A row seeded from `roles.yml` carries its `key`, and
+    /// each of `name`, `color`, and `permissions` follows that key's
+    /// definition while null.
+    roles (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        key -> Nullable<Text>,
+        name -> Nullable<Text>,
+        color -> Nullable<Text>,
+        position -> Int4,
+        permissions -> Nullable<Array<Text>>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// One role granted through one membership, which is the grant's scope:
+    /// the organization, a sub-tenant, a team, or one record of a team.
+    /// `scope_type` and `scope_id` are generated from the holder.
+    role_grants (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        role_id -> Uuid,
+        organization_membership_id -> Nullable<Uuid>,
+        sub_tenant_id -> Nullable<Uuid>,
+        sub_tenant_membership_id -> Nullable<Uuid>,
+        team_id -> Nullable<Uuid>,
+        team_membership_id -> Nullable<Uuid>,
+        resource_id -> Nullable<Uuid>,
+        granted_by -> Nullable<Uuid>,
+        created_at -> Timestamptz,
+        scope_type -> Text,
+        scope_id -> Uuid,
+    }
+}
+
+diesel::table! {
+    /// The roles an organization invitation offers, granted when it is claimed.
+    invitation_roles (invitation_id, role_id) {
+        invitation_id -> Uuid,
+        role_id -> Uuid,
+        organization_id -> Uuid,
+    }
+}
+
+diesel::table! {
+    /// A team's reach into the records its organization owns directly: every
+    /// record of one kind (`resource_id` null), or one record of it.
+    resource_grants (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        team_id -> Uuid,
+        kind -> Text,
+        resource_id -> Nullable<Uuid>,
+        granted_by -> Nullable<Uuid>,
+        created_at -> Timestamptz,
+    }
+}
+
 diesel::allow_tables_to_appear_in_same_query!(sessions, users);
 diesel::allow_tables_to_appear_in_same_query!(oauth_identities, users);
 diesel::allow_tables_to_appear_in_same_query!(user_tokens, users);
 diesel::allow_tables_to_appear_in_same_query!(
     organizations,
+    sub_tenants,
     teams,
     organization_memberships,
+    sub_tenant_memberships,
     team_memberships,
     invitations,
     users,
+    roles,
+    role_grants,
+    invitation_roles,
+    resource_grants,
 );
+diesel::joinable!(roles -> organizations (organization_id));
+diesel::joinable!(resource_grants -> teams (team_id));
+diesel::joinable!(role_grants -> roles (role_id));
+diesel::joinable!(invitation_roles -> roles (role_id));
+diesel::joinable!(invitation_roles -> invitations (invitation_id));
 diesel::joinable!(subscriptions -> organizations (organization_id));
 diesel::allow_tables_to_appear_in_same_query!(subscriptions, organizations);
+diesel::joinable!(subscription_items -> subscriptions (subscription_id));
+diesel::allow_tables_to_appear_in_same_query!(subscription_items, subscriptions);
+diesel::joinable!(wallets -> organizations (organization_id));
+diesel::joinable!(wallet_entries -> wallets (organization_id));
+diesel::allow_tables_to_appear_in_same_query!(wallet_entries, wallets);
 diesel::joinable!(webhook_endpoints -> teams (team_id));
 diesel::joinable!(webhook_deliveries -> webhook_endpoints (webhook_endpoint_id));
 diesel::allow_tables_to_appear_in_same_query!(platform_applications, platform_tokens, teams);
@@ -417,3 +661,223 @@ diesel::joinable!(notifications -> teams (team_id));
 diesel::joinable!(audit_events -> teams (team_id));
 diesel::joinable!(audit_events -> organizations (organization_id));
 diesel::joinable!(audit_events -> users (user_id));
+
+diesel::table! {
+    /// Third-party clients of the authorization server, fetched from a Client
+    /// ID Metadata Document or registered dynamically. See
+    /// `docs/oauth-server.md`.
+    oauth_clients (id) {
+        id -> Uuid,
+        client_id -> Text,
+        kind -> Text,
+        name -> Text,
+        client_uri -> Nullable<Text>,
+        redirect_uris -> Array<Text>,
+        created_at -> Timestamptz,
+        refresh_after -> Nullable<Timestamptz>,
+        grant_types -> Array<Text>,
+    }
+}
+
+diesel::table! {
+    /// Authorization requests waiting on the person's consent, delivered to a
+    /// redirect URI or, for the device grant, to a device that polls.
+    oauth_authorization_requests (id) {
+        id -> Uuid,
+        client_id -> Uuid,
+        redirect_uri -> Nullable<Text>,
+        scopes -> Array<Text>,
+        state -> Nullable<Text>,
+        code_challenge -> Nullable<Text>,
+        resource -> Text,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        device_code_id -> Nullable<Uuid>,
+        entered_by -> Nullable<Uuid>,
+    }
+}
+
+diesel::table! {
+    /// One person's consent for one client; every token descends from one.
+    oauth_grants (id) {
+        id -> Uuid,
+        user_id -> Uuid,
+        client_id -> Uuid,
+        scopes -> Array<Text>,
+        resource -> Text,
+        created_at -> Timestamptz,
+        last_used_at -> Timestamptz,
+        revoked_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    /// Single-use authorization codes. Rows hold a hash of the code.
+    oauth_authorization_codes (id) {
+        id -> Uuid,
+        grant_id -> Uuid,
+        code_hash -> Text,
+        redirect_uri -> Text,
+        code_challenge -> Text,
+        expires_at -> Timestamptz,
+        used_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    /// Rotating refresh tokens. Rows hold a hash of the token.
+    oauth_refresh_tokens (id) {
+        id -> Uuid,
+        grant_id -> Uuid,
+        token_hash -> Text,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        used_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    /// Short-lived bearer access tokens. Rows hold a hash of the token.
+    oauth_access_tokens (id) {
+        id -> Uuid,
+        grant_id -> Uuid,
+        token_hash -> Text,
+        scopes -> Array<Text>,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// Device authorizations (RFC 8628). Rows hold hashes of both codes.
+    oauth_device_codes (id) {
+        id -> Uuid,
+        client_id -> Uuid,
+        device_code_hash -> Text,
+        user_code_hash -> Text,
+        interval_seconds -> Int4,
+        last_polled_at -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        grant_id -> Nullable<Uuid>,
+        denied_at -> Nullable<Timestamptz>,
+        used_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    /// Long-running MCP tool calls a connected client polls (the Tasks
+    /// extension), bound to the grant whose token started them. See
+    /// `anubis::mcp::tasks`.
+    mcp_tasks (id) {
+        id -> Uuid,
+        grant_id -> Uuid,
+        tool -> Text,
+        status -> Text,
+        status_message -> Nullable<Text>,
+        result -> Nullable<Jsonb>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+        expires_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The deployment's credentials and settings, one row per name. A secret
+    /// is sealed with [`crate::auth::secret_box`] in `sealed_value`; a
+    /// setting that is not secret is stored as written in `plain_value`. See
+    /// `anubis::credentials`.
+    credentials (id) {
+        id -> Uuid,
+        name -> Text,
+        sealed_value -> Nullable<Text>,
+        plain_value -> Nullable<Text>,
+        expires_at -> Nullable<Timestamptz>,
+        expiry_source -> Nullable<Text>,
+        warned_days_before_expiry -> Nullable<Int4>,
+        checked_at -> Nullable<Timestamptz>,
+        verified_at -> Nullable<Timestamptz>,
+        refused_at -> Nullable<Timestamptz>,
+        refusal -> Nullable<Text>,
+        refused_in_use -> Bool,
+        value_set_at -> Nullable<Timestamptz>,
+        value_set_by -> Nullable<Uuid>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// A Slack or Discord channel the deployment posts operator events to.
+    /// The address is a credential, sealed in `credentials` as
+    /// `STAFF_CHANNEL_<id>`; this row keeps the form it is shown in. See
+    /// `anubis::staff_channels`.
+    staff_channels (id) {
+        id -> Uuid,
+        name -> Text,
+        kind -> Text,
+        shown_address -> Text,
+        event_types -> Array<Text>,
+        active -> Bool,
+        pause_reason -> Nullable<Text>,
+        next_send_at -> Nullable<Timestamptz>,
+        run_id -> Nullable<Uuid>,
+        run_due_at -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// One event's delivery to one staff channel, and how it went.
+    staff_channel_deliveries (id) {
+        id -> Uuid,
+        staff_channel_id -> Uuid,
+        event_type -> Text,
+        payload -> Jsonb,
+        status -> Text,
+        attempts -> Int4,
+        response_status -> Nullable<Int4>,
+        last_error -> Nullable<Text>,
+        sent_at -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// Every version of the application that has gone live, once each.
+    releases (version) {
+        version -> Text,
+        went_live_at -> Timestamptz,
+    }
+}
+
+diesel::joinable!(staff_channel_deliveries -> staff_channels (staff_channel_id));
+
+diesel::joinable!(credentials -> users (value_set_by));
+diesel::joinable!(mcp_tasks -> oauth_grants (grant_id));
+diesel::joinable!(oauth_authorization_requests -> oauth_clients (client_id));
+diesel::joinable!(oauth_authorization_requests -> oauth_device_codes (device_code_id));
+diesel::joinable!(oauth_device_codes -> oauth_clients (client_id));
+diesel::joinable!(oauth_device_codes -> oauth_grants (grant_id));
+diesel::joinable!(oauth_grants -> oauth_clients (client_id));
+diesel::joinable!(oauth_grants -> users (user_id));
+diesel::joinable!(oauth_authorization_codes -> oauth_grants (grant_id));
+diesel::joinable!(oauth_refresh_tokens -> oauth_grants (grant_id));
+diesel::joinable!(oauth_access_tokens -> oauth_grants (grant_id));
+diesel::allow_tables_to_appear_in_same_query!(
+    credentials,
+    staff_channels,
+    staff_channel_deliveries,
+    releases,
+    oauth_clients,
+    oauth_authorization_requests,
+    oauth_grants,
+    oauth_authorization_codes,
+    oauth_refresh_tokens,
+    oauth_access_tokens,
+    oauth_device_codes,
+    mcp_tasks,
+    users,
+);

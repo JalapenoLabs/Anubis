@@ -3,18 +3,30 @@
 export type {
   AppNotification,
   AuthSession,
+  AuthorizationDelivery,
+  AuthorizationRequest,
+  AutoRechargeSettings,
+  BillingAutoRecharge,
   BillingCheckoutRequest,
   BillingEnforcement,
   BillingOverview,
   BillingPlan,
   BillingPlanLimit,
   BillingPlanPrice,
+  BillingPlanSource,
   BillingSubscription,
+  BillingSubscriptionItem,
+  BillingWallet,
   ChangePasswordRequest,
   ClaimedInvitation,
+  ConnectedClient,
+  ConnectionResource,
   CreatedOrganization,
   Credentials,
+  GrantTier,
   EmailChangeRequest,
+  InvitationAcceptance,
+  InvitationPreview,
   InviteMemberRequest,
   MembershipOrganization,
   MembershipTeam,
@@ -22,19 +34,52 @@ export type {
   MessageEnvelope,
   MfaStatus,
   NotificationsPage,
+  OauthClient,
   OauthProvider,
+  OauthScope,
   OrganizationRosterMember,
   Passkey,
   PasskeyLoginChallenge,
   PasskeyRegistrationChallenge,
+  PlatformCredential,
+  PlatformCredentialChange,
+  PlatformCredentialCheck,
+  PlatformCredentialKind,
+  PlatformCredentialStatus,
+  PlatformCredentialValue,
+  PlatformCredentialsOverview,
+  NewStaffChannel,
+  StaffChannel,
+  StaffChannelChanges,
+  StaffChannelDeliveriesPage,
+  StaffChannelDelivery,
+  StaffChannelDeliveryStatus,
+  StaffChannelEvent,
+  StaffChannelKind,
   ProfileUpdate,
+  Registration,
+  ResourceGrant,
+  ResourceGrantChange,
+  ResourceGrantsOverview,
+  ResourceKindStanding,
+  ResourceRoles,
+  Role,
+  RoleCatalog,
+  RoleDraft,
+  RoleSummary,
+  RoleUpdate,
   SignInResult,
   TeamRosterMember,
   TenancyOrganization,
   TenancyTeam,
+  TenantAccess,
+  TopUpRequest,
   TotpEnrollment,
   User,
   UserEnvelope,
+  WalletEntriesPage,
+  WalletEntry,
+  WalletEntryKind,
 } from './api/types'
 export type {
   AuthenticationCredentialPayload,
@@ -43,13 +88,31 @@ export type {
   WireRequestOptions,
 } from './webauthn/ceremony'
 export type { AnubisApi } from './api/createAnubisApi'
+export type { AnubisApiOptions } from './api/frameworkClient'
+export type { AnubisPlatformApi } from './api/createAnubisPlatformApi'
 export type { AnubisV1, ErrorV1, TeamEnvelopeV1, TeamV1 } from './api/v1.generated'
+export type { ConnectedClientsResult } from './react/useConnectedClients'
 export type { CurrentUserResult } from './react/useCurrentUser'
+export type { InvitationResult } from './react/useInvitation'
 export type { MembershipsResult } from './react/useMemberships'
 export type { NotificationBellLabels } from './react/NotificationBell'
 export type { NotificationsResult } from './react/useNotifications'
 export type { OauthProvidersResult } from './react/useOauthProviders'
+export type { PlatformCredentialsResult } from './react/usePlatformCredentials'
+export type {
+  PlatformStaffChannelDeliveriesResult,
+} from './react/usePlatformStaffChannelDeliveries'
+export type { PlatformStaffChannelsResult } from './react/usePlatformStaffChannels'
 export type { RetryCountdown } from './react/useRetryCountdown'
+export type { ResourceGrantsResult } from './react/useResourceGrants'
+export type { ResourceOptionsResult } from './react/useResourceOptions'
+export type { RoleCatalogScope, RolesResult } from './react/useRoles'
+export type { ResourceGrantEditorLabels } from './access/ResourceGrantEditor'
+export type { ResourceGrantDraft, ResourceGrantMode } from './access/draft'
+export type { MemberRolesPickerLabels } from './roles/MemberRolesPicker'
+export type { RoleFormLabels, RoleFormValues } from './roles/RoleForm'
+export type { RoleLadderLabels } from './roles/RoleLadder'
+export type { AssignabilityRefusal, PermissionAction, PermissionGroup } from './roles/permissions'
 export type {
   AnubisFieldProps,
   CodeLanguage,
@@ -59,18 +122,18 @@ export type {
   UploadLabels,
 } from './fields/types'
 export type { UploadProps } from './fields/internal/UploadField'
+export type { ConnectionState, EventStreamOptions } from './realtime/EventStream'
 export type { RealtimeListener } from './realtime/listeners'
 export type {
-  ClientFrame,
   RealtimeErrorCode,
   RealtimeEvent,
-  ServerFrame,
+  RealtimeLive,
+  RealtimeMessage,
+  RealtimeRefusal,
+  RealtimeReset,
+  StreamFrame,
 } from './realtime/protocol'
-export type {
-  ConnectionState,
-  RealtimeClientOptions,
-  WebSocketLike,
-} from './realtime/RealtimeClient'
+export type { RealtimeClientOptions } from './realtime/RealtimeClient'
 
 // Fields
 export { BooleanField } from './fields/BooleanField'
@@ -107,9 +170,11 @@ export {
 } from './webauthn/ceremony'
 
 // Realtime
+export { EventStream } from './realtime/EventStream'
 export { REALTIME_PATH, RealtimeClient } from './realtime/RealtimeClient'
 export { RealtimeProvider, useOptionalRealtime, useRealtime } from './react/RealtimeProvider'
 export { useChannel } from './react/useChannel'
+export { useEventStream } from './react/useEventStream'
 
 // Notifications
 export { NotificationBell } from './react/NotificationBell'
@@ -117,13 +182,57 @@ export { NOTIFICATIONS_PAGE_SIZE, useNotifications } from './react/useNotificati
 
 // Misc
 export { createAnubisApi } from './api/createAnubisApi'
+export { createAnubisPlatformApi } from './api/createAnubisPlatformApi'
 export { createAnubisV1 } from './api/v1.generated'
-export { getApiErrorMessage, getRetryAfterSeconds } from './api/errors'
+export {
+  IMAGE_REFUSED,
+  IMAGE_SCREEN_UNAVAILABLE,
+  PASSWORD_CHANGE_REQUIRED,
+  getApiErrorCode,
+  getApiErrorMessage,
+  getRetryAfterSeconds,
+} from './api/errors'
 export { AnubisProvider, useAnubisApi } from './react/AnubisProvider'
+export { useConnectedClients } from './react/useConnectedClients'
 export { useCurrentUser } from './react/useCurrentUser'
+export { useInvitation } from './react/useInvitation'
 export { useMemberships } from './react/useMemberships'
 export { useOauthProviders } from './react/useOauthProviders'
+export { usePlatformCredentials } from './react/usePlatformCredentials'
+export {
+  STAFF_CHANNEL_DELIVERIES_PAGE_SIZE,
+  usePlatformStaffChannelDeliveries,
+} from './react/usePlatformStaffChannelDeliveries'
+export { usePlatformStaffChannels } from './react/usePlatformStaffChannels'
 export { useRetryCountdown } from './react/useRetryCountdown'
+export { useRoles } from './react/useRoles'
+
+// Runtime roles
+export { MemberRolesPicker } from './roles/MemberRolesPicker'
+export { RoleForm } from './roles/RoleForm'
+export { RoleLadder } from './roles/RoleLadder'
+export { isMovable, moveRole, reorderRequest } from './roles/ladder'
+export {
+  MEMBERSHIP_SUBJECT,
+  PERMISSION_ACTIONS,
+  PLATFORM_CREDENTIAL_SUBJECT,
+  PLATFORM_STAFF_CHANNEL_SUBJECT,
+  RESOURCE_GRANT_SUBJECT,
+  ROLE_SUBJECT,
+  SUBSCRIPTION_SUBJECT,
+  allows,
+  assignability,
+  groupPermissions,
+  holdsAll,
+  outranks,
+  outranksMember,
+} from './roles/permissions'
+
+// Resource grants
+export { ResourceGrantEditor } from './access/ResourceGrantEditor'
+export { changeOf, draftOf, isSameGrant } from './access/draft'
+export { useResourceGrants } from './react/useResourceGrants'
+export { useResourceOptions } from './react/useResourceOptions'
 
 /**
  * The version of the Anubis frontend package.

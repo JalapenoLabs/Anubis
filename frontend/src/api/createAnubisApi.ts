@@ -1,21 +1,18 @@
 // Copyright © 2026 Jalapeno Labs
 
+import type { AnubisApiOptions } from './frameworkClient'
 import type { User } from './types'
 
-// Utility
-import ky from 'ky'
-
 // Misc
+import { frameworkClient } from './frameworkClient'
 import { createAccountRoutes } from './routes/accountRoutes'
 import { createAuthRoutes } from './routes/authRoutes'
 import { createBillingRoutes } from './routes/billingRoutes'
 import { createNotificationRoutes } from './routes/notificationRoutes'
+import { createOauthRoutes } from './routes/oauthRoutes'
+import { createPublicSettingsRoutes } from './routes/publicSettingsRoutes'
+import { createResourceGrantRoutes } from './routes/resourceGrantRoutes'
 import { createTenancyRoutes } from './routes/tenancyRoutes'
-
-type AnubisApiOptions = {
-  /** Path or URL the framework routes are mounted under. Defaults to same-origin. */
-  prefix?: string
-}
 
 /**
  * Builds the typed client for the framework's own endpoints.
@@ -23,18 +20,11 @@ type AnubisApiOptions = {
  * Sessions ride on HttpOnly cookies, so no tokens are handled here; the
  * browser sends the cookie automatically on same-origin requests. Route
  * functions are grouped by the surface they belong to, under `api/routes`.
+ * The platform tier's operator routes are not here but in
+ * `createAnubisPlatformApi`, so a customer-facing build carries none of them.
  */
 export function createAnubisApi(options: AnubisApiOptions = {}) {
-  // A trailing slash makes every path below a plain suffix, whether the
-  // application mounted the framework at the origin root or behind a path.
-  const prefix = (options.prefix ?? '/').replace(/\/?$/, '/')
-
-  const client = ky.create({
-    prefix,
-    // Auth outcomes (401, 409, 400) are modeled responses, not retryable
-    // transport failures.
-    retry: 0,
-  })
+  const { client, prefix } = frameworkClient(options)
 
   /** The `<img>` source for the pending TOTP enrollment's QR code. */
   function totpQrUrl(): string {
@@ -66,8 +56,11 @@ export function createAnubisApi(options: AnubisApiOptions = {}) {
     ...createAuthRoutes(client),
     ...createAccountRoutes(client),
     ...createTenancyRoutes(client),
+    ...createResourceGrantRoutes(client),
     ...createBillingRoutes(client),
     ...createNotificationRoutes(client),
+    ...createOauthRoutes(client),
+    ...createPublicSettingsRoutes(client),
     totpQrUrl,
     avatarUrl,
   } as const

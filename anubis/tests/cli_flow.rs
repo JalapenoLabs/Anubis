@@ -101,6 +101,35 @@ fn new_stamps_a_complete_renamed_application() {
     std::fs::remove_dir_all(scratch).expect("scratch directory is removable");
 }
 
+/// A stamped tree passes the `cargo fmt --check` its own CI runs first.
+///
+/// The name is the point. Templates carry the import order their own crate
+/// name earned, and stamping moves the name within every `use` block it
+/// appears in: `zebra` sorts after `axum`, `acme` sorts before it. Nothing
+/// but the formatter can be right for both, so `anubis new` runs it.
+#[test]
+fn new_stamps_a_formatted_tree() {
+    let app = stamp("zebra", &[]);
+
+    let mut sources = Vec::new();
+    collect_rust_files(&app, &mut sources);
+    assert!(!sources.is_empty(), "a stamped app ships Rust sources");
+
+    let check = Command::new("rustfmt")
+        .args(["--edition", "2024", "--check"])
+        .args(&sources)
+        .output()
+        .expect("rustfmt is on PATH wherever the framework is built");
+    assert!(
+        check.status.success(),
+        "the stamped tree is unformatted:\n{}{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr),
+    );
+
+    remove(&app);
+}
+
 /// A stamped app arrives with CI and its development environment in place,
 /// and with no credential written twice.
 #[test]
@@ -123,7 +152,7 @@ fn new_stamps_ci_and_development_configuration() {
     );
 
     let workflow = read(&app.join(".github/workflows/ci.yml"));
-    assert!(workflow.contains("runs-on: ubuntu-latest"), "{workflow}");
+    assert!(workflow.contains("runs-on: ubuntu-24.04"), "{workflow}");
     assert!(
         workflow.contains("POSTGRES_DB: acme_books_test"),
         "{workflow}"
@@ -345,6 +374,93 @@ fn doctor_fails_on_a_malformed_secret_key() {
     );
 }
 
+#[test]
+fn doctor_names_postgres_as_the_session_store_by_default() {
+    let output = Command::new(ANUBIS)
+        .arg("doctor")
+        .env_remove("SESSION_STORE")
+        .output()
+        .expect("the anubis binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        stdout.contains("[ ok ] sessions are kept in Postgres"),
+        "doctor must name the default store: {stdout}",
+    );
+}
+
+#[test]
+fn doctor_fails_a_session_store_the_server_would_refuse() {
+    for (store, redis_url, expected) in [
+        ("memcached", None, "[FAIL] invalid value for SESSION_STORE"),
+        ("redis", None, "[FAIL] REDIS_URL is not set"),
+        (
+            "redis",
+            // A client opens it, and the server's configuration refuses it.
+            Some("unix:///var/run/redis.sock"),
+            "[FAIL] invalid value for REDIS_URL",
+        ),
+        (
+            "redis",
+            // Nothing listens on the discard port, so the connection is refused
+            // at once rather than timing out.
+            Some("redis://127.0.0.1:9"),
+            "[FAIL] sessions are kept in Redis, and REDIS_URL did not answer",
+        ),
+    ] {
+        let mut command = Command::new(ANUBIS);
+        command.arg("doctor").env("SESSION_STORE", store);
+        match redis_url {
+            Some(url) => command.env("REDIS_URL", url),
+            None => command.env_remove("REDIS_URL"),
+        };
+        let output = command.output().expect("the anubis binary runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        assert!(stdout.contains(expected), "for {store}: {stdout}");
+        assert!(
+            !output.status.success(),
+            "a store the server would refuse blocks development: {stdout}",
+        );
+    }
+}
+
+#[test]
+fn doctor_asks_a_redis_session_store_what_the_boot_asks() {
+    let Ok(redis_url) = std::env::var("REDIS_URL") else {
+        eprintln!("skipping the doctor's Redis session store check: REDIS_URL is not set");
+        return;
+    };
+    let output = Command::new(ANUBIS)
+        .arg("doctor")
+        .env("SESSION_STORE", "redis")
+        .env("REDIS_URL", &redis_url)
+        .output()
+        .expect("the anubis binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        stdout.contains("sessions are kept in Redis"),
+        "doctor must report the Redis store: {stdout}",
+    );
+    // The verdicts depend on how that Redis was started, so any reading is
+    // right; what must not happen is no reading at all.
+    assert!(
+        stdout.contains("evict"),
+        "doctor must say whether Redis may evict sessions: {stdout}",
+    );
+    assert!(
+        ["append-only file", "RDB snapshots", "persists nothing"]
+            .iter()
+            .any(|verdict| stdout.contains(verdict)),
+        "doctor must say how Redis persists: {stdout}",
+    );
+    assert!(
+        !stdout.contains(&redis_url),
+        "the URL, which may carry a password, is never echoed: {stdout}",
+    );
+}
+
 /// Removes the scratch tree a stamped app lives in.
 fn remove(app: &Path) {
     let scratch = app.parent().expect("the app sits inside its scratch tree");
@@ -354,6 +470,21 @@ fn remove(app: &Path) {
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
+}
+
+/// Collects every `.rs` file under `directory` into `into`.
+///
+/// The walk is what makes the format check a real gate: it finds the files the
+/// stamp wrote rather than the files the stamp remembered to format.
+fn collect_rust_files(directory: &Path, into: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(directory).expect("stamped directories are readable") {
+        let path = entry.expect("stamped entries are readable").path();
+        if path.is_dir() {
+            collect_rust_files(&path, into);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            into.push(path);
+        }
+    }
 }
 
 fn assert_no_token(directory: &Path) {

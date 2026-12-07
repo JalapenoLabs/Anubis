@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use anubis::billing::PlanSet;
 use anubis::db::DbPool;
 use anubis::mail::TestOutbox;
+use anubis::oauth_server::ProtectedResource;
 use anubis::realtime::Channels;
 use anubis::roles::RoleSet;
 use axum::Router;
@@ -24,9 +25,16 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::TestDatabase;
+use super::{TestDatabase, console, interaction, machines};
 
 /// The starter's role vocabulary, which is what tenancy bootstrapping needs.
+///
+/// Two entries exist for the suites that probe what an organization's roles
+/// may carry: `Invoice` is named with less than every action, and `Ledger` is
+/// named only by a platform role, so neither is wholly a tenant's to grant.
+/// `Machine` is the suites' own kind of record an organization owns directly
+/// (see [`super::machines`]); only the administrator role holds it, so every
+/// other standing on a machine is one a test granted on purpose.
 const ROLES_YML: &str = "
 roles:
   default:
@@ -41,6 +49,12 @@ roles:
     includes: [editor, billing]
     models:
       Team: [manage]
+      Invoice: [read]
+      Machine: [manage]
+  operator:
+    scopes: [platform]
+    models:
+      Ledger: [manage]
 ";
 
 /// The password every account in these suites registers with.
@@ -57,6 +71,9 @@ pub struct Harness {
     pub outbox: TestOutbox,
     /// The realtime channels the router publishes to.
     pub channels: Channels,
+    /// The authorization server the router's OAuth and MCP routes share, for
+    /// a suite that calls its Rust API the way an application's handler does.
+    pub authorization: anubis::oauth_server::Server,
 }
 
 impl Debug for Harness {
@@ -91,14 +108,43 @@ impl Harness {
         Self::boot_with(database, Some(plans)).await
     }
 
+    /// Composes the same routers over a realtime service built elsewhere.
+    ///
+    /// For the realtime suites, which run every narrative against both
+    /// backends, and boot two harnesses over one Redis to stand in for two
+    /// instances of one application.
+    ///
+    /// # Panics
+    /// Panics for the same reasons [`Harness::boot`] does.
+    pub async fn boot_with_channels(database: &TestDatabase, channels: Channels) -> Self {
+        Self::compose(database, None, channels).await
+    }
+
     async fn boot_with(database: &TestDatabase, plans: Option<PlanSet>) -> Self {
+        Self::compose(database, plans, Channels::in_process()).await
+    }
+
+    async fn compose(database: &TestDatabase, plans: Option<PlanSet>, channels: Channels) -> Self {
         let pool = database.pool().await;
+        machines::create_table(&pool).await;
 
         let config = Self::config();
         let roles = RoleSet::from_yaml(ROLES_YML).expect("roles must parse");
         let (mailer, outbox) = anubis::mail::Mailer::test();
-        let channels = Channels::in_process();
         let rate_limit = anubis::rate_limit::RateLimiter::new(&config.rate_limit);
+        // Two endpoints, as an application with an operator console serves
+        // them: the public one, and the console's beside it with scopes of
+        // its own, whose tools run the console's routes as their caller.
+        let authorization = anubis::oauth_server::Server::with_resources(
+            pool.clone(),
+            &config,
+            [
+                ProtectedResource::new(anubis::oauth_server::RESOURCE_PATH, Self::scopes()),
+                ProtectedResource::new(console::PATH, console::scopes()),
+            ],
+        );
+        let console_routes =
+            console::router().layer(anubis::guard::layer(pool.clone(), roles.clone()));
 
         let router = Router::new()
             .nest(
@@ -107,13 +153,14 @@ impl Harness {
             )
             .nest(
                 "/tenancy",
-                anubis::tenancy::router(
+                anubis::tenancy::router_with(
                     pool.clone(),
                     mailer,
                     roles.clone(),
                     plans,
                     &config,
                     &rate_limit,
+                    anubis::tenancy::Options::new().resource_kind(machines::Machines),
                 ),
             )
             .nest(
@@ -131,6 +178,14 @@ impl Harness {
             )
             .merge(anubis::realtime::router(pool.clone(), channels.clone()))
             .merge(anubis::auth::avatar_router(pool.clone()))
+            .merge(anubis::oauth_server::router(&authorization, &rate_limit))
+            .merge(anubis::mcp::router(&authorization, Self::tools(&roles)))
+            .merge(anubis::mcp::router(
+                &authorization.for_resource(console::PATH),
+                console::tools(console_routes.clone()),
+            ))
+            .merge(console_routes)
+            .merge(machines::router(channels.clone()))
             .layer(anubis::guard::layer(pool.clone(), roles));
 
         Self {
@@ -138,6 +193,7 @@ impl Harness {
             pool,
             outbox,
             channels,
+            authorization,
         }
     }
 
@@ -147,6 +203,87 @@ impl Harness {
     /// Panics when no loopback port is available.
     pub fn serve(&self) -> SocketAddr {
         serve(self.router.clone())
+    }
+
+    /// The scopes a connected client may ask for in these suites.
+    ///
+    /// Two, so a test can grant one and prove the other is refused.
+    pub fn scopes() -> anubis::oauth_server::Scopes {
+        anubis::oauth_server::Scopes::new()
+            .scope("notes:read", "Read your notes")
+            .scope("notes:write", "Write notes in your name")
+    }
+
+    /// The MCP tools these suites call: the framework's `whoami`, one that
+    /// needs a scope, so scope enforcement has something to refuse, one that
+    /// reads a machine, so a connected client's reach is the person's, one
+    /// that answers a link under an output schema, one that breaks its own
+    /// schema, so the framework has something to hold to it, and the
+    /// 2026-07-28 interaction features' tools, skill, and resource from
+    /// [`super::interaction`]. The endpoint offers tasks.
+    pub fn tools(roles: &RoleSet) -> anubis::mcp::Registry {
+        anubis::mcp::Registry::new("Anubis test", "0.0.0")
+            .tool(anubis::mcp::whoami())
+            .tool(
+                anubis::mcp::Tool::new(
+                    "write_note",
+                    "Echo a note back, as if it were written.",
+                    |call: anubis::mcp::ToolCall| async move {
+                        Ok(json!({ "written": call.arguments["text"] }))
+                    },
+                )
+                .input_schema(json!({
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } },
+                    "required": ["text"],
+                    "additionalProperties": false,
+                }))
+                .requires("notes:write"),
+            )
+            .tool(machines::tool(roles.clone()))
+            .tool(
+                anubis::mcp::Tool::new(
+                    "share_note",
+                    "Answer a link a note can be downloaded from.",
+                    |_call: anubis::mcp::ToolCall| async move {
+                        let answer = anubis::mcp::Answer::structured(json!({ "expires_in": 300 }))
+                            .link(
+                                anubis::mcp::ResourceLink::new(
+                                    "https://storage.example.com/note.txt?signature=abc",
+                                    "note.txt",
+                                )
+                                .mime_type("text/plain")
+                                .description("The link lasts five minutes."),
+                            );
+                        Ok(answer)
+                    },
+                )
+                .read_only_hint(true)
+                .output_schema(json!({
+                    "type": "object",
+                    "properties": { "expires_in": { "type": "integer" } },
+                    "required": ["expires_in"],
+                }))
+                .requires("notes:read"),
+            )
+            .tool(
+                anubis::mcp::Tool::new(
+                    "misreport",
+                    "Answer something its own output schema refuses.",
+                    |_call: anubis::mcp::ToolCall| async move { Ok(json!({ "count": "many" })) },
+                )
+                .output_schema(json!({
+                    "type": "object",
+                    "properties": { "count": { "type": "integer" } },
+                    "required": ["count"],
+                })),
+            )
+            .tool(interaction::confirm_note())
+            .tool(interaction::connect_key())
+            .tool(interaction::long_note())
+            .skill(interaction::notes_skill())
+            .resource(interaction::style_resource())
+            .offer_tasks()
     }
 
     /// The application config these suites boot with.
@@ -194,10 +331,10 @@ impl Harness {
 
 /// Serves a router on a loopback port and returns its address.
 ///
-/// Only a websocket and a benchmark need this: everything else drives the
-/// router directly with `oneshot`, which is faster and needs no port. The
-/// server runs with connect info, as production does, so the rate limiter can
-/// charge a caller; it stops when the test's runtime does.
+/// Only a benchmark needs this: everything else, event streams included,
+/// drives the router directly with `oneshot`, which is faster and needs no
+/// port. The server runs with connect info, as production does, so the rate
+/// limiter can charge a caller; it stops when the test's runtime does.
 ///
 /// Must be called from inside a runtime, which every `#[tokio::test]` is.
 ///
@@ -268,6 +405,32 @@ pub async fn send(
     (status, headers, value)
 }
 
+/// The id of the role seeded from `key` in the organization `team_id` is in.
+///
+/// Read through the team's own listing, so a member of the team alone can ask
+/// too, which is how a team administrator who joined by a team invitation
+/// finds the roles they grant.
+///
+/// # Panics
+/// Panics when the caller cannot read the team's roles, or the organization
+/// has no role seeded from `key`.
+pub async fn role_id(router: &Router, cookie: &str, team_id: Uuid, key: &str) -> Uuid {
+    let path = format!("/tenancy/teams/{team_id}/roles");
+    let (status, _headers, body) = send(router, "GET", &path, None, Some(cookie)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    body["roles"]
+        .as_array()
+        .expect("the listing carries roles")
+        .iter()
+        .find(|role| role["key"] == key)
+        .unwrap_or_else(|| panic!("no role seeded from {key:?} in {body}"))["id"]
+        .as_str()
+        .expect("a role id is a string")
+        .parse()
+        .expect("a role id is a UUID")
+}
+
 /// Registers an account and returns its session token.
 ///
 /// # Panics
@@ -277,6 +440,19 @@ pub async fn register(router: &Router, email: &str) -> String {
     let (status, headers, body) =
         send(router, "POST", "/auth/register", Some(&credentials), None).await;
     assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    session_token(&headers)
+}
+
+/// Signs an existing account in again, answering the new session's token: a
+/// second browser, signed in to the same account.
+///
+/// # Panics
+/// Panics when the sign-in is refused.
+pub async fn sign_in(router: &Router, email: &str) -> String {
+    let credentials = json!({ "email": email, "password": PASSWORD });
+    let (status, headers, body) =
+        send(router, "POST", "/auth/login", Some(&credentials), None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
     session_token(&headers)
 }
 

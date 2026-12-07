@@ -22,8 +22,7 @@ aes-gcm = { version = "0.10", default-features = false, features = ["aes", "allo
 # `package` key renames it back, so `use anubis::` is untouched everywhere.
 anubis = { path = "anubis", package = "anubis-framework", version = "0.1.0" }
 argon2 = { version = "0.5", features = ["std"] }
-# The `ws` feature carries the realtime channel endpoint; see `anubis::realtime`.
-axum = { version = "0.8", features = ["ws"] }
+axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
@@ -34,16 +33,26 @@ data-encoding = "2"
 diesel = { version = "2.3", features = ["postgres_backend", "chrono", "uuid", "serde_json"] }
 diesel-async = { version = "0.9", features = ["postgres", "deadpool", "async-connection-wrapper"] }
 diesel_migrations = "2.3"
-# Stream and sink combinators the websocket and Redis pub/sub loops need.
+# Stream and sink combinators the event streams and the Redis pub/sub loop need.
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 getrandom = "0.4"
 # HMAC for TOTP codes and outgoing webhook signatures. Pinned to the line that
 # rides `digest` 0.11, the same generation as `sha1` and `sha2` below, so one
 # Mac type covers both hashes.
 hmac = "0.13"
+# Bounded body reads: the MCP endpoint reads a request's JSON-RPC body, up to
+# the transport's own ceiling, to answer a missing scope with a step-up
+# challenge before the protocol layer owns the response. Already in the tree
+# under axum, so naming it adds nothing.
 http-body-util = "0.1"
 # Decoders limited to formats browsers actually upload.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+# Checks an MCP tool's arguments against the input schema the application
+# declared, before the tool runs; `rmcp` advertises schemas but does not
+# enforce them. Defaults resolve remote `$ref`s over HTTP and file paths, which
+# a schema written in the application's own source never needs and a server
+# should never do on a caller's behalf, so they stay off.
+jsonschema = { version = "0.58", default-features = false }
 # SMTP delivery for the production mailer. The default feature set links
 # native-tls, so it stays off and the pinned set spells out the policy: the
 # tokio executor, rustls for both smtps:// and STARTTLS, pooled connections,
@@ -64,20 +73,37 @@ mimalloc = "0.1"
 # reqwest as the async HTTP backend, rustls as its TLS stack, no OpenSSL.
 openidconnect = { version = "4.0", default-features = false, features = ["reqwest", "rustls-tls"] }
 qrcode = "0.14"
-# Redis pub/sub for the optional multi-instance realtime fanout. Defaults add
-# command families the framework never issues, so the set is spelled out: async
-# tokio connections, a reconnecting publisher, and rustls for `rediss://` with
-# the webpki root store. No OpenSSL enters the tree.
+# Redis for the optional multi-instance realtime backend: the event sequence,
+# the replay buffers, and pub/sub fanout. Defaults add command families the
+# framework never issues, so the set is spelled out: async tokio connections, a
+# reconnecting command connection, Lua scripts (each publish and each replay
+# read is one atomic script, sent by hash after the first), and rustls for
+# `rediss://` with the webpki root store. No OpenSSL enters the tree.
 redis = { version = "1.5", default-features = false, features = [
   "connection-manager",
+  "script",
   "tls-rustls-webpki-roots",
   "tokio-comp",
   "tokio-rustls-comp",
 ] }
+# Secret-shaped text in an error report is masked before it is stored or
+# filed: bearer tokens, vendor keys, cookies, credentials in a URL. Already in
+# the tree under tracing-subscriber's env filter, so naming it adds nothing.
+regex = "1"
 # The outgoing webhook delivery client. Defaults link native TLS, so the set is
 # spelled out and matches what `openidconnect` already builds on: rustls, no
 # OpenSSL, and no second copy of the client in the tree.
 reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "rustls-tls"] }
+# The official Model Context Protocol SDK, for the MCP endpoint's protocol
+# layer: JSON-RPC, both protocol eras (the 2025 `initialize` handshake and the
+# stateless 2026-07-28 revision), and the Streamable HTTP transport as a tower
+# service. Defaults add the tool macros and base64 media helpers the framework
+# does not use; authorization is the framework's own, so its client-side
+# `auth` feature stays off too. Pinned exactly, because the SDK ships a minor
+# release most weeks and the framework answers the protocol on its behalf: an
+# application resolving a newer one would serve behavior nobody here tested.
+# See docs/mcp.md.
+rmcp = { version = "=3.12.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 # Version comparison for `anubis upgrade`, which orders releases and reads what
 # crates.io reports. Cargo's own semver implementation, and it pulls nothing in.
 semver = "1"
@@ -88,10 +114,6 @@ sha1 = "0.11"
 sha2 = "0.11"
 time = "0.3"
 tokio = { version = "1", features = ["full"] }
-# The websocket client the realtime integration test drives. Plain `ws://` to a
-# test server on loopback, so no TLS feature is enabled. Pinned to the line
-# axum's `ws` feature already builds on, so tests add no second copy of it.
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
 tower = { version = "0.5", features = ["util"] }
 # The serve path's middleware: filesystem services for the built SPA, response
 # compression, request tracing, and the opt-in CORS layer. Request ids,
@@ -100,6 +122,9 @@ tower = { version = "0.5", features = ["util"] }
 # is covered, and deflate and zstd would each add an encoder to the binary for
 # clients that already accept one of these two.
 tower-http = { version = "0.6", features = [
+  # A handler that panics answers a 500 rather than dropping the connection,
+  # and the panic is filed as an error report. See `anubis::reporting`.
+  "catch-panic",
   "compression-br",
   "compression-gzip",
   "cors",
@@ -134,6 +159,19 @@ webauthn-rs-proto = "=0.6.1-dev"
 # Clears key material from memory on drop. Already in the tree under aes-gcm;
 # named here because `anubis::auth::secret_box` uses it directly.
 zeroize = "1"
+
+# Dev and test builds keep line tables only: panics and backtraces still name
+# file and line, while binaries shrink several-fold, because full DWARF for
+# every dependency is most of what fills target/debug. Incremental compilation
+# is off because its session snapshots pile up without bound (tens of gigabytes
+# per checkout); an edit-rebuild loop costs a little more in exchange.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+# Dependencies are never stepped through, so they carry no debug info at all.
+[profile.dev.package."*"]
+debug = false
 
 [workspace.lints.rust]
 ambiguous_negative_literals = "warn"

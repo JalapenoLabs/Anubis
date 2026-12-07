@@ -40,6 +40,11 @@ export type AuditEvent = {
   changes: Record<string, AuditChange>
   request_id: string | null
   created_at: string
+  /**
+   * The connected client the act was made through, by the name the person
+   * approved, when an MCP tool ran the route that recorded it; null otherwise.
+   */
+  connected_client: string | null
 }
 
 type ListAuditEventsQuery = ListQuery & {

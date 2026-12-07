@@ -402,7 +402,7 @@ fn report(job: &ClaimedJob, outcome: &Outcome) {
 /// Quadratic from a ten second base, capped at an hour: 10s, 40s, 90s, 160s,
 /// 250s. A dependency that blips recovers on the first retry; one that is
 /// genuinely down is not hammered while it comes back.
-fn backoff(attempts: i32) -> TimeDelta {
+pub(crate) fn backoff(attempts: i32) -> TimeDelta {
     /// Seconds the first retry waits, which the curve scales from.
     const BASE_SECONDS: i64 = 10;
     /// Longest a retry ever waits, whatever the attempt count.

@@ -7,7 +7,10 @@ import { describe, expect, it } from 'vitest'
 import {
   UrlTree,
   getCreativeConceptUrl,
+  getConsentRequestUrl,
+  getOrganizationBillingActivityUrl,
   getOauthStartUrl,
+  getOrganizationRoleUrl,
   getUrlWithDestination,
   sanitizeDestination,
 } from './urls'
@@ -79,8 +82,29 @@ describe('getOauthStartUrl', () => {
   })
 })
 
+describe('getConsentRequestUrl', () => {
+  it('should name the request the consent screen reads', () => {
+    expect(getConsentRequestUrl('5f0c2a1e-0000-4000-8000-000000000001'))
+      .toBe('/consent?request=5f0c2a1e-0000-4000-8000-000000000001')
+  })
+})
+
+describe('getOrganizationBillingActivityUrl', () => {
+  it('should nest the credit activity under the billing screen it belongs to', () => {
+    expect(getOrganizationBillingActivityUrl('3f1a2b3c-0000-4000-8000-000000000001'))
+      .toBe('/organizations/3f1a2b3c-0000-4000-8000-000000000001/billing/activity')
+  })
+})
+
 // The link factory a model scaffold writes above the `url-factories` anchor.
 // Every generated page navigates through one, so the shape is worth pinning.
+describe('getOrganizationRoleUrl', () => {
+  it('should fill both the organization and the role', () => {
+    expect(getOrganizationRoleUrl('organization-1', 'role-2'))
+      .toBe('/organizations/organization-1/roles/role-2')
+  })
+})
+
 describe('getCreativeConceptUrl', () => {
   it('should fill the record id into the show route', () => {
     expect(getCreativeConceptUrl('9f8b7c6d')).toBe('/creative-concepts/9f8b7c6d')

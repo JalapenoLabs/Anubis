@@ -104,6 +104,62 @@ pub fn webhooks_router(pool: &DbPool) -> Router {
     router
 }
 
+/// The scopes a connected client may ask this application for.
+///
+/// Each is one permission a person approves on the consent screen, named the
+/// way it reads in a token (`projects:read`) and described the way it reads on
+/// that screen. None are declared yet: a connection still proves who it acts
+/// for, which is all the framework's `whoami` tool needs. Declare a scope here
+/// before a tool in [`mcp_tools`] requires it; see `docs/oauth-server.md`.
+#[must_use]
+pub fn oauth_scopes() -> anubis::oauth_server::Scopes {
+    anubis::oauth_server::Scopes::new()
+}
+
+/// The tools Claude Code, Claude Desktop, or Codex may call once connected.
+///
+/// Every tool runs as the person who approved the connection, through
+/// `ToolCall::caller`, under the scopes they granted. One statement per tool,
+/// for the same reason [`account_router`] mounts one router per statement.
+/// See `docs/mcp.md`.
+#[must_use]
+pub fn mcp_tools() -> anubis::mcp::Registry {
+    let mut tools = anubis::mcp::Registry::new("Anubis starter", env!("CARGO_PKG_VERSION"));
+    tools = tools.tool(anubis::mcp::whoami());
+    tools
+}
+
+/// The application's outgoing webhook declarations.
+///
+/// Every scaffolded model already publishes `<model>.created`, `.updated`, and
+/// `.destroyed`. An event of the application's own (an order shipped, a
+/// server started) is declared here before anything emits it, with the label
+/// a settings screen shows and, optionally, a renderer for Discord and Slack
+/// endpoints; a product that sells webhooks adds an `EndpointGate` that may
+/// refuse a new endpoint with a `402`. `main.rs` hands the same options to the
+/// Developers routes and to the worker's deliverer. None are declared yet; see
+/// `docs/webhooks.md`.
+#[must_use]
+pub fn webhook_options() -> anubis::webhooks::Options {
+    let events = anubis::webhooks::Events::new();
+    anubis::webhooks::Options::new().events(events)
+}
+
+/// The events the deployment's staff channels may subscribe to.
+///
+/// The framework's own (sign-ups, new organizations, error reports, the
+/// credentials' news, a release going live, and user reports) come first. An
+/// event of the application's (an order refunded, a server created) is
+/// declared here with `.declare(..)`, with the label and description the staff
+/// channels screen shows and a renderer to the Slack or Discord message, and
+/// emitted with `anubis::staff_channels::emit` in the transaction that caused
+/// it. `main.rs` hands these to the routes and the worker alike. None are
+/// declared yet; see `docs/staff-channels.md`.
+#[must_use]
+pub fn staff_channel_events() -> anubis::staff_channels::Events {
+    anubis::staff_channels::Events::framework()
+}
+
 /// The application's own background jobs, registered on the worker.
 ///
 /// `main.rs` builds the worker with the framework's jobs and hands it here, so
@@ -222,6 +278,8 @@ mod tests {
             pro.price(anubis::billing::Interval::Monthly).is_some(),
             "a paid plan sells at least one interval",
         );
+        let wallet = plans.wallet().expect("the starter sells credit");
+        assert_eq!(wallet.currency(), "usd");
     }
 
     #[test]

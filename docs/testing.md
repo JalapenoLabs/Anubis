@@ -14,7 +14,13 @@ The framework's tests are unit tests beside the code they cover, and integration
 
 A narrative is one linear story with a caller, a sequence, and assertions on what each step answered. It reads top to bottom and needs no shared fixtures beyond `tests/support/`.
 
-Every suite that needs a database gates on `DATABASE_URL` and logs a skip when it is unset, so `cargo test` works on a machine without one. CI always provides it. See [ci.md](ci.md).
+The framework cannot see an application's tables, so the suites that prove [resource grants](tenancy.md#resource-grants) carry a small application of their own in `tests/support/machines.rs`: a `machines` table the organization owns, the `ResourceKind` describing it, and the routes an application writes over it on every surface (session routes, `/api/v1`, an MCP tool, a realtime stream), registered by the `Harness` beside the framework's routers. `resource_grants_flow.rs` is the narrative, and the adversarial and concurrency suites take the same fleet apart. `tests/support/console.rs` is the same idea for the [operator endpoint](mcp.md#running-the-applications-own-routes): routes behind `PlatformMember` and `SignedIn`, the second MCP endpoint at `/mcp/operator` with scopes of its own, and tools that run those routes as their caller, which `mcp_flow.rs` drives. `tests/support/interaction.rs` holds the tools, skill, and resource `mcp_interaction_flow.rs` drives over the 2026-07-28 revision: a tool asking for a form, one sending the person to a page, and one answering a task, each with the fallback a client without the feature gets.
+
+Every suite that needs a database gates on `DATABASE_URL` and logs a skip when it is unset, so `cargo test` works on a machine without one. A test that needs Redis, the realtime fanout and the Redis half of the session store narrative, gates on `REDIS_URL` the same way. CI always provides both. See [ci.md](ci.md).
+
+### One narrative, two stores
+
+When a feature runs on more than one backend, its narrative is written once and run once per backend: `session_store_flow.rs` walks every session act against Postgres and again against Redis, through `anubis::server::harden` and the real `SESSION_STORE` setting. Asserting what the browser sees is not enough on its own, because Postgres is the default and a Redis store that was never wired in would pass as Postgres; so each step also reads the store directly and asserts where the session lives. Where the design says a store's housekeeping is not what keeps a property, the narrative defeats that housekeeping on purpose, evicting an index or restoring a session as an old snapshot would, so the test fails if the property ever comes to rest on it. Against a Redis other suites share, a narrative isolates itself with fresh accounts and never flushes or reconfigures it. See [sessions.md](sessions.md#testing).
 
 The starter's narratives are templates as well as tests: one is stamped for every scaffolded model, and CI runs the stamped copies on every push through the [scaffold proof](ci.md#the-scaffold-proof).
 
@@ -51,6 +57,8 @@ Three specs are the proving set, and they are chosen the way the Rust narratives
 - `auth.spec.ts` is the auth round trip: sign out, ask for a guarded URL, land on `/sign-in?next=…`, sign in, arrive at the page originally asked for. The guards and `sanitizeDestination` have unit coverage; only a browser proves the session cookie and the redirect chain agree.
 - `settings.spec.ts` is a write that survives a reload, which is the cheapest way to tell a form that saved from one that only updated its own state.
 
+Every spec also proves the realtime stream opens, because `signUp` waits for the notification bell's `GET /realtime` to answer `200` as `text/event-stream`. A stream that never opens costs nothing visible, since every view still loads over REST, so only an assertion catches it, and only a browser exercises the session cookie, the client's request, and the dev server's proxy together.
+
 ### Running them
 
 The suite drives a real stack, so a stack has to be running:
@@ -62,7 +70,7 @@ yarn workspace anubis-starter-frontend test:e2e   # in a second terminal
 
 Or `yarn e2e` from the repository root, which starts all three, runs the specs, and stops the servers however the run ended. `yarn playwright install chromium` provisions the browser once per machine.
 
-`yarn e2e` starts the backend with `RATE_LIMIT_DISABLED=true`, and CI does the same. Each spec registers an account, which is a rate no person reaches and the auth limiter refuses with a `429`; the limiter is exactly what [api.md](api.md#rate-limiting) says it is, a budget for suites that drive these endpoints hard from one address, and it has its own Rust narrative. Running the suite against a stack started by a plain `yarn dev` works until the third sign-up.
+`yarn e2e` starts the backend with `RATE_LIMIT_DISABLED=true`, and CI does the same. Each spec registers an account, which is a rate no person reaches and the auth limiter refuses with a `429`; the limiter is exactly what [api.md](api.md#rate-limiting) says it is, a budget for suites that drive these endpoints hard from one address, and it has its own Rust narrative. A stack started by a plain `yarn dev` enforces it, and its budget is ten registrations an hour against three sign-ups a run, so a fourth consecutive run runs out partway through. `signUp` reads the registration response and fails with that reason and the variable to set, because the alternative is three specs timing out on a dashboard heading that was never going to render.
 
 `E2E_BASE_URL` points the specs somewhere else, which is what CI sets and what running them against a deployed environment needs. Vite runs with `strictPort`, so 5173 being taken is an error rather than a quiet move to 5174: `APP_URL` names that origin, and every email link, OAuth redirect, and Stripe return is built from it.
 
@@ -92,6 +100,8 @@ A page can render several forms with identically labelled fields, a show page ho
 ### Flake
 
 Retries are off and there are no sleeps. Playwright's auto-waiting is the only synchronization the specs use, so a spec that needs a sleep is reporting something real about the application. A retry would hide exactly that, and a suite whose failures are not believed is worse than no suite. Specs run one at a time (`workers: 1`) so that a failure reads as one story rather than three interleaved ones.
+
+The suite submits a create form faster than the list beside it can load, which a person never does, so a scaffolded section has to hold one invariant: a write revalidates its own list, and the read that was already in flight when the write landed is discarded rather than rendered over the result. `mutate()` after the write is what states it, and `src/pages/CreativeConceptPage.test.tsx` pins it by holding the section's first list read open until after the create.
 
 ## Test-database isolation
 

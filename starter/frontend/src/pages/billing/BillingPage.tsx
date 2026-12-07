@@ -10,11 +10,12 @@ import { useTeamContext } from '../../context/TeamProvider'
 // UI
 import { Card, CardBody, Spinner } from '@heroui/react'
 import { AppShell } from '../../components/AppShell'
+import { CreditCard } from '../../components/billing/CreditCard'
 import { CurrentPlanCard } from '../../components/billing/CurrentPlanCard'
 import { PlansGrid } from '../../components/billing/PlansGrid'
 
 // Misc
-import { ADMIN_ROLE, BILLING_ROLE } from '../../permissions'
+import { SUBSCRIPTION_SUBJECT, allows } from '@jalapenolabs/anubis'
 import { getOrganizationSettingsUrl } from '../../urls'
 
 /**
@@ -27,7 +28,18 @@ import { getOrganizationSettingsUrl } from '../../urls'
 const CHECKOUT_PARAM = 'checkout'
 
 /**
- * What one organization is paying for: its plan, its seats, and the plans it could move to.
+ * Query parameter Stripe returns the browser on after buying credit, with
+ * `success` or `canceled`.
+ *
+ * Its own parameter rather than `checkout`'s, because the two purchases end in
+ * different places: a subscription appears in the plan card, credit in the
+ * balance. Trusted for nothing, like `checkout`: the credit lands with
+ * Stripe's event.
+ */
+const TOP_UP_PARAM = 'top_up'
+
+/**
+ * What one organization is paying for: its plan, its seats, its credit, and the plans it could move to.
  *
  * The route is `/organizations/:organizationId/billing`, which is where Stripe
  * returns the browser after a checkout or a portal visit, so a cold load has to
@@ -47,10 +59,10 @@ export function BillingPage() {
     (candidate) => candidate.id === organizationId,
   )
 
-  // Somebody invited into a single team appears under its organization with no
-  // organization roles at all, and the billing surface is closed to them:
+  // Somebody invited into a single team appears under its organization without
+  // an organization membership, and the billing surface is closed to them:
   // asking for it would only earn a 404.
-  const isOrganizationMember = Boolean(organization?.roles.length)
+  const isOrganizationMember = Boolean(organization?.isMember)
 
   const billing = useSWR(
     isOrganizationMember ? `billing/${organizationId}` : null,
@@ -73,10 +85,22 @@ export function BillingPage() {
     </AppShell>
   }
 
-  const canManage = organization.roles.some(
-    (role) => role === ADMIN_ROLE || role === BILLING_ROLE,
-  )
+  const canManage = allows(organization.access, 'update', SUBSCRIPTION_SUBJECT)
+
+  // Anything but `success` reads as a cancellation, as a checkout's always has.
   const checkoutOutcome = searchParams.get(CHECKOUT_PARAM)
+  const topUpOutcome = searchParams.get(TOP_UP_PARAM)
+  let returnSentence: string | null = null
+  if (checkoutOutcome) {
+    returnSentence = checkoutOutcome === 'success'
+      ? t('billing.checkoutSuccess')
+      : t('billing.checkoutCanceled')
+  }
+  else if (topUpOutcome) {
+    returnSentence = topUpOutcome === 'success'
+      ? t('billing.wallet.topUpSuccess')
+      : t('billing.wallet.topUpCanceled')
+  }
 
   return <AppShell
     user={user}
@@ -94,13 +118,11 @@ export function BillingPage() {
         }</p>
     </div>
 
-    { checkoutOutcome
+    { returnSentence
       ? <Card className='relaxed p-2'>
           <CardBody>
             <p>{
-                checkoutOutcome === 'success'
-                  ? t('billing.checkoutSuccess')
-                  : t('billing.checkoutCanceled')
+                returnSentence
               }</p>
           </CardBody>
         </Card>
@@ -127,6 +149,15 @@ export function BillingPage() {
             canManage={canManage}
             onReconciled={() => billing.mutate()}
           />
+          { billing.data.wallet
+            ? <CreditCard
+                organizationId={organization.id}
+                wallet={billing.data.wallet}
+                billingEnabled={billing.data.billingEnabled}
+                onChanged={() => billing.mutate()}
+              />
+            : null
+          }
           { billing.data.billingEnabled
             ? <PlansGrid
                 organizationId={organization.id}

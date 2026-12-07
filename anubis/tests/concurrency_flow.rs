@@ -19,8 +19,9 @@ use std::time::Duration;
 use anubis::jobs::{self, BoxError, Job, Worker};
 use anubis::realtime::ChannelName;
 use anubis::schema::{
-    dead_jobs, jobs as jobs_table, sessions, team_memberships, teams, user_avatars,
-    webhook_deliveries, webhook_endpoints,
+    audit_events, dead_jobs, jobs as jobs_table, oauth_authorization_requests, oauth_device_codes,
+    oauth_grants, organizations, resource_grants, role_grants, roles, sessions, team_memberships,
+    teams, user_avatars, webhook_deliveries, webhook_endpoints,
 };
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, COOKIE};
@@ -35,8 +36,11 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use support::machines::{self, Fleet};
+use support::oauth::{MetadataDocument, device_codes, mcp, poll, request_for_code};
 use support::{
-    Harness, PASSWORD, TestDatabase, invitation_token, register, send, session_token, socket,
+    Harness, PASSWORD, TestDatabase, invitation_token, register, role_id, send, session_token,
+    sign_in, stream,
 };
 
 /// How many racers a test fires at once.
@@ -94,7 +98,9 @@ async fn one_invitation_admits_exactly_one_claimant() {
     let admin = register(&harness.router, "admin@example.com").await;
     let team_id = harness.bootstrapped_team(&admin).await;
 
-    let invite = json!({ "email": "invitee@example.com", "team_id": team_id, "roles": ["editor"] });
+    let editor = role_id(&harness.router, &admin, team_id, "editor").await;
+    let invite =
+        json!({ "email": "invitee@example.com", "team_id": team_id, "role_ids": [editor] });
     let (status, _headers, body) = send(
         &harness.router,
         "POST",
@@ -466,8 +472,12 @@ async fn simultaneous_demotions_keep_a_team_administrable() {
     let team_id = harness.bootstrapped_team(&first).await;
     let second = register(&harness.router, "second-admin@example.com").await;
 
-    let invite =
-        json!({ "email": "second-admin@example.com", "team_id": team_id, "roles": ["admin"] });
+    let administrator = role_id(&harness.router, &first, team_id, "admin").await;
+    let invite = json!({
+        "email": "second-admin@example.com",
+        "team_id": team_id,
+        "role_ids": [administrator],
+    });
     let (status, _headers, body) = send(
         &harness.router,
         "POST",
@@ -493,18 +503,28 @@ async fn simultaneous_demotions_keep_a_team_administrable() {
     let (first_membership, second_membership) = (memberships[0], memberships[1]);
 
     // Each demotes the other, and both are made to arrive together: a third
-    // connection holds the very lock the handlers take, so both get past their
-    // guards, both queue behind it, and neither can win by being scheduled
-    // first. Without that, the scheduler usually runs one request to
-    // completion, the other's guard finds it is no longer an admin, and the
-    // race the invariant exists for is never actually run.
-    let demote = json!({ "roles": ["editor"] });
+    // connection holds the very lock the handlers take first, the team's
+    // organization, so both get past their guards, both queue behind it, and
+    // neither can win by being scheduled first. Without that, the scheduler
+    // usually runs one request to completion, the other's guard finds it is no
+    // longer an admin, and the race the invariant exists for is never run.
+    let editor = role_id(&harness.router, &first, team_id, "editor").await;
+    let demote = json!({ "role_ids": [editor] });
+    let organization_id: Uuid = {
+        let mut connection = harness.pool.get().await.expect("connection");
+        teams::table
+            .find(team_id)
+            .select(teams::organization_id)
+            .first(&mut connection)
+            .await
+            .expect("the team has an organization")
+    };
     let mut blocker = harness.pool.get().await.expect("connection");
     let racing = blocker
         .transaction::<_, diesel::result::Error, _>(async |transaction| {
-            teams::table
-                .find(team_id)
-                .select(teams::id)
+            organizations::table
+                .find(organization_id)
+                .select(organizations::id)
                 .for_update()
                 .first::<Uuid>(transaction)
                 .await?;
@@ -528,11 +548,10 @@ async fn simultaneous_demotions_keep_a_team_administrable() {
     let accepted = outcomes.iter().filter(|status| status.is_success()).count();
     assert_eq!(accepted, 1, "exactly one demotion lands: {outcomes:?}");
 
-    // The loser is refused either way. `409` is what the invariant answers
-    // when both requests were already past their guards, which is what the
-    // lock above arranges; `403` is what the guard itself answers if the
-    // winner still managed to commit first, on a machine slow enough that the
-    // queuing window expired early. Either is a refusal; being served is not.
+    // The loser is refused either way. Its standing is read again once it
+    // holds the lock, so it finds itself demoted and answers `403`; `409` is
+    // what the invariant answers had it still been an administrator there.
+    // Either is a refusal; being served is not.
     let refused = outcomes
         .iter()
         .find(|status| !status.is_success())
@@ -543,10 +562,11 @@ async fn simultaneous_demotions_keep_a_team_administrable() {
     );
 
     let mut connection = harness.pool.get().await.expect("connection");
-    let admins: i64 = team_memberships::table
-        .filter(team_memberships::team_id.eq(team_id))
-        .filter(team_memberships::user_id.is_not_null())
-        .filter(team_memberships::roles.contains(vec![anubis::tenancy::ADMIN_ROLE]))
+    let admins: i64 = role_grants::table
+        .inner_join(roles::table)
+        .filter(role_grants::team_id.eq(team_id))
+        .filter(role_grants::resource_id.is_null())
+        .filter(roles::key.eq(anubis::tenancy::ADMIN_ROLE))
         .count()
         .get_result(&mut connection)
         .await
@@ -597,90 +617,477 @@ fn demote_member(
 }
 
 // ---------------------------------------------------------------------------
+// Runtime roles
+// ---------------------------------------------------------------------------
+
+/// Two administrators of one organization, and the organization's role ids.
+struct TwoAdministrators {
+    harness: Harness,
+    first: String,
+    second: String,
+    organization: Uuid,
+    team: Uuid,
+}
+
+impl TwoAdministrators {
+    async fn open(database: &TestDatabase) -> Self {
+        let harness = Harness::boot(database).await;
+        let first = register(&harness.router, "first-role-admin@example.com").await;
+        let team = harness.bootstrapped_team(&first).await;
+        let organization: Uuid = {
+            let mut connection = harness.pool.get().await.expect("connection");
+            teams::table
+                .find(team)
+                .select(teams::organization_id)
+                .first(&mut connection)
+                .await
+                .expect("the team has an organization")
+        };
+        let second = register(&harness.router, "second-role-admin@example.com").await;
+        let administrator = role_id(&harness.router, &first, team, "admin").await;
+        let invite = json!({
+            "email": "second-role-admin@example.com",
+            "organization_id": organization,
+            "role_ids": [administrator],
+        });
+        let (status, _headers, body) = send(
+            &harness.router,
+            "POST",
+            "/tenancy/invitations",
+            Some(&invite),
+            Some(&first),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {body}");
+        let token = invitation_token(&harness.outbox, "second-role-admin@example.com");
+        let claimed = claim_invitation(&harness, &json!({ "token": token }), second.clone()).await;
+        assert_eq!(claimed, StatusCode::OK);
+
+        Self {
+            harness,
+            first,
+            second,
+            organization,
+            team,
+        }
+    }
+
+    /// Runs two requests that both reach the organization lock before either
+    /// holds it, so neither wins by being scheduled first.
+    async fn race(
+        &self,
+        one: (&str, String, Value, &str),
+        other: (&str, String, Value, &str),
+    ) -> (StatusCode, StatusCode) {
+        let mut blocker = self.harness.pool.get().await.expect("connection");
+        let racing = blocker
+            .transaction::<_, diesel::result::Error, _>(async |transaction| {
+                organizations::table
+                    .find(self.organization)
+                    .select(organizations::id)
+                    .for_update()
+                    .first::<Uuid>(transaction)
+                    .await?;
+                let one = self.spawn(one);
+                let other = self.spawn(other);
+                tokio::time::sleep(QUEUING_WINDOW).await;
+                Ok((one, other))
+            })
+            .await
+            .expect("holding the organization lock must succeed");
+        drop(blocker);
+
+        let (one, other) = racing;
+        (
+            one.await.expect("the request task must not panic"),
+            other.await.expect("the request task must not panic"),
+        )
+    }
+
+    fn spawn(
+        &self,
+        (method, path, body, cookie): (&str, String, Value, &str),
+    ) -> JoinHandle<StatusCode> {
+        let router = self.harness.router.clone();
+        let method = method.to_owned();
+        let cookie = cookie.to_owned();
+        tokio::spawn(async move {
+            let (status, _headers, _body) =
+                send(&router, &method, &path, Some(&body), Some(&cookie)).await;
+            status
+        })
+    }
+
+    /// The organization's roles as `(id, position, permissions)`, highest first.
+    async fn ladder(&self) -> Vec<(Uuid, i64, Value)> {
+        let path = format!("/tenancy/organizations/{}/roles", self.organization);
+        let (status, _headers, body) =
+            send(&self.harness.router, "GET", &path, None, Some(&self.first)).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        body["roles"]
+            .as_array()
+            .expect("the listing carries roles")
+            .iter()
+            .map(|role| {
+                (
+                    role["id"]
+                        .as_str()
+                        .expect("a role id is a string")
+                        .parse()
+                        .expect("a role id is a UUID"),
+                    role["position"].as_i64().expect("a position is a number"),
+                    role["permissions"].clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Two reorders at the same instant are ordered by the organization lock, so
+/// the ladder ends as one of them asked, whole and dense, never a mix that
+/// ties two roles on one rung.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_reorders_leave_one_whole_ladder() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let court = TwoAdministrators::open(&database).await;
+    let editor = role_id(&court.harness.router, &court.first, court.team, "editor").await;
+    let billing = role_id(&court.harness.router, &court.first, court.team, "billing").await;
+
+    let path = format!("/tenancy/organizations/{}/role-order", court.organization);
+    let (one, other) = court
+        .race(
+            (
+                "PUT",
+                path.clone(),
+                json!({ "role_ids": [editor, billing] }),
+                &court.first,
+            ),
+            (
+                "PUT",
+                path,
+                json!({ "role_ids": [billing, editor] }),
+                &court.second,
+            ),
+        )
+        .await;
+    assert_eq!((one, other), (StatusCode::OK, StatusCode::OK));
+
+    let positions: Vec<i64> = court
+        .ladder()
+        .await
+        .into_iter()
+        .map(|(_id, position, _permissions)| position)
+        .collect();
+    assert_eq!(
+        positions,
+        [3, 2, 1, 0],
+        "one dense ladder, whichever landed last"
+    );
+}
+
+/// Two edits of one role at the same instant each replace the whole set, so
+/// the role ends exactly as one of them asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_edits_of_one_role_land_whole() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let court = TwoAdministrators::open(&database).await;
+    let editor = role_id(&court.harness.router, &court.first, court.team, "editor").await;
+
+    let path = format!(
+        "/tenancy/organizations/{}/roles/{editor}",
+        court.organization
+    );
+    let reading = json!({ "permissions": ["Team.read"] });
+    let writing = json!({ "permissions": ["Team.create", "Team.update"] });
+    let (one, other) = court
+        .race(
+            ("PATCH", path.clone(), reading, &court.first),
+            ("PATCH", path, writing, &court.second),
+        )
+        .await;
+    assert_eq!((one, other), (StatusCode::OK, StatusCode::OK));
+
+    let landed = court
+        .ladder()
+        .await
+        .into_iter()
+        .find(|(id, _position, _permissions)| *id == editor)
+        .map(|(_id, _position, permissions)| permissions)
+        .expect("the role still exists");
+    assert!(
+        landed == json!(["Team.read"]) || landed == json!(["Team.create", "Team.update"]),
+        "one edit or the other, never a merge: {landed}",
+    );
+}
+
+/// A role deleted while somebody is being granted it leaves no grant behind,
+/// whichever request the organization lock lets through first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_deleted_while_granted_leaves_no_grant() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let court = TwoAdministrators::open(&database).await;
+    let editor = role_id(&court.harness.router, &court.first, court.team, "editor").await;
+
+    let invite = json!({ "email": "role-target@example.com", "team_id": court.team });
+    let (status, _headers, body) = send(
+        &court.harness.router,
+        "POST",
+        "/tenancy/invitations",
+        Some(&invite),
+        Some(&court.first),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let roster = format!("/tenancy/teams/{}/members", court.team);
+    let (status, _headers, body) = send(
+        &court.harness.router,
+        "GET",
+        &roster,
+        None,
+        Some(&court.first),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let target = body["members"]
+        .as_array()
+        .expect("the roster is an array")
+        .iter()
+        .find(|member| member["pending"] == json!(true))
+        .and_then(|member| member["membership_id"].as_str())
+        .expect("the invitation holds a place")
+        .to_owned();
+
+    let (deleted, granted) = court
+        .race(
+            (
+                "DELETE",
+                format!(
+                    "/tenancy/organizations/{}/roles/{editor}",
+                    court.organization
+                ),
+                json!({}),
+                &court.first,
+            ),
+            (
+                "PATCH",
+                format!("/tenancy/teams/{}/members/{target}", court.team),
+                json!({ "role_ids": [editor] }),
+                &court.first,
+            ),
+        )
+        .await;
+    assert_eq!(deleted, StatusCode::NO_CONTENT);
+    assert!(
+        matches!(granted, StatusCode::OK | StatusCode::NOT_FOUND),
+        "the grant lands before the delete or finds the role gone: {granted}",
+    );
+
+    let mut connection = court.harness.pool.get().await.expect("connection");
+    let left: i64 = role_grants::table
+        .filter(role_grants::role_id.eq(editor))
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("count must run");
+    assert_eq!(left, 0, "a deleted role is held by nobody");
+}
+
+/// A role deleted while an invitation offering it is claimed leaves no grant
+/// behind: the claim takes the organization lock every role change takes, so
+/// it lands wholly before the delete (whose cascade then removes the grant)
+/// or wholly after it (and finds the role no longer offered), never as a
+/// foreign key failure or a deadlock between the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_deleted_while_its_invitation_is_claimed_leaves_no_grant() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let court = TwoAdministrators::open(&database).await;
+    let editor = role_id(&court.harness.router, &court.first, court.team, "editor").await;
+
+    let invite = json!({
+        "email": "claimant@example.com",
+        "organization_id": court.organization,
+        "role_ids": [editor],
+    });
+    let (status, _headers, body) = send(
+        &court.harness.router,
+        "POST",
+        "/tenancy/invitations",
+        Some(&invite),
+        Some(&court.first),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let token = invitation_token(&court.harness.outbox, "claimant@example.com");
+    let claimant = register(&court.harness.router, "claimant@example.com").await;
+
+    let (deleted, claimed) = court
+        .race(
+            (
+                "DELETE",
+                format!(
+                    "/tenancy/organizations/{}/roles/{editor}",
+                    court.organization
+                ),
+                json!({}),
+                &court.first,
+            ),
+            (
+                "POST",
+                "/tenancy/invitations/claim".to_owned(),
+                json!({ "token": token }),
+                &claimant,
+            ),
+        )
+        .await;
+    assert_eq!(deleted, StatusCode::NO_CONTENT);
+    assert_eq!(
+        claimed,
+        StatusCode::OK,
+        "the claim succeeds either way, with the role or without it",
+    );
+
+    let mut connection = court.harness.pool.get().await.expect("connection");
+    let left: i64 = role_grants::table
+        .filter(role_grants::role_id.eq(editor))
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("count must run");
+    assert_eq!(left, 0, "a deleted role is held by nobody");
+}
+
+/// An account outside an organization is turned away before an invitation
+/// takes the organization's lock, so nobody can queue an organization's role
+/// and membership changes behind requests it was never going to accept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outsiders_invitation_never_waits_on_the_organization_lock() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let court = TwoAdministrators::open(&database).await;
+    let outsider = register(&court.harness.router, "outsider@example.com").await;
+
+    let mut blocker = court.harness.pool.get().await.expect("connection");
+    let answered = blocker
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            organizations::table
+                .find(court.organization)
+                .select(organizations::id)
+                .for_update()
+                .first::<Uuid>(transaction)
+                .await?;
+            let invite = json!({ "email": "anyone@example.com", "team_id": court.team });
+            let request = send(
+                &court.harness.router,
+                "POST",
+                "/tenancy/invitations",
+                Some(&invite),
+                Some(&outsider),
+            );
+            Ok(tokio::time::timeout(Duration::from_secs(5), request).await)
+        })
+        .await
+        .expect("holding the organization lock must succeed");
+
+    let (status, _headers, _body) =
+        answered.expect("the outsider is answered while the lock is still held");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
 // Realtime channels
 // ---------------------------------------------------------------------------
 
-/// Two sockets churning their subscriptions while events publish underneath
-/// them. Neither may deadlock, and neither may ever see a frame for a channel
-/// it is not entitled to: the socket that unsubscribed stops receiving, and
-/// the socket that never subscribed never started.
+/// Streams opening and closing while events publish underneath them. Nothing
+/// may deadlock, a stream that stays open hears every event on its channel in
+/// order, and no stream ever hears a channel it was not given: the churning
+/// streams carry only their own, and the steady one only its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sockets_churn_without_deadlocking_or_leaking_across_channels() {
+async fn streams_churn_without_deadlocking_or_leaking_across_channels() {
     let Some(database) = TestDatabase::create("concurrency_flow").await else {
         return;
     };
     let harness = Harness::boot(&database).await;
-    let address = harness.serve();
 
     let listener = register(&harness.router, "listener@example.com").await;
     let bystander = register(&harness.router, "bystander@example.com").await;
     let listener_id = signed_in_user(&harness, &listener).await;
     let bystander_id = signed_in_user(&harness, &bystander).await;
 
-    let mut attentive = socket::connect(address, &listener).await;
-    let mut standing_by = socket::connect(address, &bystander).await;
+    let mine = ChannelName::user(listener_id, "inbox").to_string();
+    let theirs = ChannelName::user(bystander_id, "inbox").to_string();
 
-    let mine = ChannelName::user(listener_id, "inbox");
-    let theirs = ChannelName::user(bystander_id, "inbox");
-
-    let reply = socket::subscribe(&mut attentive, &mine.to_string()).await;
-    assert_eq!(reply["type"], json!("subscribed"), "reply: {reply}");
-
-    // The bystander subscribes and immediately drops it again, while events
-    // publish the whole time.
-    let reply = socket::subscribe(&mut standing_by, &theirs.to_string()).await;
-    assert_eq!(reply["type"], json!("subscribed"), "reply: {reply}");
-    socket::send(
-        &mut standing_by,
-        &json!({ "type": "unsubscribe", "channel": theirs.to_string() }),
+    let mut attentive = stream::connect(
+        &harness.router,
+        &stream::path(&[&mine], &[]),
+        &listener,
+        None,
     )
     .await;
-    let reply = socket::next_frame(&mut standing_by).await;
-    assert_eq!(reply["type"], json!("unsubscribed"), "reply: {reply}");
+    let _live = attentive.opening().await;
 
-    for round in 0..RACERS {
+    // The bystander's streams open, read a little, and close again, over and
+    // over, on other tasks, while events publish to both channels.
+    let mut churners = Vec::with_capacity(RACERS);
+    for _churner in 0..RACERS {
+        let router = harness.router.clone();
+        let cookie = bystander.clone();
+        let path = stream::path(&[&theirs], &[]);
+        let theirs = theirs.clone();
+        churners.push(tokio::spawn(async move {
+            for _round in 0..RACERS {
+                let mut churning = stream::connect(&router, &path, &cookie, None).await;
+                let opening = churning.opening().await;
+                for frame in &opening.frames {
+                    assert_eq!(frame.channel(), theirs, "a stream heard another channel");
+                }
+            }
+        }));
+    }
+
+    for round in 0..RACERS * RACERS {
         harness
             .channels
-            .publish(&mine, "tick", json!({ "round": round }))
+            .publish(
+                &mine.parse().expect("a channel"),
+                "tick",
+                json!({ "round": round }),
+            )
             .await
             .expect("publishing must succeed");
         harness
             .channels
-            .publish(&theirs, "tick", json!({ "round": round }))
+            .publish(
+                &theirs.parse().expect("a channel"),
+                "tick",
+                json!({ "round": round }),
+            )
             .await
             .expect("publishing must succeed");
     }
-
-    // The listener receives its own channel's rounds, in order and complete.
-    for round in 0..RACERS {
-        let frame = socket::next_frame(&mut attentive).await;
-        assert_eq!(frame["type"], json!("event"), "frame: {frame}");
-        assert_eq!(frame["channel"], json!(mine.to_string()), "frame: {frame}");
-        assert_eq!(frame["payload"]["round"], json!(round), "frame: {frame}");
+    for churner in churners {
+        churner.await.expect("a churning stream must not panic");
     }
 
-    // A channel it never held cannot reach it, so the next thing this socket
-    // hears is its own subscription again rather than the bystander's.
-    harness
-        .channels
-        .publish(&mine, "last", json!({}))
-        .await
-        .expect("publishing must succeed");
-    let frame = socket::next_frame(&mut attentive).await;
-    assert_eq!(frame["event"], json!("last"), "frame: {frame}");
-
-    // The unsubscribed socket heard nothing at all, which it proves by
-    // answering the next request it is given rather than a queued event.
-    socket::send(
-        &mut standing_by,
-        &json!({ "type": "unsubscribe", "channel": theirs.to_string() }),
-    )
-    .await;
-    let frame = socket::next_frame(&mut standing_by).await;
-    assert_eq!(
-        frame,
-        json!({ "type": "unsubscribed", "channel": theirs.to_string() }),
-        "an unsubscribed socket received an event it should never have seen",
+    // The steady stream heard its own channel's rounds, in order and complete,
+    // and nothing else.
+    for round in 0..RACERS * RACERS {
+        let event = attentive.next().await;
+        assert_eq!(event.kind(), "event", "{event:?}");
+        assert_eq!(event.channel(), mine, "{event:?}");
+        assert_eq!(event.frame["payload"]["round"], json!(round), "{event:?}");
+    }
+    assert!(
+        attentive.stays_quiet(Duration::from_millis(200)).await,
+        "the steady stream heard something that was never its own",
     );
 }
 
@@ -786,4 +1193,500 @@ async fn concurrent_emissions_deliver_exactly_the_committed_writes() {
         .await
         .expect("count must run");
     assert_eq!(queued, committed, "one delivery job per delivery row");
+}
+
+// ---------------------------------------------------------------------------
+// The device grant
+// ---------------------------------------------------------------------------
+
+/// Polls the token endpoint with a device code on a task of its own.
+fn spawn_poll(
+    harness: &Harness,
+    client_id: &str,
+    device_code: &str,
+) -> JoinHandle<(StatusCode, Value)> {
+    let router = harness.router.clone();
+    let client_id = client_id.to_owned();
+    let device_code = device_code.to_owned();
+    tokio::spawn(async move { poll(&router, &client_id, &device_code).await })
+}
+
+/// A program polling with several requests at once after the person approved
+/// gets one token set. A device code is exchanged once, and the polls behind
+/// it find it spent, which is how a copied device code looks, so the grant
+/// those tokens came from ends and the arrival is recorded once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn polls_racing_after_an_approval_mint_one_token_set() {
+    let Some(database) = TestDatabase::create("concurrency_device_polls").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+    let cookie = register(&harness.router, "device-polls@example.com").await;
+    let program = MetadataDocument::serve_device("Server agent");
+    let codes = device_codes(&harness.router, &program.client_id, "").await;
+    let request_id = request_for_code(&harness.router, &cookie, &codes.user_code).await;
+    support::oauth::decide(&harness.router, &cookie, &request_id, true).await;
+
+    // Every poll queues behind the row lock the handlers take, so all of them
+    // are in flight before any one decides.
+    let mut blocker = harness.pool.get().await.expect("connection");
+    let racers = blocker
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            oauth_device_codes::table
+                .select(oauth_device_codes::id)
+                .for_update()
+                .first::<Uuid>(transaction)
+                .await?;
+            let racers: Vec<_> = (0..RACERS)
+                .map(|_racer| spawn_poll(&harness, &program.client_id, &codes.device_code))
+                .collect();
+            tokio::time::sleep(QUEUING_WINDOW).await;
+            Ok(racers)
+        })
+        .await
+        .expect("holding the device code lock must succeed");
+    drop(blocker);
+
+    let mut answers = Vec::new();
+    for racer in racers {
+        answers.push(racer.await.expect("the poll task must not panic"));
+    }
+    let exchanged: Vec<&Value> = answers
+        .iter()
+        .filter(|(status, _body)| *status == StatusCode::OK)
+        .map(|(_status, body)| body)
+        .collect();
+    assert_eq!(exchanged.len(), 1, "one token set is minted: {answers:?}");
+    assert!(
+        answers
+            .iter()
+            .filter(|(status, _body)| *status != StatusCode::OK)
+            .all(|(_status, body)| body["error"] == "invalid_grant"),
+        "every other poll is refused: {answers:?}",
+    );
+
+    let access_token = exchanged[0]["access_token"]
+        .as_str()
+        .expect("an access token");
+    let (status, _headers, _answer) = mcp(
+        &harness.router,
+        Some(access_token),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "whoami", "arguments": {}}}),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the spent code's arrival ended the grant"
+    );
+    let mut connection = harness.pool.get().await.expect("connection");
+    let reused: i64 = audit_events::table
+        .filter(audit_events::action.eq(anubis::audit::OAUTH_DEVICE_CODE_REUSED))
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("count must run");
+    assert_eq!(reused, 1, "the revocation is recorded once");
+}
+
+/// Two browsers signed in to one account entered one user code and decided at
+/// the same instant, one approving and one denying. The request they share is
+/// consumed once, so exactly one decision lands on the device and the program
+/// reads that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_and_a_refusal_of_one_device_decide_once() {
+    let Some(database) = TestDatabase::create("concurrency_device_decisions").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+    let approver = register(&harness.router, "device-decider@example.com").await;
+    let refuser = sign_in(&harness.router, "device-decider@example.com").await;
+    let program = MetadataDocument::serve_device("Server agent");
+    let codes = device_codes(&harness.router, &program.client_id, "").await;
+    let request_id = request_for_code(&harness.router, &approver, &codes.user_code).await;
+    let seen_by_refuser = request_for_code(&harness.router, &refuser, &codes.user_code).await;
+    assert_eq!(request_id, seen_by_refuser, "one code names one request");
+    let request_uuid: Uuid = request_id.parse().expect("a request id is a UUID");
+
+    let decide = |cookie: &str, approve: bool| {
+        let router = harness.router.clone();
+        let cookie = cookie.to_owned();
+        let path = format!("/oauth/requests/{request_id}");
+        tokio::spawn(async move {
+            let (status, _headers, _body) = send(
+                &router,
+                "POST",
+                &path,
+                Some(&json!({ "approve": approve })),
+                Some(&cookie),
+            )
+            .await;
+            status
+        })
+    };
+    let mut blocker = harness.pool.get().await.expect("connection");
+    let racing = blocker
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            oauth_authorization_requests::table
+                .find(request_uuid)
+                .select(oauth_authorization_requests::id)
+                .for_update()
+                .first::<Uuid>(transaction)
+                .await?;
+            let racing = (decide(&approver, true), decide(&refuser, false));
+            tokio::time::sleep(QUEUING_WINDOW).await;
+            Ok(racing)
+        })
+        .await
+        .expect("holding the request lock must succeed");
+    drop(blocker);
+
+    let approval = racing.0.await.expect("the approval task must not panic");
+    let refusal = racing.1.await.expect("the refusal task must not panic");
+    let outcomes = [approval, refusal];
+    assert_eq!(
+        outcomes.iter().filter(|status| status.is_success()).count(),
+        1,
+        "exactly one decision lands: {outcomes:?}",
+    );
+    assert!(
+        outcomes.contains(&StatusCode::NOT_FOUND),
+        "the other finds the request gone: {outcomes:?}",
+    );
+
+    let mut connection = harness.pool.get().await.expect("connection");
+    let grants: i64 = oauth_grants::table
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("count must run");
+    let (status, body) = poll(&harness.router, &program.client_id, &codes.device_code).await;
+    if approval.is_success() {
+        assert_eq!(grants, 1);
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the approval is what the program reads: {body}"
+        );
+    } else {
+        assert_eq!(grants, 0, "a refusal grants nothing");
+        assert_eq!(
+            body["error"], "access_denied",
+            "the refusal is what it reads: {body}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resource grants
+// ---------------------------------------------------------------------------
+
+/// Replaces what `team` reaches of the machines, on its own task.
+fn share_machines(fleet: &Fleet, team: Uuid, every: bool, ids: &[Uuid]) -> JoinHandle<StatusCode> {
+    let router = fleet.harness.router.clone();
+    let cookie = fleet.owner.clone();
+    let path = format!(
+        "/tenancy/organizations/{}/teams/{team}/resource-grants/{}",
+        fleet.organization,
+        machines::KIND
+    );
+    let body = json!({ "every": every, "resource_ids": ids });
+    tokio::spawn(async move {
+        let (status, _headers, _body) =
+            send(&router, "PUT", &path, Some(&body), Some(&cookie)).await;
+        status
+    })
+}
+
+/// What `team` reaches of the machines, as rows: `None` for every machine.
+async fn team_grants(fleet: &Fleet, team: Uuid) -> Vec<Option<Uuid>> {
+    let mut connection = fleet.harness.pool.get().await.expect("connection");
+    resource_grants::table
+        .filter(resource_grants::team_id.eq(team))
+        .select(resource_grants::resource_id)
+        .load(&mut connection)
+        .await
+        .expect("the grants must read")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn racing_grant_changes_land_whole_and_record_each_change_once() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let fleet = Fleet::open(&database).await;
+    let first = fleet.machines[0];
+
+    // Every request queues behind the organization's lock, which the handlers
+    // take first, so they all arrive together and are ordered by it.
+    let mut blocker = fleet.harness.pool.get().await.expect("connection");
+    let racers = blocker
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            organizations::table
+                .find(fleet.organization)
+                .select(organizations::id)
+                .for_update()
+                .first::<Uuid>(transaction)
+                .await?;
+            let racers: Vec<JoinHandle<StatusCode>> = (0..RACERS)
+                .map(|index| {
+                    if index % 2 == 0 {
+                        share_machines(&fleet, fleet.team_a, true, &[])
+                    } else {
+                        share_machines(&fleet, fleet.team_a, false, &[first])
+                    }
+                })
+                .collect();
+            tokio::time::sleep(QUEUING_WINDOW).await;
+            Ok(racers)
+        })
+        .await
+        .expect("holding the organization lock must succeed");
+    drop(blocker);
+
+    for racer in racers {
+        assert_eq!(
+            racer.await.expect("the request task must not panic"),
+            StatusCode::OK
+        );
+    }
+
+    let rows = team_grants(&fleet, fleet.team_a).await;
+    assert!(
+        rows == [None] || rows == [Some(first)],
+        "the team ends holding exactly one of the two end states, never both: {rows:?}",
+    );
+
+    let mut connection = fleet.harness.pool.get().await.expect("connection");
+    let recorded: Vec<Value> = audit_events::table
+        .filter(audit_events::subject_id.eq(fleet.team_a))
+        .filter(audit_events::action.eq(anubis::audit::TEAM_ACCESS_CHANGED))
+        .order(audit_events::created_at.asc())
+        .select(audit_events::changes)
+        .load(&mut connection)
+        .await
+        .expect("the audit log must read");
+    assert!(!recorded.is_empty(), "the first change is recorded");
+    for change in &recorded {
+        assert_ne!(
+            change[machines::KIND]["old"],
+            change[machines::KIND]["new"],
+            "a request that changed nothing records nothing: {change}",
+        );
+    }
+    let last = &recorded[recorded.len() - 1][machines::KIND]["new"];
+    assert_eq!(
+        last["every"],
+        rows == [None],
+        "the log's last word is the state the team is left in",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_deleted_while_it_is_granted_leaves_no_grant_behind() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let fleet = Fleet::open(&database).await;
+    let [first, second, _third, _fourth] = fleet.machines;
+
+    // The delete is first: the grant queues behind the deleting transaction's
+    // row lock, finds the machine gone once it commits, and is refused.
+    let mut deleting = fleet.harness.pool.get().await.expect("connection");
+    let granting = deleting
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            diesel::delete(machines::machines::table.find(first))
+                .execute(transaction)
+                .await?;
+            anubis::tenancy::forget_resource(transaction, machines::KIND, first).await?;
+            let granting = share_machines(&fleet, fleet.team_a, false, &[first]);
+            tokio::time::sleep(QUEUING_WINDOW).await;
+            Ok(granting)
+        })
+        .await
+        .expect("the delete must commit");
+    drop(deleting);
+    assert_eq!(
+        granting.await.expect("the request task must not panic"),
+        StatusCode::NOT_FOUND,
+        "a machine deleted before the grant is refused as missing",
+    );
+    assert!(team_grants(&fleet, fleet.team_a).await.is_empty());
+
+    // The grant is first: it holds the machine `FOR KEY SHARE` as the kind's
+    // lookup does, so the delete waits until it commits and its forget then
+    // sees the grant and takes it.
+    let mut granting = fleet.harness.pool.get().await.expect("connection");
+    let deleting = granting
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            machines::machines::table
+                .find(second)
+                .select(machines::machines::id)
+                .for_key_share()
+                .first::<Uuid>(transaction)
+                .await?;
+            diesel::insert_into(resource_grants::table)
+                .values((
+                    resource_grants::organization_id.eq(fleet.organization),
+                    resource_grants::team_id.eq(fleet.team_a),
+                    resource_grants::kind.eq(machines::KIND),
+                    resource_grants::resource_id.eq(Some(second)),
+                ))
+                .execute(transaction)
+                .await?;
+            let pool = fleet.harness.pool.clone();
+            let deleting = tokio::spawn(async move {
+                let mut connection = pool.get().await.expect("connection");
+                machines::delete(&mut connection, second).await
+            });
+            tokio::time::sleep(QUEUING_WINDOW).await;
+            assert!(!deleting.is_finished(), "the delete waits for the grant");
+            Ok(deleting)
+        })
+        .await
+        .expect("the grant must commit");
+    drop(granting);
+    assert_eq!(
+        deleting
+            .await
+            .expect("the delete task must not panic")
+            .expect("the delete must succeed"),
+        1,
+    );
+    assert!(
+        team_grants(&fleet, fleet.team_a).await.is_empty(),
+        "the delete's forget takes the grant that committed ahead of it",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_deleted_with_grants_takes_them_and_a_racing_grant_is_refused() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let fleet = Fleet::open(&database).await;
+    assert_eq!(
+        share_machines(&fleet, fleet.team_c, true, &[])
+            .await
+            .expect("the request task must not panic"),
+        StatusCode::OK,
+    );
+    let (status, _headers, body) = send(
+        &fleet.harness.router,
+        "DELETE",
+        &format!(
+            "/tenancy/organizations/{}/teams/{}",
+            fleet.organization, fleet.team_c
+        ),
+        None,
+        Some(&fleet.owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "body: {body}");
+    assert!(
+        team_grants(&fleet, fleet.team_c).await.is_empty(),
+        "a deleted team's grants go with it",
+    );
+
+    // A grant queued behind the organization's lock while the team is deleted
+    // finds no team once it runs, and says so rather than failing. The team
+    // goes inside the transaction holding the lock, because the delete route
+    // records its audit event against the organization, which waits on it.
+    let mut blocker = fleet.harness.pool.get().await.expect("connection");
+    let granting = blocker
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            organizations::table
+                .find(fleet.organization)
+                .select(organizations::id)
+                .for_update()
+                .first::<Uuid>(transaction)
+                .await?;
+            let granting = share_machines(&fleet, fleet.team_a, true, &[]);
+            tokio::time::sleep(QUEUING_WINDOW).await;
+            diesel::delete(teams::table.find(fleet.team_a))
+                .execute(transaction)
+                .await?;
+            Ok(granting)
+        })
+        .await
+        .expect("the team's delete must commit");
+    drop(blocker);
+    assert_eq!(
+        granting.await.expect("the request task must not panic"),
+        StatusCode::NOT_FOUND,
+    );
+    assert!(team_grants(&fleet, fleet.team_a).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_a_grant_while_its_record_is_deleted_never_deadlocks() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let fleet = Fleet::open(&database).await;
+    let [first, second, _third, _fourth] = fleet.machines;
+    assert_eq!(
+        share_machines(&fleet, fleet.team_a, false, &[first, second])
+            .await
+            .expect("the request task must not panic"),
+        StatusCode::OK,
+    );
+
+    // The application's delete takes the machine first and forgets its grants
+    // second, as documented; the revocation runs in between. Neither side may
+    // wait on a row the other holds.
+    let mut deleting = fleet.harness.pool.get().await.expect("connection");
+    let revoking = deleting
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            diesel::delete(machines::machines::table.find(first))
+                .execute(transaction)
+                .await?;
+            let revoking = share_machines(&fleet, fleet.team_a, false, &[second]);
+            tokio::time::sleep(QUEUING_WINDOW).await;
+            anubis::tenancy::forget_resource(transaction, machines::KIND, first).await?;
+            Ok(revoking)
+        })
+        .await
+        .expect("the delete must commit rather than lose a deadlock");
+    drop(deleting);
+    assert_eq!(
+        revoking.await.expect("the request task must not panic"),
+        StatusCode::OK,
+        "the revocation must commit rather than lose a deadlock",
+    );
+    assert_eq!(team_grants(&fleet, fleet.team_a).await, [Some(second)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_listing_never_waits_on_a_record_being_deleted() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let fleet = Fleet::open(&database).await;
+    let first = fleet.machines[0];
+    assert_eq!(
+        share_machines(&fleet, fleet.team_a, false, &[first])
+            .await
+            .expect("the request task must not panic"),
+        StatusCode::OK,
+    );
+
+    let mut deleting = fleet.harness.pool.get().await.expect("connection");
+    let listed = deleting
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            diesel::delete(machines::machines::table.find(first))
+                .execute(transaction)
+                .await?;
+            let listing = tokio::time::timeout(Duration::from_secs(5), fleet.grants(&fleet.owner));
+            Ok(listing.await.map(|(status, _body)| status))
+        })
+        .await
+        .expect("the delete must commit");
+    assert_eq!(
+        listed.ok(),
+        Some(StatusCode::OK),
+        "a read is answered while a record it names is being deleted",
+    );
 }

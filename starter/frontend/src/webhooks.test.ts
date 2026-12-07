@@ -11,6 +11,15 @@ describe('isEventType', () => {
     expect(isEventType('widget2.updated')).toBe(true)
   })
 
+  it('should accept an event the application declared, and only that one', () => {
+    const declared = [ 'server.started', 'player.joined' ]
+    expect(isEventType('server.started', declared)).toBe(true)
+    expect(isEventType('player.joined', declared)).toBe(true)
+    expect(isEventType('project.created', declared)).toBe(true)
+    expect(isEventType('server.stopped', declared)).toBe(false)
+    expect(isEventType('server.started')).toBe(false)
+  })
+
   it('should refuse a typo in either half', () => {
     expect(isEventType('project.create')).toBe(false)
     expect(isEventType('project.deleted')).toBe(false)

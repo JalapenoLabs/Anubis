@@ -23,6 +23,17 @@
 //! once from `ANUBIS_SECRET_KEY` into [`AppConfig::secret_key`], then hand a
 //! [`SecretKey`] to each call.
 //!
+//! # Rotation
+//!
+//! A [`SecretKey`] can carry the key it replaced, from
+//! `ANUBIS_PREVIOUS_SECRET_KEY`: [`decrypt`] tries the current key first and
+//! the previous one when the current one does not open the value, while
+//! [`encrypt`] only ever seals under the current one. That is what lets a
+//! deployment switch keys without losing anything: deploy the new key with
+//! the old one as previous, seal every stored value again with [`reseal`]
+//! (which `anubis secret rotate` does for the framework's tables), then drop
+//! the previous key. See `docs/credentials.md`.
+//!
 //! ```
 //! use anubis::auth::secret_box::{self, SecretKey};
 //!
@@ -69,9 +80,21 @@ const DEVELOPMENT_SEED: &str = "anubis development secret key";
 /// The application key that seals and opens recoverable secrets.
 ///
 /// Loaded once at startup from `ANUBIS_SECRET_KEY`; see the module docs for
-/// how it reaches the handlers that need it.
+/// how it reaches the handlers that need it. During a rotation it also holds
+/// the key it replaced, which still opens what that key sealed; see
+/// [`SecretKey::with_previous`].
 #[derive(Clone)]
-pub struct SecretKey([u8; KEY_BYTES]);
+pub struct SecretKey {
+    current: [u8; KEY_BYTES],
+    previous: Option<[u8; KEY_BYTES]>,
+}
+
+/// Which of a [`SecretKey`]'s keys opened a sealed value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opener {
+    Current,
+    Previous,
+}
 
 impl SecretKey {
     /// Generates a fresh random key.
@@ -86,7 +109,15 @@ impl SecretKey {
     pub fn generate() -> Self {
         let mut bytes = [0u8; KEY_BYTES];
         getrandom::fill(&mut bytes).expect("the OS random source must be available");
-        Self(bytes)
+        Self::from_bytes(bytes)
+    }
+
+    /// A key with no previous key beside it.
+    fn from_bytes(current: [u8; KEY_BYTES]) -> Self {
+        Self {
+            current,
+            previous: None,
+        }
     }
 
     /// Parses a base64-encoded key of exactly 32 bytes.
@@ -114,13 +145,33 @@ impl SecretKey {
             ))
         })?;
 
-        Ok(Self(bytes))
+        Ok(Self::from_bytes(bytes))
     }
 
     /// Renders the key as padded base64, the form `ANUBIS_SECRET_KEY` takes.
+    ///
+    /// Only the current key: a previous key is configured on its own.
     #[must_use]
     pub fn to_base64(&self) -> String {
-        STANDARD.encode(self.0)
+        STANDARD.encode(self.current)
+    }
+
+    /// Keeps `previous` beside this key, to open what it sealed.
+    ///
+    /// For the length of a rotation: [`decrypt`] falls back to `previous`
+    /// when this key does not open a value, and [`reseal`] seals such a value
+    /// again under this one. Only `previous`'s own current key is kept, so a
+    /// rotation always spans exactly two keys.
+    #[must_use]
+    pub fn with_previous(mut self, previous: &SecretKey) -> Self {
+        self.previous = Some(previous.current);
+        self
+    }
+
+    /// Returns `true` while a previous key is kept beside this one.
+    #[must_use]
+    pub fn has_previous(&self) -> bool {
+        self.previous.is_some()
     }
 
     /// The built-in development key, derived from a fixed compile-time string.
@@ -132,16 +183,16 @@ impl SecretKey {
         let digest = Sha256::digest(DEVELOPMENT_SEED.as_bytes());
         let mut bytes = [0u8; KEY_BYTES];
         bytes.copy_from_slice(&digest);
-        Self(bytes)
+        Self::from_bytes(bytes)
     }
 
-    /// Returns `true` when this is the built-in development key.
+    /// Returns `true` when the current key is the built-in development key.
     ///
     /// Startup uses this to warn that stored secrets are protected by a public
     /// key.
     #[must_use]
     pub fn is_development(&self) -> bool {
-        *self == Self::development()
+        same_bytes(&self.current, &Self::development().current)
     }
 }
 
@@ -159,23 +210,35 @@ impl Drop for SecretKey {
     /// that a parsed key does not linger in freed memory for the life of the
     /// process, which is the window a core dump or a reused page would expose.
     fn drop(&mut self) {
-        self.0.zeroize();
+        self.current.zeroize();
+        if let Some(previous) = self.previous.as_mut() {
+            previous.zeroize();
+        }
     }
 }
 
 impl PartialEq for SecretKey {
-    /// Compares in constant time, so key comparison leaks nothing through
-    /// timing.
+    /// Compares both keys in constant time, so key comparison leaks nothing
+    /// through timing.
     fn eq(&self, other: &Self) -> bool {
-        let difference = self
-            .0
-            .iter()
-            .zip(other.0)
-            .fold(0u8, |accumulated, (left, right)| {
-                accumulated | (left ^ right)
-            });
-        difference == 0
+        let previous_matches = match (&self.previous, &other.previous) {
+            (Some(left), Some(right)) => same_bytes(left, right),
+            (None, None) => true,
+            _ => false,
+        };
+        same_bytes(&self.current, &other.current) && previous_matches
     }
+}
+
+/// Compares two keys in constant time.
+fn same_bytes(left: &[u8; KEY_BYTES], right: &[u8; KEY_BYTES]) -> bool {
+    let difference = left
+        .iter()
+        .zip(right)
+        .fold(0u8, |accumulated, (left_byte, right_byte)| {
+            accumulated | (left_byte ^ right_byte)
+        });
+    difference == 0
 }
 
 impl Eq for SecretKey {}
@@ -195,7 +258,7 @@ pub fn encrypt(key: &SecretKey, plaintext: &str) -> String {
     let mut nonce = [0u8; NONCE_BYTES];
     getrandom::fill(&mut nonce).expect("the OS random source must be available");
 
-    let ciphertext = cipher(key)
+    let ciphertext = cipher(&key.current)
         .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
         .expect("AES-GCM only fails on messages beyond its 64 GiB limit");
 
@@ -208,6 +271,9 @@ pub fn encrypt(key: &SecretKey, plaintext: &str) -> String {
 
 /// Opens a value produced by [`encrypt`].
 ///
+/// Tries the current key, then the previous one when the key carries one; see
+/// [`SecretKey::with_previous`].
+///
 /// # Errors
 /// Returns an [`Error`] when `sealed` is not in the versioned form, names an
 /// unknown scheme version, or fails authentication. That last case covers a
@@ -215,6 +281,30 @@ pub fn encrypt(key: &SecretKey, plaintext: &str) -> String {
 /// before encryption existed; callers cannot recover any of them, so they
 /// should treat the stored value as lost.
 pub fn decrypt(key: &SecretKey, sealed: &str) -> Result<String, Error> {
+    open(key, sealed).map(|(plaintext, _opener)| plaintext)
+}
+
+/// Seals `sealed` again under the current key, when only the previous one opens it.
+///
+/// Answers `None` for a value the current key already opens, so running it
+/// over every stored value twice writes nothing the second time. This is the
+/// step that lets a rotation finish: once everything has been resealed, the
+/// previous key opens nothing and can be dropped.
+///
+/// # Errors
+/// Returns an [`Error`] when neither key opens the value, for the reasons
+/// [`decrypt`] lists.
+pub fn reseal(key: &SecretKey, sealed: &str) -> Result<Option<String>, Error> {
+    let (plaintext, opener) = open(key, sealed)?;
+    let plaintext = Zeroizing::new(plaintext);
+    match opener {
+        Opener::Current => Ok(None),
+        Opener::Previous => Ok(Some(encrypt(key, &plaintext))),
+    }
+}
+
+/// Opens `sealed`, saying which of the keys it took.
+fn open(key: &SecretKey, sealed: &str) -> Result<(String, Opener), Error> {
     let mut parts = sealed.split(':');
     let (Some(version), Some(nonce), Some(ciphertext), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -244,22 +334,31 @@ pub fn decrypt(key: &SecretKey, sealed: &str) -> Result<String, Error> {
         .decode(ciphertext)
         .map_err(|_error| Error::new("the ciphertext is not valid base64".to_owned()))?;
 
-    let plaintext = cipher(key)
-        .decrypt(Nonce::from_slice(&nonce), ciphertext.as_slice())
-        .map_err(|_error| {
-            Error::new(
-                "the value failed authentication: it was tampered with, sealed under another \
-                 key, or never sealed at all"
-                    .to_owned(),
-            )
-        })?;
+    let nonce = Nonce::from_slice(&nonce);
+    let attempt = cipher(&key.current)
+        .decrypt(nonce, ciphertext.as_slice())
+        .map(|plaintext| (plaintext, Opener::Current))
+        .or_else(|_error| {
+            let previous = key.previous.as_ref().ok_or(aes_gcm::Error)?;
+            cipher(previous)
+                .decrypt(nonce, ciphertext.as_slice())
+                .map(|plaintext| (plaintext, Opener::Previous))
+        });
+    let (plaintext, opener) = attempt.map_err(|_error| {
+        Error::new(
+            "the value failed authentication: it was tampered with, sealed under another key, \
+             or never sealed at all"
+                .to_owned(),
+        )
+    })?;
 
-    String::from_utf8(plaintext)
-        .map_err(|_error| Error::new("the opened value is not valid UTF-8".to_owned()))
+    let plaintext = String::from_utf8(plaintext)
+        .map_err(|_error| Error::new("the opened value is not valid UTF-8".to_owned()))?;
+    Ok((plaintext, opener))
 }
 
-fn cipher(key: &SecretKey) -> Aes256Gcm {
-    Aes256Gcm::new_from_slice(&key.0).expect("a SecretKey is exactly one AES-256 key")
+fn cipher(key: &[u8; KEY_BYTES]) -> Aes256Gcm {
+    Aes256Gcm::new_from_slice(key).expect("a SecretKey is exactly one AES-256 key")
 }
 
 /// A key that does not parse, or a sealed value that cannot be opened.
@@ -298,7 +397,7 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-    use super::{NONCE_BYTES, SecretKey, decrypt, encrypt};
+    use super::{NONCE_BYTES, SecretKey, decrypt, encrypt, reseal};
 
     /// A fixed key, so the fixture below stays reproducible.
     const FIXTURE_KEY: &str = "bkVLZLd1zHBqxWvKGKp5gRTZKcTf9UvHT5vXbHvWJ0M=";
@@ -440,6 +539,60 @@ mod tests {
         assert_eq!(SecretKey::development(), SecretKey::development());
         assert!(SecretKey::development().is_development());
         assert!(!SecretKey::generate().is_development());
+    }
+
+    #[test]
+    fn a_previous_key_still_opens_what_it_sealed() {
+        let old = SecretKey::generate();
+        let sealed_before = encrypt(&old, "whsec_before");
+
+        let rotating = SecretKey::generate().with_previous(&old);
+        assert!(rotating.has_previous());
+        assert_eq!(
+            decrypt(&rotating, &sealed_before).expect("the previous key must open it"),
+            "whsec_before"
+        );
+
+        // New values are sealed under the new key alone.
+        let sealed_after = encrypt(&rotating, "whsec_after");
+        decrypt(&old, &sealed_after).expect_err("the old key must not open a new value");
+    }
+
+    #[test]
+    fn reseal_moves_a_value_onto_the_current_key_once() {
+        let old = SecretKey::generate();
+        let new = SecretKey::generate();
+        let rotating = new.clone().with_previous(&old);
+        let sealed = encrypt(&old, "sk_test_rotate");
+
+        let resealed = reseal(&rotating, &sealed)
+            .expect("the previous key opens it")
+            .expect("a value only the previous key opens is resealed");
+        assert_eq!(
+            decrypt(&new, &resealed).expect("the new key alone opens it"),
+            "sk_test_rotate"
+        );
+
+        assert_eq!(
+            reseal(&rotating, &resealed).expect("the current key opens it"),
+            None,
+            "a value already on the current key is left alone"
+        );
+        reseal(&rotating, &encrypt(&SecretKey::generate(), "lost"))
+            .expect_err("neither key opens a stranger's value");
+    }
+
+    #[test]
+    fn the_previous_key_is_part_of_equality_but_not_of_development() {
+        let key = fixture_key();
+        let rotating = fixture_key().with_previous(&SecretKey::generate());
+
+        assert_ne!(key, rotating);
+        assert!(
+            SecretKey::development()
+                .with_previous(&key)
+                .is_development()
+        );
     }
 
     #[test]

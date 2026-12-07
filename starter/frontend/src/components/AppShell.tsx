@@ -8,7 +8,12 @@ import type { ReactNode } from 'react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router'
-import { useAnubisApi, useCurrentUser } from '@jalapenolabs/anubis'
+import {
+  PLATFORM_CREDENTIAL_SUBJECT,
+  PLATFORM_STAFF_CHANNEL_SUBJECT,
+  useAnubisApi,
+  useCurrentUser,
+} from '@jalapenolabs/anubis'
 import { useTeamContext } from '../context/TeamProvider'
 
 // UI
@@ -33,6 +38,7 @@ import { Breadcrumbs } from './Breadcrumbs'
 import { CreateOrganizationModal } from './tenancy/CreateOrganizationModal'
 
 // Misc
+import { platformRolesAllow } from '../operator'
 import {
   UrlTree,
   getOrganizationBillingUrl,
@@ -83,6 +89,19 @@ export function AppShell(props: Props) {
   const { memberships, current, selectTeam } = useTeamContext()
   const [ isCreatingOrganization, setIsCreatingOrganization ] = useState(false)
   const [ isMenuOpen, setIsMenuOpen ] = useState(false)
+
+  // Operators reach the deployment's own settings from the account menu; the
+  // server still asks on every route.
+  const operatesCredentials = platformRolesAllow(
+    props.user.platformRoles,
+    'read',
+    PLATFORM_CREDENTIAL_SUBJECT,
+  )
+  const operatesStaffChannels = platformRolesAllow(
+    props.user.platformRoles,
+    'read',
+    PLATFORM_STAFF_CHANNEL_SUBJECT,
+  )
 
   // Both navigations render from this one list: the inline links a wide
   // viewport shows, and the collapsed menu a narrow one opens. `anubis
@@ -300,6 +319,24 @@ export function AppShell(props: Props) {
               >{
                   t('settings.navLink')
                 }</DropdownItem>
+              { operatesCredentials
+                ? <DropdownItem
+                    key='credentials'
+                    onPress={() => navigate(UrlTree.operatorCredentials)}
+                  >{
+                      t('credentials.navLink')
+                    }</DropdownItem>
+                : null
+              }
+              { operatesStaffChannels
+                ? <DropdownItem
+                    key='staff-channels'
+                    onPress={() => navigate(UrlTree.operatorStaffChannels)}
+                  >{
+                      t('staffChannels.navLink')
+                    }</DropdownItem>
+                : null
+              }
               <DropdownItem key='sign-out' color='danger' onPress={onSignOut}>{
                   t('common.signOut')
                 }</DropdownItem>

@@ -97,18 +97,38 @@ pub const ORGANIZATION_DESTROYED: &str = "organization.destroyed";
 pub const MEMBER_ADDED: &str = "member.added";
 /// A member's roles were replaced with a new set.
 pub const MEMBER_ROLE_CHANGED: &str = "member.role_changed";
-/// An administrator removed somebody else from a tenant.
+/// An organization made a role of its own.
+pub const ROLE_CREATED: &str = "role.created";
+/// A role's name, colour, or permissions changed.
+pub const ROLE_UPDATED: &str = "role.updated";
+/// A role was deleted, and everybody holding it lost it.
+pub const ROLE_DESTROYED: &str = "role.destroyed";
+/// An organization's roles were put in a new order.
+pub const ROLE_REORDERED: &str = "role.reordered";
+/// What a team reaches of one kind of the organization's own records changed.
+pub const TEAM_ACCESS_CHANGED: &str = "team.access_changed";
+/// Somebody removed somebody else from a tenant.
 pub const MEMBER_REMOVED: &str = "member.removed";
 /// Somebody left a tenant of their own accord.
 pub const MEMBER_LEFT: &str = "member.left";
 /// An invitation was sent.
+///
+/// Recorded for a tenant invitation and, on the subject type
+/// `PlatformInvitation`, for an operator's invitation to the deployment.
 pub const INVITATION_CREATED: &str = "invitation.created";
-/// An invitation was accepted, which also adds the member.
+/// A pending invitation went out again with a fresh link, replacing the old.
+pub const INVITATION_RESENT: &str = "invitation.resent";
+/// An invitation was accepted: the member joined, or the account was created.
 pub const INVITATION_CLAIMED: &str = "invitation.claimed";
 /// A pending invitation was taken back before it was claimed.
 pub const INVITATION_REVOKED: &str = "invitation.revoked";
 /// An account's password was rotated.
 pub const PASSWORD_CHANGED: &str = "password.changed";
+/// An operator gave an account a temporary password it must replace.
+///
+/// The change set is empty: who did it to whom is the record, and the
+/// password itself is never written anywhere.
+pub const PASSWORD_TEMPORARY_SET: &str = "password.temporary_set";
 /// An account confirmed a TOTP enrollment.
 pub const MFA_ENROLLED: &str = "mfa.enrolled";
 /// An account turned its TOTP second factor off.
@@ -121,6 +141,115 @@ pub const PASSKEY_REMOVED: &str = "passkey.removed";
 pub const SESSION_REVOKED: &str = "session.revoked";
 /// An account was deleted, along with the tenancy it left behind.
 pub const ACCOUNT_DELETED: &str = "account.deleted";
+/// An account stored a new profile picture.
+///
+/// The change set carries one field, `version`, from the picture it replaced
+/// (null when there was none) to the one now served: the same token profile
+/// payloads carry as `avatar_version`. Never the image.
+pub const AVATAR_UPLOADED: &str = "avatar.uploaded";
+/// An account removed its profile picture.
+///
+/// The change set carries `version` from the picture removed to null.
+pub const AVATAR_REMOVED: &str = "avatar.removed";
+/// An application's image screen refused a profile picture, so nothing was
+/// stored.
+///
+/// The change set is empty. The record is that a refusal happened and to whom;
+/// the image is never kept, and why the screen refused it is the
+/// application's to log, never the framework's. See [`crate::images`].
+pub const AVATAR_REFUSED: &str = "avatar.refused";
+/// An account signed in, by any path, and a browser session began.
+///
+/// Recorded by every path that issues a session: registering, a password, a
+/// password and a second factor, an emailed code, a passkey, and an OpenID
+/// Connect provider. The change set carries one field, `method`, naming which
+/// of [`crate::auth::SignInMethod`] it was. A session is created rather than
+/// edited, and a create otherwise records an empty set; the method is the one
+/// fact the new session was created with that a reader needs, so it is written
+/// as the field that moved from nothing to that value.
+pub const SESSION_CREATED: &str = "session.created";
+/// A person approved a client on the consent screen, creating a grant.
+///
+/// Recorded alike for a client that was redirected to the screen and for a
+/// device whose user code the person entered. The subject is the grant,
+/// labeled with the client's name, and the change set carries the scopes
+/// approved. See `docs/oauth-server.md`.
+pub const OAUTH_GRANTED: &str = "oauth.granted";
+/// A grant ended: the person revoked the connection, or the client revoked its
+/// own refresh token.
+pub const OAUTH_REVOKED: &str = "oauth.revoked";
+/// A spent authorization code was presented again, so its grant was revoked.
+///
+/// Two parties holding one code is how an intercepted code looks, which is why
+/// OAuth 2.1 has the grant revoked rather than the second exchange merely
+/// refused.
+pub const OAUTH_CODE_REUSED: &str = "oauth.code_reused";
+/// A rotated-away refresh token was presented again, so its grant was revoked.
+///
+/// The refresh-token family is the grant, and a token used twice means it was
+/// copied; ending the family is what makes a stolen refresh token worth one
+/// race at most.
+pub const OAUTH_REFRESH_REUSED: &str = "oauth.refresh_reused";
+/// An application changed a subscription's line items through
+/// `billing::Subscriptions`: an add-on added or removed, a quantity moved.
+///
+/// Recorded on the organization; the subject is the subscription, labeled with
+/// the record it pays for, and the change set carries the items before and
+/// after as `{price, quantity}` pairs. See `docs/billing.md`.
+pub const SUBSCRIPTION_ITEMS_CHANGED: &str = "subscription.items_changed";
+/// An application cancelled a subscription through `billing::Subscriptions`.
+///
+/// The change set says which way: `cancel_at_period_end` moving to `true`, or
+/// `status` moving to `canceled` for a cancellation that took effect at once.
+pub const SUBSCRIPTION_CANCELED: &str = "subscription.canceled";
+/// A payment through Stripe Checkout credited an organization's wallet.
+///
+/// Recorded on the organization, attributed to the system (a Stripe event did
+/// it); the subject is the ledger entry, and the change set is `balance`
+/// before and after. See `docs/billing.md`.
+pub const WALLET_TOPPED_UP: &str = "wallet.topped_up";
+/// An auto-recharge charged the saved card and credited the wallet.
+pub const WALLET_RECHARGED: &str = "wallet.recharged";
+/// Stripe refunded a payment that bought credit, and the wallet was debited.
+pub const WALLET_REFUNDED: &str = "wallet.refunded";
+/// A refund failed or was cancelled after it was debited, so the credit came back.
+pub const WALLET_REFUND_REVERSED: &str = "wallet.refund_reversed";
+/// A person turned auto-recharge on, changed it, or turned it off.
+///
+/// The change set is `threshold_micros` and `amount_micros`, null when off.
+pub const WALLET_AUTO_RECHARGE_CHANGED: &str = "wallet.auto_recharge_changed";
+/// A recharge was refused at Stripe, so auto-recharge was turned off.
+pub const WALLET_AUTO_RECHARGE_FAILED: &str = "wallet.auto_recharge_failed";
+/// A value was stored under a credential's name where there was none, by an
+/// operator or, from the environment, by the system. See [`crate::credentials`].
+pub const CREDENTIAL_SET: &str = "credential.set";
+/// A credential's value was replaced by another.
+pub const CREDENTIAL_REPLACED: &str = "credential.replaced";
+/// Only a credential's expiry moved; the change set is `expires_at`.
+pub const CREDENTIAL_EXPIRY_CHANGED: &str = "credential.expiry_changed";
+/// A credential's value was cleared.
+pub const CREDENTIAL_CLEARED: &str = "credential.cleared";
+/// An operator added a staff channel; the subject is `Platform::StaffChannel`,
+/// labelled with its name, at the platform tier. See [`crate::staff_channels`].
+pub const STAFF_CHANNEL_CREATED: &str = "staff_channel.created";
+/// An operator renamed a staff channel, changed its events or its address, or
+/// paused or resumed it. The address appears only as it is shown, its token
+/// hidden.
+pub const STAFF_CHANNEL_UPDATED: &str = "staff_channel.updated";
+/// An operator removed a staff channel, its delivery log with it.
+pub const STAFF_CHANNEL_DESTROYED: &str = "staff_channel.destroyed";
+/// The framework paused a staff channel whose service refused its address or
+/// which kept failing, attributed to the system; the change set is `active`.
+pub const STAFF_CHANNEL_PAUSED: &str = "staff_channel.paused";
+/// A device code was presented again after it was exchanged, so its grant was
+/// revoked.
+///
+/// The device code is the program's credential for the device grant (RFC 8628)
+/// and is exchanged once. Presented a second time, it is either held by a
+/// second party or retried by a program whose first answer was lost, which
+/// the server cannot tell apart, so both are treated exactly as a replayed
+/// authorization code is.
+pub const OAUTH_DEVICE_CODE_REUSED: &str = "oauth.device_code_reused";
 
 /// Writes one audit event through `connection`, returning its id.
 ///
@@ -173,6 +302,17 @@ pub async fn record(
             subject_label: event.subject_label(),
             changes: event.change_set().as_value(),
             request_id: context.request_id(),
+            ip_address: context
+                .origin()
+                .and_then(|origin| origin.address)
+                .map(|address| address.to_string()),
+            user_agent: context
+                .origin()
+                .and_then(|origin| origin.user_agent.as_deref()),
+            reported_location: context
+                .origin()
+                .and_then(|origin| origin.reported_location.as_deref()),
+            connected_client: context.connected_client(),
         })
         .returning(audit_events::id)
         .get_result(connection)
@@ -182,7 +322,12 @@ pub async fn record(
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCOUNT_DELETED, MEMBER_ROLE_CHANGED, ORGANIZATION_RENAMED, PASSWORD_CHANGED, TEAM_RENAMED,
+        ACCOUNT_DELETED, AVATAR_REFUSED, AVATAR_REMOVED, AVATAR_UPLOADED, INVITATION_RESENT,
+        MEMBER_ROLE_CHANGED, OAUTH_CODE_REUSED, OAUTH_GRANTED, OAUTH_REFRESH_REUSED, OAUTH_REVOKED,
+        ORGANIZATION_RENAMED, PASSWORD_CHANGED, PASSWORD_TEMPORARY_SET, SESSION_CREATED,
+        SUBSCRIPTION_CANCELED, SUBSCRIPTION_ITEMS_CHANGED, TEAM_RENAMED,
+        WALLET_AUTO_RECHARGE_CHANGED, WALLET_AUTO_RECHARGE_FAILED, WALLET_RECHARGED,
+        WALLET_REFUND_REVERSED, WALLET_REFUNDED, WALLET_TOPPED_UP,
     };
 
     /// The framework's verbs are dotted, so a reader can tell one from the bare
@@ -195,6 +340,24 @@ mod tests {
             MEMBER_ROLE_CHANGED,
             PASSWORD_CHANGED,
             ACCOUNT_DELETED,
+            SESSION_CREATED,
+            INVITATION_RESENT,
+            PASSWORD_TEMPORARY_SET,
+            OAUTH_GRANTED,
+            OAUTH_REVOKED,
+            OAUTH_CODE_REUSED,
+            OAUTH_REFRESH_REUSED,
+            AVATAR_UPLOADED,
+            AVATAR_REMOVED,
+            AVATAR_REFUSED,
+            SUBSCRIPTION_ITEMS_CHANGED,
+            SUBSCRIPTION_CANCELED,
+            WALLET_TOPPED_UP,
+            WALLET_RECHARGED,
+            WALLET_REFUNDED,
+            WALLET_REFUND_REVERSED,
+            WALLET_AUTO_RECHARGE_CHANGED,
+            WALLET_AUTO_RECHARGE_FAILED,
         ] {
             let (noun, verb) = action
                 .split_once('.')

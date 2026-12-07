@@ -15,8 +15,10 @@ use uuid::Uuid;
 use crate::api::PlatformApplication;
 use crate::auth::User;
 use crate::http::ApiError;
+use crate::oauth_server::ConnectedClient;
 use crate::schema::audit_events;
 use crate::server::RequestId;
+use crate::server::origin::ClientOrigin;
 
 /// Keys the database maintains rather than a person.
 ///
@@ -40,14 +42,20 @@ const HOUSEKEEPING: [&str; 2] = ["created_at", "updated_at"];
 /// }
 /// ```
 ///
-/// Extraction never fails. Outside a served request there is no request id (the
-/// middleware that mints one lives in [`crate::server`]), and an event without
-/// one is still the truth about what happened.
+/// Extraction never fails. Outside a served request there is no request id and
+/// no client origin (the middleware that records both lives in
+/// [`crate::server`]), and an event without them is still the truth about what
+/// happened. A request an MCP tool dispatched carries the connected client it
+/// was made through, and every event it records names that client beside the
+/// person; see [`crate::oauth_server::ConnectedClient`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Context {
     request_id: Option<String>,
     actor_id: Option<Uuid>,
     actor_name: Option<String>,
+    origin: Option<ClientOrigin>,
+    /// The connected client the request was dispatched for, by name.
+    connected_client: Option<String>,
 }
 
 impl Context {
@@ -71,6 +79,8 @@ impl Context {
             request_id: self.request_id.clone(),
             actor_id: Some(user.id),
             actor_name: Some(display_name(user)),
+            origin: self.origin.clone(),
+            connected_client: self.connected_client.clone(),
         }
     }
 
@@ -86,19 +96,35 @@ impl Context {
             request_id: self.request_id.clone(),
             actor_id: None,
             actor_name: Some(application.name.clone()),
+            origin: self.origin.clone(),
+            connected_client: self.connected_client.clone(),
         }
     }
 
-    pub(super) fn actor_id(&self) -> Option<Uuid> {
+    /// Where the request this context came from arrived from, if anything
+    /// measured it.
+    #[must_use]
+    pub fn origin(&self) -> Option<&ClientOrigin> {
+        self.origin.as_ref()
+    }
+
+    pub(crate) fn actor_id(&self) -> Option<Uuid> {
         self.actor_id
     }
 
-    pub(super) fn actor_name(&self) -> Option<&str> {
+    pub(crate) fn actor_name(&self) -> Option<&str> {
         self.actor_name.as_deref()
     }
 
     pub(super) fn request_id(&self) -> Option<&str> {
         self.request_id.as_deref()
+    }
+
+    /// The connected client the act was made through, when an MCP tool
+    /// dispatched the request; see [`crate::oauth_server::ConnectedClient`].
+    #[must_use]
+    pub fn connected_client(&self) -> Option<&str> {
+        self.connected_client.as_deref()
     }
 }
 
@@ -116,6 +142,11 @@ where
                 .map(|id| id.as_str().to_owned()),
             actor_id: None,
             actor_name: None,
+            origin: parts.extensions.get::<ClientOrigin>().cloned(),
+            connected_client: parts
+                .extensions
+                .get::<ConnectedClient>()
+                .map(|connected| connected.client_name().to_owned()),
         })
     }
 }
@@ -417,6 +448,24 @@ pub struct AuditEvent {
     pub request_id: Option<String>,
     /// When the act was recorded.
     pub created_at: DateTime<Utc>,
+    /// The client address the request came from, under the trusted proxy rule.
+    ///
+    /// Never serialized: the framework's own listings show a team's admins
+    /// what their members did, which is not where they connect from. An
+    /// application that shows it reads the field and decides who may see it.
+    #[serde(skip_serializing)]
+    pub ip_address: Option<String>,
+    /// The client's description of itself. Never serialized, as above.
+    #[serde(skip_serializing)]
+    pub user_agent: Option<String>,
+    /// Where the client's browser said it was, which nothing vouches for.
+    /// Never serialized, as above.
+    #[serde(skip_serializing)]
+    pub reported_location: Option<String>,
+    /// The connected client the act was made through, by the name the person
+    /// approved, when an MCP tool ran the route that recorded it. Copied
+    /// rather than joined, like `actor_name`, so a revoked grant still reads.
+    pub connected_client: Option<String>,
 }
 
 /// The insertable shape; the database fills the id and the timestamp.
@@ -433,6 +482,10 @@ pub(super) struct NewAuditEvent<'a> {
     pub subject_label: Option<&'a str>,
     pub changes: Value,
     pub request_id: Option<&'a str>,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<&'a str>,
+    pub reported_location: Option<&'a str>,
+    pub connected_client: Option<&'a str>,
 }
 
 #[cfg(test)]

@@ -56,8 +56,15 @@ Notifying several people is a loop, and two helpers name the usual audiences: `n
 |---|---|---|
 | `INVITATION_RECEIVED` | `invitation.received` | The invitee, when the invited address already has an account |
 | `INVITATION_CLAIMED` | `invitation.claimed` | The admins of the team or organization that was joined |
-| `MEMBERSHIP_ROLES_CHANGED` | `membership.roles_changed` | The member whose roles changed |
+| `MEMBERSHIP_ROLES_CHANGED` | `membership.roles_changed` | The member whose roles changed, and every holder of a role that was deleted |
 | `WEBHOOK_DELIVERY_FAILED` | `webhook.delivery_failed` | The team's admins, when a delivery runs out of attempts |
+| `WALLET_LOW_BALANCE` | `wallet.low_balance` | The organization's administrators, when a spend takes its credit below the wallet's low-balance mark |
+| `WALLET_RECHARGE_FAILED` | `wallet.recharge_failed` | The organization's administrators, when a recharge was refused and auto-recharge turned off |
+| `CREDENTIAL_EXPIRING` | `credential.expiring` | Operators who may read credentials, 14, 7, and 1 days before a stored credential expires. See [credentials.md](credentials.md#checks-and-expiry) |
+| `CREDENTIAL_FAILED` | `credential.failed` | Operators who may read credentials, when a provider first refuses a stored credential |
+| `STAFF_CHANNEL_PAUSED` | `staff_channel.paused` | Operators who may read staff channels, when the framework pauses one whose service refused its address or which kept failing. See [staff-channels.md](staff-channels.md#when-a-post-fails) |
+
+Wallet notices go to the organization's administrators, whose role always holds the billing permission. The low-balance notice is sent once per dip, when a spend crosses the mark on the way down, and not while auto-recharge can run, because the recharge is the answer; see [billing.md](billing.md#notices-and-the-audit-log).
 
 An invitation to an address with no account writes nothing: there is no inbox yet, and the email carries the invitation either way. The claim token stays in that email and never reaches a notification, because a token is a credential and the row would be holding it in the clear, so the notice says where to accept rather than linking to it.
 
@@ -83,7 +90,7 @@ let worker = anubis::jobs::Worker::builder(pool.clone())
     .build();
 ```
 
-The ping runs on its own `notifications` queue and carries an empty payload. **Nothing durable rides the socket**: the frame says "look again", and the client reads `/account/notifications`. `anubis new` stamps the registration above into the application's `main.rs`. An application that removes it still delivers every notification, and its bells update on their next fetch instead of at once, but the ping rows then sit in the queue unclaimed, because a worker draws only from the queues it has handlers for.
+The ping runs on its own `notifications` queue and carries an empty payload. **Nothing durable rides the stream**: the event says "look again", and the client reads `/account/notifications`. The notice itself never travels as a payload, because the row is the only source of what it says. A browser that was disconnected hears the pings it missed from the [replay log](realtime.md#ids-and-replay) when it resumes, or a reset when the log no longer holds them, and refetches either way. `anubis new` stamps the registration above into the application's `main.rs`. An application that removes it still delivers every notification, and its bells update on their next fetch instead of at once, but the ping rows then sit in the queue unclaimed, because a worker draws only from the queues it has handlers for.
 
 ## The API
 
@@ -119,11 +126,11 @@ A notification id that belongs to somebody else answers `404`, exactly as one th
 />
 ```
 
-It is one component and one hook. `useNotifications` fetches the first page with SWR, subscribes to the recipient's channel under a `RealtimeProvider`, refetches on every ping, and exposes `markRead` and `markAllRead`. Pressing an entry marks it read and follows its `href`, which is what makes the badge mean "waiting for you" rather than "happened recently".
+It is one component and one hook. `useNotifications` fetches the first page with SWR, listens to the recipient's channel under a `RealtimeProvider`, refetches on every ping and every reset, and exposes `markRead` and `markAllRead`. Pressing an entry marks it read and follows its `href`, which is what makes the badge mean "waiting for you" rather than "happened recently".
 
 The package imports no i18next and no router, so the bell takes its four strings as `labels` (English defaults) and its navigation as `onNavigate`, the same shape the field components use. Without a `RealtimeProvider` above it the bell still works; it just waits for its next fetch rather than being pushed.
 
-Because the framework stores rendered notices, it also has to name the screens its own notices point at: `/teams/{id}/settings` and `/teams/{id}/developers`. Those paths are a contract with the stamped application's `UrlTree`, the same one `anubis::billing` relies on when it hands Stripe a return URL. An application that renames the route updates both.
+Because the framework stores rendered notices, it also has to name the screens its own notices point at: `/teams/{id}/settings`, `/teams/{id}/developers`, and, for the wallet's notices, `/organizations/{id}/billing`. Those paths are a contract with the stamped application's `UrlTree`, the same one `anubis::billing` relies on when it hands Stripe a return URL. An application that renames the route updates both.
 
 ## What this deliberately leaves out
 
