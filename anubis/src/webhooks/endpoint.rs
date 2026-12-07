@@ -473,7 +473,8 @@ pub(super) fn validate_destination(
         .path_segments()
         .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
         .unwrap_or_default();
-    let is_number = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+    let is_number =
+        |text: &str| !text.is_empty() && text.chars().all(|character| character.is_ascii_digit());
 
     match format {
         Format::Json => Ok(parsed),
