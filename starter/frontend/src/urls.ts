@@ -64,6 +64,15 @@ export const UrlTree = {
    * which is the key `anubis scaffold model Device` writes here.
    */
   deviceVerification: '/device',
+  /**
+   * The deployment's credentials: Stripe's keys, the mail relay, sign-in
+   * providers, and the application's own, for its operators.
+   *
+   * Not `/platform`: the backend reserves that prefix for the API itself, so a
+   * client route under it would answer JSON on a cold load. Operators' notices
+   * about a credential link here (`anubis::credentials::DEFAULT_NOTIFICATION_HREF`).
+   */
+  operatorCredentials: '/operator/credentials',
   creativeConcepts: '/creative-concepts',
   creativeConcept: '/creative-concepts/:creativeConceptId',
   /**

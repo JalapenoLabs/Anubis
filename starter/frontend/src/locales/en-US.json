@@ -620,5 +620,72 @@
     "nothingChanged": "Nothing has changed yet.",
     "saved": "Team access saved.",
     "saveFailed": "{{team}}: {{message}}"
+  },
+  "credentials": {
+    "navLink": "Credentials",
+    "title": "Credentials",
+    "noAccess": "You don't have access to the deployment's credentials.",
+    "loadFailed": "The credentials could not be loaded.",
+    "problemsTitle": "Needs attention",
+    "public": "Public",
+    "actionsFor": "Actions for {{label}}",
+    "expires": "Expires {{date}}",
+    "expiresStated": "Expires {{date}}, as the provider states",
+    "checked": "Checked {{when}}",
+    "set": "Set {{when}}",
+    "setBy": "Set {{when}} by {{name}}",
+    "checkUnavailable": "Could not be checked: {{message}}",
+    "status": {
+      "unset": "Not set",
+      "unreadable": "Unreadable",
+      "refused": "Refused",
+      "expired": "Expired",
+      "working": "Working",
+      "unverified": "Set",
+      "notChecked": "Not checked"
+    },
+    "statusHelp": {
+      "unset": "Nothing is stored, so whatever uses it is switched off.",
+      "unreadable": "Sealed under a key this deployment no longer has. Replace it.",
+      "refused": "The provider refused it the last time it was checked or used.",
+      "expired": "Its expiry has passed.",
+      "working": "The provider accepted it the last time it was checked or used.",
+      "unverified": "Stored. Nothing checks it against a provider.",
+      "notChecked": "Stored, and not yet accepted by the provider."
+    },
+    "actions": {
+      "set": "Set",
+      "replace": "Replace",
+      "verify": "Check now",
+      "setExpiry": "Set expiry",
+      "clear": "Clear"
+    },
+    "modal": {
+      "setTitle": "Set {{label}}",
+      "replaceTitle": "Replace {{label}}",
+      "value": "Value",
+      "secretHelp": "Stored encrypted, and never shown again.",
+      "show": "Show value",
+      "hide": "Hide value",
+      "expiresAt": "Expires",
+      "expiresAtHelp": "Optional. Operators are warned 14, 7, and 1 days before.",
+      "done": "Done",
+      "checked": {
+        "refused": "Saved, but the provider refused it: {{message}}",
+        "unavailable": "Saved, but it could not be checked: {{message}}"
+      }
+    },
+    "expiryModal": {
+      "title": "Expiry of {{label}}",
+      "help": "Operators are warned 14, 7, and 1 days before.",
+      "remove": "Remove expiry"
+    },
+    "clearModal": {
+      "title": "Clear {{label}}?",
+      "body": "{{name}} stops working in every process at once.",
+      "irreversible": "This can't be undone.",
+      "confirm": "Clear",
+      "confirmIn": "Clear ({{seconds}})"
+    }
   }
 }

@@ -57,6 +57,8 @@ export default defineConfig({
       '/readyz': 'http://127.0.0.1:3000',
       // The realtime event stream: a long-lived GET like any other request.
       '/realtime': 'http://127.0.0.1:3000',
+      // The deployment's credentials, for operators, and the public settings.
+      '/platform': 'http://127.0.0.1:3000',
     },
   },
 })
