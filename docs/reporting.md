@@ -102,7 +102,7 @@ None of these facts is part of a fingerprint, so carrying more of them moved no 
 `Reporter::with_fact(label, value)` adds a fact to every report filed through the reporter, for what is true of the whole process rather than of one fault: the build it runs, the revision it was deployed as. A report the framework builds itself (an `ERROR` line, a panic, an unexplained `500`) has no other way to carry them.
 
 - **Held by the reporter, not the handle.** Every clone carries them, the ones already handed to `ErrorLayer` and the panic hook included, so capture is installed first and the build stamped once it is read.
-- **One per label.** A second fact under a label replaces the first.
+- **One per label.** A second fact under a label replaces the first, and a report that states a fact under the same label itself keeps its own: a browser's report naming its bundle's `Build` is not overwritten by the server's.
 - **Always kept.** They come last and a full report's own last facts give way to them. At most `MAX_REPORTER_FACTS` (five) per reporter, so a report keeps fifteen rows of its own; past that a new label is dropped with a warning.
 - **Masked** like every other value.
 - **Only through a reporter.** A report recorded straight through `record`, as a browser's usually is, carries only the facts it was built with.
@@ -133,7 +133,7 @@ A filing that opens an issue (a new fault, or one back after its issue was close
 
 Every text a report holds passes through `reporting::redact` as it is built: credential headers, bearer and basic credentials, secret-named fields in a query or JSON, credentials in a URL, vendor key shapes (`ghp_`, `github_pat_`, `sk-ant-`, `sk-`, `AIza`, `xox`, `AKIA`), JSON web tokens, PEM private keys, and every email address. Issue bodies render every value as a code span or a fenced block that cannot be escaped, so nothing a failure said renders as markdown or mentions anybody.
 
-A request's query is decoded before it is masked, because a query spells an address's `@` as `%40`, and then read as the pairs it is: a value under a secret's name is masked whole, since decoding turns `+` into a space and a text rule stops at one. What is left is kept, an OAuth callback's `code` and `state` included: the code is spent by the exchange and is useless without the client's verifier, and adding `code` to the text rules would move the fingerprint of every fault whose message names one.
+A request's query is decoded before it is masked, because a query spells an address's `@` as `%40`, and then read as the pairs it is. A credential's value is masked whole, since decoding turns `+` into a space and a text rule stops at one. A parameter carries a credential when its name, or any part of it split on `_`, `-` and `.`, is a secret's name (`reset_token`, which the text rule's word boundary misses), or is `code` (an OAuth callback's code, a device's `user_code`). The query pass can be stricter than the text rules because a query is never hashed: masking `code` in the text rules would move the fingerprint of every fault whose message names one. An OAuth `state` is kept, being a nonce spent by the time anything fails; a `country_code` reads `[redacted]`, which is the price of the rule.
 
 ## GitHub
 

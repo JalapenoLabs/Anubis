@@ -399,11 +399,19 @@ impl Report {
     ///
     /// The report's own last facts give way when it is full, because a
     /// reporter's are what every report from it must carry (the build it ran),
-    /// and what gives way is the tail an event's fields fill.
+    /// and what gives way is the tail an event's fields fill. Room is made for
+    /// all of them first, so a label the report states itself is still there
+    /// afterwards: **the report's own fact wins**, because a report that names
+    /// a build knows which build it means, as a browser's report names its
+    /// bundle's rather than the server's.
     fn stamped(mut self, reporter_facts: &[Fact]) -> Self {
         self.facts
             .truncate(MAX_FACTS.saturating_sub(reporter_facts.len()));
-        self.facts.extend_from_slice(reporter_facts);
+        for fact in reporter_facts {
+            if !self.facts.iter().any(|own| own.label == fact.label) {
+                self.facts.push(fact.clone());
+            }
+        }
         self
     }
 }
@@ -491,7 +499,8 @@ impl Reporter {
     /// clone carries them, including the clones already handed to
     /// [`ErrorLayer`] and [`install_panic_hook`]. Capture can be installed first
     /// thing, as it should be, and the build stamped once it has been read. A
-    /// second fact under the same label replaces the first.
+    /// second fact under the same label replaces the first, and a report that
+    /// states a fact under the same label itself keeps its own.
     ///
     /// A reporter's facts come after a report's own and are always kept: when
     /// a report is full, its own last facts give way. At most
@@ -505,7 +514,9 @@ impl Reporter {
             value: clip(&redact(value.as_ref()), FACT_LIMIT),
         };
 
-        {
+        // Decided under the lock and told after it, because a subscriber that
+        // reports what it logs would take the same lock to stamp the report.
+        let refused = {
             let mut facts = self
                 .inner
                 .facts
@@ -513,18 +524,23 @@ impl Reporter {
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(held) = facts.iter_mut().find(|held| held.label == fact.label) {
                 held.value = fact.value;
+                None
             } else if facts.len() < MAX_REPORTER_FACTS {
                 facts.push(fact);
+                None
             } else {
-                tracing::warn!(
-                    reporting.fact = %fact.label,
-                    reporting.limit = MAX_REPORTER_FACTS,
-                    "a reporter holds at most {{reporting.limit}} facts, so \
-                     {{reporting.fact}} was not added",
-                );
+                Some(fact.label)
             }
-        }
+        };
 
+        if let Some(label) = refused {
+            tracing::warn!(
+                reporting.fact = %label,
+                reporting.limit = MAX_REPORTER_FACTS,
+                "a reporter holds at most {{reporting.limit}} facts, so {{reporting.fact}} \
+                 was not added",
+            );
+        }
         self
     }
 
@@ -740,6 +756,27 @@ mod tests {
             facts[MAX_FACTS - 2],
             ("Field 18", "value"),
             "the report's own last fact gave way, not its first",
+        );
+    }
+
+    #[test]
+    fn a_report_that_states_a_fact_itself_keeps_its_own() {
+        let (reporter, mut inbox) = Reporter::new(Source::Server);
+        let reporter = reporter
+            .with_fact("Build", "8fefac2")
+            .with_fact("Revision", "benchmark-00042");
+
+        // A browser's report names its bundle's build, which is not the
+        // server's.
+        reporter.report(
+            Report::new(Source::Browser, "browser.uncaught", "boom").fact("Build", "abc1234"),
+        );
+
+        let report = inbox.receiver.try_recv().expect("the report is queued");
+        assert_eq!(
+            labelled(report.facts()),
+            [("Build", "abc1234"), ("Revision", "benchmark-00042")],
+            "one row per label, the report's own first",
         );
     }
 

@@ -914,7 +914,7 @@ async fn a_fault_names_who_it_happened_to_and_a_connected_clients_is_filed_apart
         ("Path", "/things/42"),
         (
             "Query",
-            "email=[redacted email]&token=[redacted]&code=spent",
+            "email=[redacted email]&token=[redacted]&code=[redacted]",
         ),
         ("Account", account.as_str()),
         ("Build", "8fefac2"),

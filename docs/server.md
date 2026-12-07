@@ -51,7 +51,7 @@ One `INFO` event per completed request, `WARN` for a `5xx`, carrying the status 
 | `http.request.method` | The method |
 | `http.route` | The route the router matched, such as `/things/{thing_id}`; absent when no route matched |
 | `url.path` | The path as asked for |
-| `url.query` | The query, decoded and then masked as an [error report](reporting.md#redaction) masks text, so `email=a%40b.com` reads `email=[redacted email]` |
+| `url.query` | The query, decoded and then masked: a credential's value by its parameter's name, and every shape an [error report](reporting.md#redaction) masks, so `email=a%40b.com&reset_token=abc` reads `email=[redacted email]&reset_token=[redacted]` |
 | `request.id` | The request id |
 | `enduser.id` | The account's id, recorded once a session or a connected client's token resolves it; never its address. A route that resolves an account another way records it under `server::ENDUSER_ID_FIELD` |
 | `reporting.source` | The source a request's faults are filed under, recorded by [`reporting::report_as`](reporting.md#sources) |

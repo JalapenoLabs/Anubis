@@ -690,7 +690,10 @@ mod tests {
             ("Method", "GET"),
             ("Route", "/things/{thing_id}"),
             ("Path", "/things/42"),
-            ("Query", "email=[redacted email]&token=[redacted]&code=y"),
+            (
+                "Query",
+                "email=[redacted email]&token=[redacted]&code=[redacted]",
+            ),
         ] {
             assert!(facts.contains(&expected), "{expected:?} in {facts:?}");
         }
