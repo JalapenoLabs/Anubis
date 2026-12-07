@@ -29,16 +29,21 @@ export function Breadcrumbs(props: Props) {
     <ol className='level-left gap-2 text-sm opacity-70'>
       {
         props.items.map((item, index) => (
-          <li key={item.label} className='level-left gap-2'>
+          // A crumb is its position in the trail. Labels repeat: a nested show
+          // page opens with its parent and its own record both still loading,
+          // and two crumbs keyed by the same placeholder leave one behind.
+          // The crumb never wraps inside, so its separator moves with it; a
+          // name wider than the screen is cut short rather than pushing past.
+          <li key={index} className='flex min-w-0 max-w-full items-center gap-2'>
             { index > 0
               ? <span aria-hidden='true'>/</span>
               : null
             }
             { item.to
-              ? <Link to={item.to} className='text-primary'>{
+              ? <Link to={item.to} title={item.label} className='truncate text-primary'>{
                   item.label
                 }</Link>
-              : <span>{
+              : <span title={item.label} className='truncate'>{
                   item.label
                 }</span>
             }

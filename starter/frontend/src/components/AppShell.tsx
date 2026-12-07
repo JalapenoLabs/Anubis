@@ -67,6 +67,16 @@ type NavLink = {
 }
 
 /**
+ * The widest a navbar menu may grow: the screen, less a gutter.
+ *
+ * A menu sizes itself to its longest entry, and an organization name or the
+ * signed-in address can be longer than a phone is wide. Past the screen's
+ * edge the browser widens the whole page to fit the menu, so the menu is
+ * capped here, and HeroUI cuts an entry that no longer fits short.
+ */
+const MENU_WIDTH = 'max-w-[calc(100vw-2rem)]'
+
+/**
  * The switcher's non-team entries.
  *
  * Every other key in the menu is a team id, so these are namespaced to keep the
@@ -206,7 +216,7 @@ export function AppShell(props: Props) {
         <Link to={UrlTree.root} className='text-lg font-bold'>{
             t('app.title')
           }</Link>
-        <Dropdown placement='bottom-start'>
+        <Dropdown placement='bottom-start' classNames={{ content: MENU_WIDTH }}>
           <DropdownTrigger>
             <Button size='sm' variant='flat' className='max-w-36'>
               <span className='truncate'>{
@@ -294,7 +304,7 @@ export function AppShell(props: Props) {
           />
         </NavbarItem>
         <NavbarItem>
-          <Dropdown placement='bottom-end'>
+          <Dropdown placement='bottom-end' classNames={{ content: MENU_WIDTH }}>
             <DropdownTrigger>
               <Avatar
                 as='button'
