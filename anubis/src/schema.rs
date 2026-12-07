@@ -807,6 +807,54 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    /// A Slack or Discord channel the deployment posts operator events to.
+    /// The address is a credential, sealed in `credentials` as
+    /// `STAFF_CHANNEL_<id>`; this row keeps the form it is shown in. See
+    /// `anubis::staff_channels`.
+    staff_channels (id) {
+        id -> Uuid,
+        name -> Text,
+        kind -> Text,
+        shown_address -> Text,
+        event_types -> Array<Text>,
+        active -> Bool,
+        pause_reason -> Nullable<Text>,
+        next_send_at -> Nullable<Timestamptz>,
+        run_id -> Nullable<Uuid>,
+        run_due_at -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// One event's delivery to one staff channel, and how it went.
+    staff_channel_deliveries (id) {
+        id -> Uuid,
+        staff_channel_id -> Uuid,
+        event_type -> Text,
+        payload -> Jsonb,
+        status -> Text,
+        attempts -> Int4,
+        response_status -> Nullable<Int4>,
+        last_error -> Nullable<Text>,
+        sent_at -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// Every version of the application that has gone live, once each.
+    releases (version) {
+        version -> Text,
+        went_live_at -> Timestamptz,
+    }
+}
+
+diesel::joinable!(staff_channel_deliveries -> staff_channels (staff_channel_id));
+
 diesel::joinable!(credentials -> users (value_set_by));
 diesel::joinable!(mcp_tasks -> oauth_grants (grant_id));
 diesel::joinable!(oauth_authorization_requests -> oauth_clients (client_id));
@@ -820,6 +868,9 @@ diesel::joinable!(oauth_refresh_tokens -> oauth_grants (grant_id));
 diesel::joinable!(oauth_access_tokens -> oauth_grants (grant_id));
 diesel::allow_tables_to_appear_in_same_query!(
     credentials,
+    staff_channels,
+    staff_channel_deliveries,
+    releases,
     oauth_clients,
     oauth_authorization_requests,
     oauth_grants,

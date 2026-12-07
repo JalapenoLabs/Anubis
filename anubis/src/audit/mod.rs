@@ -229,6 +229,18 @@ pub const CREDENTIAL_REPLACED: &str = "credential.replaced";
 pub const CREDENTIAL_EXPIRY_CHANGED: &str = "credential.expiry_changed";
 /// A credential's value was cleared.
 pub const CREDENTIAL_CLEARED: &str = "credential.cleared";
+/// An operator added a staff channel; the subject is `Platform::StaffChannel`,
+/// labelled with its name, at the platform tier. See [`crate::staff_channels`].
+pub const STAFF_CHANNEL_CREATED: &str = "staff_channel.created";
+/// An operator renamed a staff channel, changed its events or its address, or
+/// paused or resumed it. The address appears only as it is shown, its token
+/// hidden.
+pub const STAFF_CHANNEL_UPDATED: &str = "staff_channel.updated";
+/// An operator removed a staff channel, its delivery log with it.
+pub const STAFF_CHANNEL_DESTROYED: &str = "staff_channel.destroyed";
+/// The framework paused a staff channel whose service refused its address or
+/// which kept failing, attributed to the system; the change set is `active`.
+pub const STAFF_CHANNEL_PAUSED: &str = "staff_channel.paused";
 /// A device code was presented again after it was exchanged, so its grant was
 /// revoked.
 ///

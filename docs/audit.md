@@ -112,6 +112,10 @@ The framework's own surfaces record a dotted verb, and every one is a constant i
 | `CREDENTIAL_REPLACED` | `credential.replaced` | A credential's value is replaced. Never with the value: the only field a credential's change set names is `expires_at` |
 | `CREDENTIAL_EXPIRY_CHANGED` | `credential.expiry_changed` | Only a credential's expiry moves; the change set is `expires_at` |
 | `CREDENTIAL_CLEARED` | `credential.cleared` | A credential's value is cleared |
+| `STAFF_CHANNEL_CREATED` | `staff_channel.created` | An operator adds a staff channel; the subject is `Platform::StaffChannel`, labelled with its name, at neither a team nor an organization. See [staff-channels.md](staff-channels.md#the-operator-surface) |
+| `STAFF_CHANNEL_UPDATED` | `staff_channel.updated` | An operator renames a staff channel, changes its events or its address, or pauses or resumes it; the change set names what moved, the address only as shown, its token hidden |
+| `STAFF_CHANNEL_DESTROYED` | `staff_channel.destroyed` | An operator removes a staff channel, its delivery log with it |
+| `STAFF_CHANNEL_PAUSED` | `staff_channel.paused` | The framework pauses a staff channel whose service refused its address or which kept failing, attributed to the system; the change set is `active` |
 
 The dot is what tells the two vocabularies apart at a glance, and it is why a scaffolded model's `created` can never collide with a framework verb.
 

@@ -214,34 +214,46 @@ impl Events {
             );
         }
 
-        let declared = self.get(event_type);
-        if let Some(renderer) = declared.and_then(|declared| declared.renderer.as_ref()) {
-            return renderer(payload);
-        }
-
-        let title =
-            declared.map_or_else(|| readable(event_type), |declared| declared.label.clone());
-        let mut message = ChatMessage::new(title);
-
-        match payload {
-            JsonValue::Object(entries) => {
-                let scalars = entries
-                    .iter()
-                    .filter_map(|(name, value)| scalar_text(value).map(|text| (name, text)))
-                    .take(MAX_FIELDS);
-                for (name, text) in scalars {
-                    message = message.field(name.as_str(), text);
-                }
-            }
-            other => {
-                if let Some(text) = scalar_text(other) {
-                    message = message.body(text);
-                }
-            }
-        }
-
-        message
+        render_declared(self.get(event_type), event_type, payload)
     }
+}
+
+/// The message for one event of `event_type`, declared as `declared` or not at all.
+///
+/// A declared renderer wins. Otherwise the title is the declaration's label,
+/// or the event's name made readable, and the payload's top-level text,
+/// numbers, and booleans become fields. Shared with the staff channels, whose
+/// events are declared with the same [`EventType`].
+pub(crate) fn render_declared(
+    declared: Option<&EventType>,
+    event_type: &str,
+    payload: &JsonValue,
+) -> ChatMessage {
+    if let Some(renderer) = declared.and_then(|declared| declared.renderer.as_ref()) {
+        return renderer(payload);
+    }
+
+    let title = declared.map_or_else(|| readable(event_type), |declared| declared.label.clone());
+    let mut message = ChatMessage::new(title);
+
+    match payload {
+        JsonValue::Object(entries) => {
+            let scalars = entries
+                .iter()
+                .filter_map(|(name, value)| scalar_text(value).map(|text| (name, text)))
+                .take(MAX_FIELDS);
+            for (name, text) in scalars {
+                message = message.field(name.as_str(), text);
+            }
+        }
+        other => {
+            if let Some(text) = scalar_text(other) {
+                message = message.body(text);
+            }
+        }
+    }
+
+    message
 }
 
 /// A JSON value shown as text, or `None` for nulls, arrays, and objects.
@@ -281,7 +293,7 @@ pub(super) fn is_snake_segment(segment: &str) -> bool {
 }
 
 /// Returns `true` when `event_type` may be declared: `<subject>.<event>`.
-fn is_declarable(event_type: &str) -> bool {
+pub(crate) fn is_declarable(event_type: &str) -> bool {
     event_type
         .split_once('.')
         .is_some_and(|(subject, event)| is_snake_segment(subject) && is_snake_segment(event))

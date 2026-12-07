@@ -8,7 +8,12 @@ import type { ReactNode } from 'react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router'
-import { PLATFORM_CREDENTIAL_SUBJECT, useAnubisApi, useCurrentUser } from '@jalapenolabs/anubis'
+import {
+  PLATFORM_CREDENTIAL_SUBJECT,
+  PLATFORM_STAFF_CHANNEL_SUBJECT,
+  useAnubisApi,
+  useCurrentUser,
+} from '@jalapenolabs/anubis'
 import { useTeamContext } from '../context/TeamProvider'
 
 // UI
@@ -75,6 +80,11 @@ export function AppShell(props: Props) {
     props.user.platformRoles,
     'read',
     PLATFORM_CREDENTIAL_SUBJECT,
+  )
+  const operatesStaffChannels = platformRolesAllow(
+    props.user.platformRoles,
+    'read',
+    PLATFORM_STAFF_CHANNEL_SUBJECT,
   )
 
   function onSwitcherAction(key: string | number) {
@@ -282,6 +292,15 @@ export function AppShell(props: Props) {
                     onPress={() => navigate(UrlTree.operatorCredentials)}
                   >{
                       t('credentials.navLink')
+                    }</DropdownItem>
+                : null
+              }
+              { operatesStaffChannels
+                ? <DropdownItem
+                    key='staff-channels'
+                    onPress={() => navigate(UrlTree.operatorStaffChannels)}
+                  >{
+                      t('staffChannels.navLink')
                     }</DropdownItem>
                 : null
               }

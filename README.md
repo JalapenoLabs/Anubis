@@ -135,6 +135,7 @@ feature categories are on the left.
 - [Realtime channels](docs/realtime.md)
 - [Notifications](docs/notifications.md)
 - [Credentials](docs/credentials.md)
+- [Staff channels](docs/staff-channels.md)
 - [Audit log](docs/audit.md)
 - [Billing](docs/billing.md)
 - [Email](docs/email.md)

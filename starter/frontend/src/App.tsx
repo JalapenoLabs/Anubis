@@ -36,6 +36,9 @@ import { ConsentErrorPage } from './pages/oauth/ConsentErrorPage'
 import { ConsentPage } from './pages/oauth/ConsentPage'
 import { DeviceVerificationPage } from './pages/oauth/DeviceVerificationPage'
 import { CredentialsPage } from './pages/operator/CredentialsPage'
+import { NewStaffChannelPage } from './pages/operator/NewStaffChannelPage'
+import { StaffChannelPage } from './pages/operator/StaffChannelPage'
+import { StaffChannelsPage } from './pages/operator/StaffChannelsPage'
 // 🐺 anubis:page-imports
 
 // Misc
@@ -282,6 +285,30 @@ export function App() {
       element={
         <Workspace>
           <CredentialsPage />
+        </Workspace>
+      }
+    />
+    <Route
+      path={UrlTree.operatorStaffChannels}
+      element={
+        <Workspace>
+          <StaffChannelsPage />
+        </Workspace>
+      }
+    />
+    <Route
+      path={UrlTree.operatorStaffChannelNew}
+      element={
+        <Workspace>
+          <NewStaffChannelPage />
+        </Workspace>
+      }
+    />
+    <Route
+      path={UrlTree.operatorStaffChannel}
+      element={
+        <Workspace>
+          <StaffChannelPage />
         </Workspace>
       }
     />

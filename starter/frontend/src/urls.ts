@@ -73,6 +73,14 @@ export const UrlTree = {
    * about a credential link here (`anubis::credentials::DEFAULT_NOTIFICATION_HREF`).
    */
   operatorCredentials: '/operator/credentials',
+  /**
+   * The deployment's staff channels: the Slack and Discord channels its events
+   * are posted to, for its operators. Operators' notices about a paused
+   * channel link here (`anubis::staff_channels::DEFAULT_NOTIFICATION_HREF`).
+   */
+  operatorStaffChannels: '/operator/staff-channels',
+  operatorStaffChannelNew: '/operator/staff-channels/new',
+  operatorStaffChannel: '/operator/staff-channels/:channelId',
   creativeConcepts: '/creative-concepts',
   creativeConcept: '/creative-concepts/:creativeConceptId',
   /**
@@ -230,6 +238,10 @@ export function getOrganizationRoleUrl(organizationId: string, roleId: string): 
   return UrlTree.organizationRole
     .replace(':organizationId', organizationId)
     .replace(':roleId', roleId)
+}
+
+export function getOperatorStaffChannelUrl(channelId: string): string {
+  return UrlTree.operatorStaffChannel.replace(':channelId', channelId)
 }
 
 export function getCreativeConceptUrl(creativeConceptId: string): string {

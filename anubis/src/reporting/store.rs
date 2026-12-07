@@ -326,6 +326,8 @@ pub(super) struct FilingRow {
     pub sample: JsonValue,
     pub state: String,
     pub issue_number: Option<i64>,
+    /// Where the open issue is read, for the staff channels' recurrence news.
+    pub issue_url: Option<String>,
     pub occurrences: i64,
     pub reported_occurrences: i64,
     pub last_seen_at: DateTime<Utc>,

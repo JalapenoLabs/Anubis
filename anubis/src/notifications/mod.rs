@@ -57,10 +57,12 @@ mod ping;
 mod routes;
 
 use diesel::prelude::*;
-use diesel_async::AsyncPgConnection;
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use crate::jobs;
+use crate::roles::{Action, RoleSet};
+use crate::schema::users;
 
 #[doc(inline)]
 pub use model::{NewNotification, Notification};
@@ -101,6 +103,10 @@ pub const CREDENTIAL_EXPIRING: &str = crate::credentials::EXPIRING;
 /// A provider refused a stored credential for the first time since it last
 /// worked, told to operators. See [`crate::credentials`].
 pub const CREDENTIAL_FAILED: &str = crate::credentials::FAILED;
+
+/// A staff channel was paused because its service refused its address or it
+/// kept failing, told to operators. See [`crate::staff_channels`].
+pub const STAFF_CHANNEL_PAUSED: &str = "staff_channel.paused";
 
 /// Writes one notification and asks its recipient's browsers to refetch.
 ///
@@ -176,6 +182,35 @@ pub async fn organization_admins(
     organization_id: Uuid,
 ) -> QueryResult<Vec<Uuid>> {
     crate::tenancy::organization_administrators(connection, organization_id).await
+}
+
+/// The operators whose platform roles allow `action` on `subject`.
+///
+/// The audience for news about the deployment itself, such as a credential
+/// refused or a staff channel paused: platform roles live on the account, so
+/// the candidates are every account holding one, and `roles` decides which of
+/// them may act on the subject. Ordered by id, as [`team_admins`] is.
+///
+/// # Errors
+/// Returns the underlying query error, for the same reason [`notify`] does.
+pub async fn platform_operators(
+    connection: &mut AsyncPgConnection,
+    roles: &RoleSet,
+    action: Action,
+    subject: &str,
+) -> QueryResult<Vec<Uuid>> {
+    let candidates: Vec<(Uuid, Vec<String>)> = users::table
+        .filter(users::platform_roles.ne(Vec::<String>::new()))
+        .order(users::id.asc())
+        .select((users::id, users::platform_roles))
+        .load(connection)
+        .await?;
+
+    Ok(candidates
+        .into_iter()
+        .filter(|(_id, held)| roles.can(held, action, subject))
+        .map(|(id, _held)| id)
+        .collect())
 }
 
 /// The path a team's settings screen is served at.

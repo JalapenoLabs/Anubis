@@ -464,7 +464,7 @@ impl Credentials {
                 let changed = Changed {
                     id,
                     name,
-                    label: &label,
+                    label: label.as_deref(),
                     change,
                     changes: expiry_changes(previous_expiry, expires_at),
                 };
@@ -505,7 +505,7 @@ impl Credentials {
                 let changed = Changed {
                     id: row.id,
                     name,
-                    label: &label,
+                    label: label.as_deref(),
                     change: Change::ExpiryChanged,
                     changes: expiry_changes(row.expires_at, expires_at),
                 };
@@ -554,7 +554,7 @@ impl Credentials {
                 let changed = Changed {
                     id,
                     name,
-                    label: &label,
+                    label: label.as_deref(),
                     change: Change::Cleared,
                     changes: expiry_changes(before.expires_at, None),
                 };
@@ -633,7 +633,7 @@ impl Credentials {
             .transaction::<_, diesel::result::Error, _>(async |transaction| {
                 let about = sweep::About {
                     name,
-                    label: &label,
+                    label: label.as_deref(),
                     value,
                     origin,
                 };
@@ -661,12 +661,15 @@ impl Credentials {
         }
     }
 
-    /// How events and notifications name `name`: its group and label, or the name itself.
-    fn label(&self, name: &str) -> String {
-        self.inner
-            .catalog
-            .get(name)
-            .map_or_else(|| name.to_owned(), sweep::label)
+    /// How events and notifications name `name`: its group and label.
+    ///
+    /// `None` for a name nobody declared. Such a name belongs to the feature
+    /// that keeps it (one staff channel's address), which tells people about
+    /// it in its own words, so the store relays nothing about it and tells no
+    /// operator: their screen does not list it, and a notice naming a raw
+    /// `STAFF_CHANNEL_...` would lead nowhere.
+    fn label(&self, name: &str) -> Option<String> {
+        self.inner.catalog.get(name).map(sweep::label)
     }
 }
 

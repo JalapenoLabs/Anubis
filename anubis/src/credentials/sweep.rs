@@ -20,7 +20,7 @@ use crate::auth::secret_box;
 use crate::jobs::{self, BoxError, Job};
 use crate::notifications::{self, NewNotification};
 use crate::roles::Action;
-use crate::schema::{credentials, jobs as job_rows, users};
+use crate::schema::{credentials, jobs as job_rows};
 
 /// The queue [`CheckCredentials`] runs on.
 ///
@@ -199,7 +199,7 @@ pub(super) async fn seed(
                 let changed = Changed {
                     id,
                     name,
-                    label: &label,
+                    label: Some(&label),
                     change: Change::Set,
                     changes: audit::Changes::new(),
                 };
@@ -273,7 +273,9 @@ async fn seal_declared_secrets(
 pub(super) struct Changed<'a> {
     pub(super) id: Uuid,
     pub(super) name: &'a str,
-    pub(super) label: &'a str,
+    /// How people are told about it; `None` for a name nobody declared, which
+    /// is audited and never relayed.
+    pub(super) label: Option<&'a str>,
     pub(super) change: Change,
     pub(super) changes: audit::Changes,
 }
@@ -297,12 +299,19 @@ pub(super) async fn changed(
         .changes(changed.changes);
     audit::record(connection, context, &event).await?;
 
+    let Some(label) = changed.label else {
+        tracing::debug!(
+            credential.name = changed.name,
+            "{{credential.name}} is not declared, so its change is audited and not relayed",
+        );
+        return Ok(());
+    };
     relay(
         connection,
         backing,
         Event::Changed {
             name: changed.name.to_owned(),
-            label: changed.label.to_owned(),
+            label: label.to_owned(),
             change: changed.change,
             by: context.actor_name().map(str::to_owned),
         },
@@ -339,7 +348,8 @@ pub(super) enum Origin {
 /// What a verdict is about: the credential, and the value the provider saw.
 pub(super) struct About<'a> {
     pub(super) name: &'a str,
-    pub(super) label: &'a str,
+    /// `None` for a name nobody declared; see [`Changed::label`].
+    pub(super) label: Option<&'a str>,
     /// The value that was checked or used, opened.
     pub(super) value: &'a str,
     pub(super) origin: Origin,
@@ -470,7 +480,15 @@ async fn record_refusal(
     if row.refused_at.is_some() {
         return Ok(());
     }
-    let title = format!("{} was refused", about.label);
+    // A name nobody declared is its owner's to tell people about.
+    let Some(label) = about.label else {
+        tracing::debug!(
+            credential.name = about.name,
+            "{{credential.name}} is not declared, so its refusal is recorded and not announced",
+        );
+        return Ok(());
+    };
+    let title = format!("{label} was refused");
     tell_operators(
         connection,
         backing,
@@ -481,7 +499,7 @@ async fn record_refusal(
     .await?;
     let event = Event::Failed {
         name: about.name.to_owned(),
-        label: about.label.to_owned(),
+        label: label.to_owned(),
         refusal: refusal.to_owned(),
     };
     relay(connection, backing, event).await
@@ -504,9 +522,14 @@ async fn warn_about_expiries(
             continue;
         };
 
-        let label = catalog
-            .get(&row.name)
-            .map_or_else(|| row.name.clone(), label);
+        // A name nobody declared is its owner's to warn about.
+        let Some(label) = catalog.get(&row.name).map(label) else {
+            tracing::debug!(
+                credential.name = %row.name,
+                "{{credential.name}} is not declared, so its expiry is not warned about",
+            );
+            continue;
+        };
         let warned = connection
             .transaction::<_, diesel::result::Error, _>(async |transaction| {
                 // Marked under the row's lock, so two passes running at once
@@ -625,16 +648,10 @@ async fn tell_operators(
     title: &str,
     body: Option<&str>,
 ) -> QueryResult<()> {
-    let candidates: Vec<(Uuid, Vec<String>)> = users::table
-        .filter(users::platform_roles.ne(Vec::<String>::new()))
-        .select((users::id, users::platform_roles))
-        .load(connection)
-        .await?;
-
-    let operators = candidates
-        .into_iter()
-        .filter(|(_id, roles)| backing.roles.can(roles, Action::Read, SUBJECT));
-    for (user_id, _roles) in operators {
+    let operators =
+        notifications::platform_operators(connection, &backing.roles, Action::Read, SUBJECT)
+            .await?;
+    for user_id in operators {
         notifications::notify(
             connection,
             NewNotification {

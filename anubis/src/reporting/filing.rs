@@ -31,12 +31,15 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use diesel_async::AsyncConnection;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::issue::{self, Opening, recurrence_comment};
 use super::store::{self, FilingRow, State};
 use crate::db::DbPool;
 use crate::jobs::{BoxError, Job};
+use crate::staff_channels;
 
 /// The queue filing runs on.
 ///
@@ -338,15 +341,38 @@ impl Filer {
             }
         };
 
+        // The issue and its news to the staff channels commit together, so a
+        // filing recorded is a filing announced, once.
         let mut connection = self.pool.get().await?;
-        store::record_filed(
-            &mut connection,
-            fingerprint,
-            filed.number,
-            &filed.url,
-            row.occurrences,
-        )
-        .await?;
+        let announcement = json!({
+            "fingerprint": fingerprint,
+            "title": row.title,
+            "source": row.source().as_str(),
+            "kind": row.kind,
+            "occurrences": row.occurrences,
+            "issue_number": filed.number,
+            "issue_url": filed.url,
+            "recurrence_of": recurrence_of,
+        });
+        connection
+            .transaction::<_, diesel::result::Error, _>(async |transaction| {
+                store::record_filed(
+                    transaction,
+                    fingerprint,
+                    filed.number,
+                    &filed.url,
+                    row.occurrences,
+                )
+                .await?;
+                staff_channels::emit(
+                    transaction,
+                    staff_channels::ERROR_REPORT_FILED,
+                    &announcement,
+                )
+                .await?;
+                Ok(())
+            })
+            .await?;
 
         tracing::info!(
             issue.number = filed.number,
@@ -427,9 +453,32 @@ impl Filer {
             return;
         }
 
+        // The count told and its news to the staff channels commit together,
+        // so the hour's recurrence is announced exactly when it is recorded.
+        let announcement = json!({
+            "fingerprint": fingerprint,
+            "title": row.title,
+            "source": row.source().as_str(),
+            "kind": row.kind,
+            "occurrences": row.occurrences,
+            "occurrences_since": since_reported,
+            "issue_number": number,
+            "issue_url": row.issue_url,
+        });
         let recorded = match self.pool.get().await {
             Ok(mut connection) => {
-                store::record_reported(&mut connection, fingerprint, row.occurrences).await
+                connection
+                    .transaction::<_, diesel::result::Error, _>(async |transaction| {
+                        store::record_reported(transaction, fingerprint, row.occurrences).await?;
+                        staff_channels::emit(
+                            transaction,
+                            staff_channels::ERROR_REPORT_RECURRING,
+                            &announcement,
+                        )
+                        .await?;
+                        Ok(())
+                    })
+                    .await
             }
             Err(error) => {
                 tracing::warn!(

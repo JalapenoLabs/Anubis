@@ -5,6 +5,7 @@ import type { AnubisApiOptions } from './frameworkClient'
 // Misc
 import { frameworkClient } from './frameworkClient'
 import { createPlatformCredentialRoutes } from './routes/platformCredentialRoutes'
+import { createPlatformStaffChannelRoutes } from './routes/platformStaffChannelRoutes'
 
 /**
  * Builds the typed client for the platform tier's operator routes.
@@ -19,6 +20,7 @@ export function createAnubisPlatformApi(options: AnubisApiOptions = {}) {
 
   return {
     ...createPlatformCredentialRoutes(client),
+    ...createPlatformStaffChannelRoutes(client),
   } as const
 }
 

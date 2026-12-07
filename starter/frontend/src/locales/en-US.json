@@ -706,5 +706,83 @@
       "confirm": "Clear",
       "confirmIn": "Clear ({{seconds}})"
     }
+  },
+  "staffChannels": {
+    "navLink": "Staff channels",
+    "title": "Staff channels",
+    "newTitle": "New staff channel",
+    "newAction": "New channel",
+    "createAction": "Add channel",
+    "back": "Back",
+    "noAccess": "You don't have access to the deployment's staff channels.",
+    "loadFailed": "The staff channels could not be loaded.",
+    "noEvents": "No events yet",
+    "saved": "Channel saved.",
+    "nothingChanged": "Nothing has changed yet.",
+    "testQueued": "Test message sent. Its delivery shows in the log.",
+    "paused": "Channel paused.",
+    "resumed": "Channel resumed.",
+    "pausedBecause": "Paused: {{reason}}",
+    "empty": {
+      "title": "No staff channels yet",
+      "body": "Add a Slack or Discord channel and choose the events it hears."
+    },
+    "columns": {
+      "name": "Name",
+      "service": "Service",
+      "events": "Events",
+      "status": "Status"
+    },
+    "status": {
+      "live": "Live",
+      "paused": "Paused"
+    },
+    "kinds": {
+      "slack": "Slack",
+      "discord": "Discord"
+    },
+    "form": {
+      "service": "Service",
+      "name": "Name",
+      "address": "Webhook address",
+      "addressHelp": {
+        "slack": "From the Slack app's Incoming Webhooks page. Stored encrypted, and shown again with its token hidden.",
+        "discord": "From the channel's Integrations settings, under Webhooks. Stored encrypted, and shown again with its token hidden."
+      },
+      "addressReplace": "Paste a new address to replace it; the one shown is kept as it is.",
+      "events": "Events",
+      "eventsHelp": "It hears only what is chosen here."
+    },
+    "actions": {
+      "test": "Send a test message",
+      "pause": "Pause",
+      "resume": "Resume",
+      "delete": "Delete"
+    },
+    "deleteModal": {
+      "title": "Delete {{name}}?",
+      "body": "Its delivery log goes with it, and its address is cleared.",
+      "irreversible": "This can't be undone.",
+      "confirm": "Delete",
+      "confirmIn": "Delete ({{seconds}})"
+    },
+    "log": {
+      "title": "Delivery log",
+      "refresh": "Refresh",
+      "loadFailed": "The delivery log could not be loaded.",
+      "empty": "Nothing has been sent yet.",
+      "message": "Message",
+      "status": "Status",
+      "lastError": "Last error",
+      "when": "When",
+      "statuses": {
+        "pending": "Waiting",
+        "failed": "Retrying",
+        "sent": "Sent",
+        "folded": "In a summary",
+        "dead": "Not sent",
+        "skipped": "Skipped"
+      }
+    }
   }
 }

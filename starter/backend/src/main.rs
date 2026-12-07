@@ -19,10 +19,11 @@ use anubis::config::AppConfig;
 use anubis::credentials::Credentials;
 use anubis::reporting::{self, Reporter, Source};
 use anubis::roles::RoleSet;
+use anubis::staff_channels::StaffChannels;
 use anubis::{db, server, telemetry};
 use anubis_starter::{
     APP_MIGRATIONS, BILLING_YML, ROLES_YML, account_router, api_v1_router, mcp_tools, oauth_scopes,
-    openapi, register_jobs, webhook_options, webhooks_router,
+    openapi, register_jobs, staff_channel_events, webhook_options, webhooks_router,
 };
 use axum::Router;
 use mimalloc::MiMalloc;
@@ -76,10 +77,23 @@ async fn main() {
     // seeds the store the first time it meets that name. To declare the
     // application's own, start from `Catalog::framework()` and pass it to
     // `.catalog(..)`; see docs/credentials.md.
+    //
+    // Every change to one, a near expiry, and a provider's refusal are posted
+    // to the staff channels that subscribe to them, through the relay.
     let credentials = Credentials::builder(pool.clone(), &config, &roles)
+        .relay(anubis::staff_channels::CredentialRelay)
         .start()
         .await
         .expect("failed to open the credentials store");
+
+    // The Slack and Discord channels operators point the deployment's events
+    // at, each choosing its own from none. Their addresses are sealed in the
+    // credentials store; the application's own events are declared in
+    // `staff_channel_events`. See docs/staff-channels.md.
+    let staff_channels = StaffChannels::builder(pool.clone(), &config, &credentials, &roles)
+        .events(staff_channel_events())
+        .build();
+    announce_release(&pool).await;
 
     // SMTP when an operator stores a relay, otherwise the log mailer, which
     // prints emails and their action links to the console.
@@ -194,6 +208,12 @@ async fn main() {
             "/platform",
             anubis::credentials::router(credentials.clone()),
         )
+        // The staff channels, their events, a test message, and each one's
+        // delivery log, for the same operators.
+        .nest(
+            "/platform",
+            anubis::staff_channels::router(staff_channels.clone()),
+        )
         .merge(connected_clients(&pool, &config, &rate_limit))
         // Incoming webhooks from third parties. Unauthenticated on purpose,
         // and mounted outside /account so no guard ever asks a provider for a
@@ -213,6 +233,7 @@ async fn main() {
         channels,
         &webhook_options,
         &credentials,
+        staff_channels,
     );
 
     let (stop_worker, worker_stops) = tokio::sync::oneshot::channel::<()>();
@@ -341,15 +362,41 @@ fn behind_the_spa(app: Router, config: &AppConfig) -> Router {
     app.fallback_service(assets.into_service())
 }
 
+/// Records the version this process was built with, posting `release.live` the first time.
+///
+/// Only the first boot of a version announces it, so instances booting
+/// together, and an old one restarting mid-rollout, post nothing. The starter
+/// announces its crate's version, so a release is news only when that
+/// version moves: bump it with each release, or pass the version file your
+/// release writes (`include_str!`) instead. A version
+/// that cannot be recorded is logged rather than stopping the boot: the
+/// announcement is news, not something the application needs to serve.
+async fn announce_release(pool: &db::DbPool) {
+    let recorded = match pool.get().await {
+        Ok(mut connection) => {
+            anubis::staff_channels::announce_release(&mut connection, env!("CARGO_PKG_VERSION"))
+                .await
+                .map_err(|error| error.to_string())
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(error) = recorded {
+        tracing::error!(
+            error.message = %error,
+            "the release could not be recorded: {{error.message}}",
+        );
+    }
+}
+
 /// Builds the background job worker this process runs.
 ///
 /// Registering a job is the whole of the wiring: it subscribes the worker to
-/// that job's queue and captures whatever the handler needs. Seven jobs are
+/// that job's queue and captures whatever the handler needs. Eight jobs are
 /// the framework's own: outgoing webhook delivery, the notification ping, the
 /// two halves of the Stripe subscription lifecycle, the wallet's
-/// auto-recharge, the daily credentials check, and filing error reports. The
-/// application's are registered by `register_jobs`, which is where a
-/// scaffolded job lands.
+/// auto-recharge, the daily credentials check, filing error reports, and
+/// posting to the staff channels. The application's are registered by
+/// `register_jobs`, which is where a scaffolded job lands.
 fn worker(
     pool: &anubis::db::DbPool,
     plans: PlanSet,
@@ -357,6 +404,7 @@ fn worker(
     channels: anubis::realtime::Channels,
     webhook_options: &anubis::webhooks::Options,
     credentials: &Credentials,
+    staff_channels: StaffChannels,
 ) -> anubis::jobs::Worker {
     let deliverer =
         anubis::webhooks::Deliverer::with_options(pool.clone(), config, webhook_options);
@@ -405,6 +453,12 @@ fn worker(
         .register(move |job: reporting::FileErrorReport| {
             let filer = filer.clone();
             async move { filer.file(job).await }
+        })
+        // An event a staff channel subscribes to becomes a Slack or Discord
+        // message, paced to the service and a burst folded into one summary.
+        .register(move |job: anubis::staff_channels::DeliverStaffChannel| {
+            let staff_channels = staff_channels.clone();
+            async move { staff_channels.deliver(job).await }
         });
 
     register_jobs(pool, worker).build()

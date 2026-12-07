@@ -548,6 +548,47 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
         path: "/platform/public-settings",
         area: "credentials",
     },
+    // The staff channels operators point the deployment's events at.
+    RouteEntry {
+        method: "GET",
+        path: "/platform/staff-channels",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/platform/staff-channels",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/platform/staff-channel-events",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/platform/staff-channels/{channel_id}",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "PATCH",
+        path: "/platform/staff-channels/{channel_id}",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "DELETE",
+        path: "/platform/staff-channels/{channel_id}",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/platform/staff-channels/{channel_id}/test",
+        area: "staff_channels",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/platform/staff-channels/{channel_id}/deliveries",
+        area: "staff_channels",
+    },
     // Developer platform applications.
     RouteEntry {
         method: "GET",
@@ -725,7 +766,19 @@ plans:
                 "/webhooks",
                 crate::billing::webhook_router(pool.clone(), &credentials),
             )
-            .nest("/platform", crate::credentials::router(credentials))
+            .nest("/platform", crate::credentials::router(credentials.clone()))
+            .nest(
+                "/platform",
+                crate::staff_channels::router(
+                    crate::staff_channels::StaffChannels::builder(
+                        pool.clone(),
+                        &config,
+                        &credentials,
+                        &roles,
+                    )
+                    .build(),
+                ),
+            )
             .nest(
                 "/developers",
                 crate::api::management::router(pool.clone(), roles.clone()),

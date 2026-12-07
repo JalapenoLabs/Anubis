@@ -48,6 +48,14 @@ export type {
   PlatformCredentialStatus,
   PlatformCredentialValue,
   PlatformCredentialsOverview,
+  NewStaffChannel,
+  StaffChannel,
+  StaffChannelChanges,
+  StaffChannelDeliveriesPage,
+  StaffChannelDelivery,
+  StaffChannelDeliveryStatus,
+  StaffChannelEvent,
+  StaffChannelKind,
   ProfileUpdate,
   Registration,
   ResourceGrant,
@@ -91,6 +99,10 @@ export type { NotificationBellLabels } from './react/NotificationBell'
 export type { NotificationsResult } from './react/useNotifications'
 export type { OauthProvidersResult } from './react/useOauthProviders'
 export type { PlatformCredentialsResult } from './react/usePlatformCredentials'
+export type {
+  PlatformStaffChannelDeliveriesResult,
+} from './react/usePlatformStaffChannelDeliveries'
+export type { PlatformStaffChannelsResult } from './react/usePlatformStaffChannels'
 export type { RetryCountdown } from './react/useRetryCountdown'
 export type { ResourceGrantsResult } from './react/useResourceGrants'
 export type { ResourceOptionsResult } from './react/useResourceOptions'
@@ -187,6 +199,11 @@ export { useInvitation } from './react/useInvitation'
 export { useMemberships } from './react/useMemberships'
 export { useOauthProviders } from './react/useOauthProviders'
 export { usePlatformCredentials } from './react/usePlatformCredentials'
+export {
+  STAFF_CHANNEL_DELIVERIES_PAGE_SIZE,
+  usePlatformStaffChannelDeliveries,
+} from './react/usePlatformStaffChannelDeliveries'
+export { usePlatformStaffChannels } from './react/usePlatformStaffChannels'
 export { useRetryCountdown } from './react/useRetryCountdown'
 export { useRoles } from './react/useRoles'
 
@@ -199,6 +216,7 @@ export {
   MEMBERSHIP_SUBJECT,
   PERMISSION_ACTIONS,
   PLATFORM_CREDENTIAL_SUBJECT,
+  PLATFORM_STAFF_CHANNEL_SUBJECT,
   RESOURCE_GRANT_SUBJECT,
   ROLE_SUBJECT,
   SUBSCRIPTION_SUBJECT,

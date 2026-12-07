@@ -224,6 +224,33 @@ impl ChatMessage {
         self
     }
 
+    /// The title, as the message was given it, before any escaping.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Passes every piece of text through `transform`: title, body, fields, and link.
+    ///
+    /// For masking what a message may not carry before it leaves, such as the
+    /// redaction every staff channel message passes through. A title the
+    /// transform leaves blank reads as "Notification", a field left blank is
+    /// dropped, and a link the transform changed is checked again as
+    /// [`ChatMessage::link`] checks one, and left out when it no longer passes.
+    pub fn map_text(self, transform: impl Fn(&str) -> String) -> Self {
+        let mut mapped = Self::new(transform(&self.title)).tone(self.tone);
+        if let Some(body) = &self.body {
+            mapped = mapped.body(transform(body));
+        }
+        for field in &self.fields {
+            mapped = mapped.field(transform(&field.name), transform(&field.value));
+        }
+        if let Some(link) = &self.link {
+            mapped = mapped.link(&transform(link.as_str()));
+        }
+        mapped
+    }
+
     /// Renders the body of a Discord webhook call: one embed, no mentions.
     ///
     /// `allowed_mentions` with an empty `parse` list is Discord's documented
