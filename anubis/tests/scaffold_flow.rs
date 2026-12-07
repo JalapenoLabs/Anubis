@@ -491,6 +491,258 @@ fn a_stamped_application_scaffolds_the_same_way() {
     std::fs::remove_dir_all(&scratch).expect("scratch directories are removable");
 }
 
+/// The starter's own pages a full-stack scaffold reads: every model template's
+/// frontend files and the join template's route module. Without them the
+/// starter is an application that keeps a frontend of its own.
+const TEMPLATE_PAGES: [&str; 16] = [
+    "frontend/src/api/routes/creativeConceptRoutes.ts",
+    "frontend/src/components/CreativeConceptForm.tsx",
+    "frontend/src/locales/models/creativeConcepts.en-US.json",
+    "frontend/src/pages/CreativeConceptPage.tsx",
+    "frontend/src/pages/CreativeConceptsPage.tsx",
+    "frontend/src/api/routes/tangibleThingRoutes.ts",
+    "frontend/src/components/TangibleThingForm.tsx",
+    "frontend/src/components/TangibleThingsSection.tsx",
+    "frontend/src/locales/models/tangibleThings.en-US.json",
+    "frontend/src/pages/TangibleThingPage.tsx",
+    "frontend/src/api/routes/granularDetailRoutes.ts",
+    "frontend/src/components/GranularDetailForm.tsx",
+    "frontend/src/components/GranularDetailsSection.tsx",
+    "frontend/src/locales/models/granularDetails.en-US.json",
+    "frontend/src/pages/GranularDetailPage.tsx",
+    "frontend/src/api/routes/incidentalLinkageRoutes.ts",
+];
+
+/// The files a full-stack scaffold wires a model's pages into.
+const SHARED_FRONTEND: [&str; 4] = [
+    "frontend/src/i18n.ts",
+    "frontend/src/urls.ts",
+    "frontend/src/App.tsx",
+    "frontend/src/components/AppShell.tsx",
+];
+
+/// An application that keeps its own frontend scaffolds the backend alone: a
+/// model, a nested model, a field, a join, and the association reading through
+/// it, none of which reads or writes a page, and each of which names the
+/// frontend files it left out.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one backend-only domain inspected command by command"
+)]
+fn a_backend_only_scaffold_needs_no_template_pages() {
+    let app = copy_starter("backend-only");
+    for page in TEMPLATE_PAGES {
+        std::fs::remove_file(app.join(page)).expect("the template pages are removable");
+    }
+    let shared_before = SHARED_FRONTEND.map(|relative| read(&app.join(relative)));
+
+    // Without the flag, the run stops at the first page it would stamp from,
+    // writes nothing, and says what to pass instead.
+    let refused = scaffold(&app, &["Invoice", "Team"]);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("creativeConceptRoutes.ts is missing")
+            && stderr(&refused).contains("--backend-only"),
+        "a missing template page must point at the flag: {}",
+        stderr(&refused),
+    );
+    assert!(!app.join("backend/src/invoices").exists());
+
+    let model = scaffold(
+        &app,
+        &[
+            "Invoice",
+            "Team",
+            "name:text_field",
+            "amount:number_field",
+            "--backend-only",
+        ],
+    );
+    assert!(
+        model.status.success(),
+        "a backend-only model failed: {}",
+        stderr(&model),
+    );
+    for relative in [
+        "backend/src/invoices/mod.rs",
+        "backend/src/invoices/model.rs",
+        "backend/src/invoices/routes.rs",
+        "backend/tests/invoices_flow.rs",
+    ] {
+        assert!(app.join(relative).is_file(), "{relative} must be written");
+    }
+    migration(&app, "_create_invoices");
+    let invoice_model = read(&app.join("backend/src/invoices/model.rs"));
+    assert!(
+        invoice_model.contains("pub amount: Option<i32>,"),
+        "the run's own fields reach the backend: {invoice_model}",
+    );
+    for token in TEMPLATE_TOKENS {
+        assert!(
+            !invoice_model.contains(token),
+            "`{token}` survived the transform"
+        );
+    }
+    assert!(read(&app.join("backend/src/lib.rs")).contains("invoices::router("));
+    assert!(read(&app.join("config/roles.yml")).contains("Invoice:"));
+    // The roles module is compiled from roles.yml, not stamped from a page, so
+    // it stays in step whenever the application has one.
+    assert!(read(&app.join("frontend/src/roles.generated.ts")).contains("Invoice"));
+
+    let printed = stdout(&model);
+    for left_out in [
+        "left out (--backend-only)",
+        "frontend/src/api/routes/invoiceRoutes.ts",
+        "frontend/src/pages/InvoicesPage.tsx",
+        "frontend/src/components/AppShell.tsx",
+    ] {
+        assert!(
+            printed.contains(left_out),
+            "`{left_out}` unreported:\n{printed}"
+        );
+    }
+    for unwritten in [
+        "frontend/src/api/routes/invoiceRoutes.ts",
+        "frontend/src/components/InvoiceForm.tsx",
+        "frontend/src/locales/models/invoices.en-US.json",
+        "frontend/src/pages/InvoicePage.tsx",
+        "frontend/src/pages/InvoicesPage.tsx",
+    ] {
+        assert!(
+            !app.join(unwritten).exists(),
+            "{unwritten} must not be written"
+        );
+    }
+
+    // A nested model attaches to no page, so its parent never needed one.
+    let nested = scaffold(
+        &app,
+        &[
+            "InvoiceLine",
+            "Invoice,Team",
+            "name:text_field",
+            "--backend-only",
+        ],
+    );
+    assert!(
+        nested.status.success(),
+        "a backend-only nested model failed: {}",
+        stderr(&nested),
+    );
+    assert!(app.join("backend/src/invoice_lines/model.rs").is_file());
+    assert!(stdout(&nested).contains("frontend/src/pages/InvoicePage.tsx"));
+
+    let field = scaffold_field(&app, &["Invoice", "paid:boolean", "--backend-only"]);
+    assert!(
+        field.status.success(),
+        "a backend-only field failed: {}",
+        stderr(&field),
+    );
+    assert!(read(&app.join("backend/src/invoices/model.rs")).contains("pub paid: bool,"));
+    assert!(read(&app.join("backend/tests/invoices_flow.rs")).contains("\"paid\""));
+    let printed = stdout(&field);
+    assert!(
+        printed.contains("frontend/src/components/InvoiceForm.tsx")
+            && printed.contains("frontend/src/locales/models/invoices.en-US.json"),
+        "the field's frontend half must be named as left out:\n{printed}",
+    );
+    assert!(
+        !printed.contains("not found, so not updated"),
+        "a page left out on purpose is not a missing one:\n{printed}",
+    );
+
+    let label = scaffold(
+        &app,
+        &["Label", "Team", "name:text_field", "--backend-only"],
+    );
+    assert!(label.status.success(), "{}", stderr(&label));
+    let join = scaffold_join(
+        &app,
+        &[
+            "InvoiceLabel",
+            "invoice_id{class_name=Invoice}",
+            "label_id{class_name=Label}",
+            "--backend-only",
+        ],
+    );
+    assert!(
+        join.status.success(),
+        "a backend-only join failed: {}",
+        stderr(&join),
+    );
+    assert!(app.join("backend/src/invoice_labels/model.rs").is_file());
+    assert!(
+        !app.join("frontend/src/api/routes/invoiceLabelRoutes.ts")
+            .exists()
+    );
+    let printed = stdout(&join);
+    assert!(
+        printed.contains("frontend/src/api/routes/invoiceLabelRoutes.ts")
+            && printed.contains(
+                "anubis scaffold field --backend-only Invoice label_ids:super_select{class_name=Label}"
+            ),
+        "the join names what it left out and the field to run next:\n{printed}",
+    );
+
+    let association = scaffold_field(
+        &app,
+        &[
+            "Invoice",
+            "label_ids:super_select{class_name=Label}",
+            "--backend-only",
+        ],
+    );
+    assert!(
+        association.status.success(),
+        "a backend-only association failed: {}",
+        stderr(&association),
+    );
+    assert!(
+        read(&app.join("backend/src/invoices/routes.rs")).contains("label_ids: Option<Vec<Uuid>>,")
+    );
+
+    // No run touched a page the application keeps for itself.
+    for (relative, before) in SHARED_FRONTEND.iter().zip(&shared_before) {
+        assert_eq!(
+            &read(&app.join(relative)),
+            before,
+            "{relative} must be untouched"
+        );
+    }
+
+    std::fs::remove_dir_all(&app).expect("scratch directories are removable");
+}
+
+/// An application that serves no frontend at all is still an application to a
+/// backend-only scaffold, and the roles module it does not have is named
+/// rather than written.
+#[test]
+fn an_application_without_a_frontend_scaffolds_its_backend() {
+    let app = copy_starter("no-frontend");
+    std::fs::remove_dir_all(app.join("frontend")).expect("the frontend is removable");
+
+    let model = scaffold(&app, &["Invoice", "Team", "--backend-only"]);
+    assert!(
+        model.status.success(),
+        "a backend-only model in an app with no frontend failed: {}",
+        stderr(&model),
+    );
+    assert!(app.join("backend/src/invoices/model.rs").is_file());
+    assert!(
+        stdout(&model).contains("frontend/src/roles.generated.ts"),
+        "the roles module it could not regenerate must be named: {}",
+        stdout(&model),
+    );
+    assert!(!app.join("frontend").exists(), "nothing creates a frontend");
+
+    let field = scaffold_field(&app, &["Invoice", "due_date:date_field", "--backend-only"]);
+    assert!(field.status.success(), "{}", stderr(&field));
+    assert!(read(&app.join("backend/src/invoices/model.rs")).contains("pub due_date:"));
+
+    std::fs::remove_dir_all(&app).expect("scratch directories are removable");
+}
+
 #[test]
 fn arguments_and_locations_are_rejected_with_a_reason() {
     let app = copy_starter("rejections");
@@ -1412,4 +1664,8 @@ fn read(path: &Path) -> String {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
