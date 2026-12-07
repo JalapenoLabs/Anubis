@@ -2,7 +2,7 @@
 
 // Core
 import { useState } from 'react'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 // User interface
 import { LegalAgreementSwitch } from './LegalAgreementSwitch'
@@ -29,6 +29,10 @@ function Form() {
 }
 
 describe('LegalAgreementSwitch', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
   it('should name every document that requires acceptance, and only those', () => {
     render(<Harness api={fakeApi()}><Form /></Harness>)
 
@@ -47,6 +51,7 @@ describe('LegalAgreementSwitch', () => {
   })
 
   it('should open a document in a new tab without agreeing to anything', async () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
     render(<Harness api={fakeApi()}><Form /></Harness>)
 
     const terms = screen.getByRole('link', { name: 'Terms and Conditions' })
@@ -56,5 +61,6 @@ describe('LegalAgreementSwitch', () => {
     await userEvent.click(terms)
 
     expect(screen.getByTestId('state').textContent).toBe('false')
+    expect(open).toHaveBeenCalledWith('/legal/terms-and-conditions', '_blank', 'noopener,noreferrer')
   })
 })

@@ -50,7 +50,6 @@ pub const LEGAL_VERSION_OUTDATED: &str = "legal_version_outdated";
 ///     .layer(anubis::guard::layer(pool.clone(), roles))
 ///     .layer(anubis::legal::layer(documents.clone()));
 /// ```
-#[must_use]
 pub fn layer(documents: DocumentSet) -> Extension<Arc<DocumentSet>> {
     Extension(Arc::new(documents))
 }

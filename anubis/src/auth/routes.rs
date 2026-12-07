@@ -285,21 +285,18 @@ async fn register(
 ) -> Result<impl IntoResponse, ApiError> {
     // Checked before the password is hashed, so a sign-up the legal rules
     // refuse costs nothing; see `docs/legal.md`.
-    let acceptances = match catalog.as_deref() {
-        Some(documents) => {
-            let accepted = crate::legal::validate(documents, &body.legal_acceptances)?;
-            crate::legal::require_every_document(documents, &accepted)?;
-            accepted
+    let acceptances = if let Some(documents) = catalog.as_deref() {
+        let accepted = crate::legal::validate(documents, &body.legal_acceptances)?;
+        crate::legal::require_every_document(documents, &accepted)?;
+        accepted
+    } else {
+        if !body.legal_acceptances.is_empty() {
+            tracing::debug!(
+                "ignored legal acceptances on a registration: the application publishes \
+                 no legal documents",
+            );
         }
-        None => {
-            if !body.legal_acceptances.is_empty() {
-                tracing::debug!(
-                    "ignored legal acceptances on a registration: the application publishes \
-                     no legal documents",
-                );
-            }
-            Vec::new()
-        }
+        Vec::new()
     };
 
     let time_zone = registration_preference(body.time_zone, "time zone");

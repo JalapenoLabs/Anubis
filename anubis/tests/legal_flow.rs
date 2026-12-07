@@ -454,6 +454,10 @@ async fn an_account_created_without_a_sign_up_form_meets_the_gate_first() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear narrative: the refusals, the decisions, then the rows they left"
+)]
 async fn a_cookie_decision_is_tied_to_the_account_as_it_was_made() {
     let Some(database) = TestDatabase::create("legal_flow_cookies").await else {
         return;

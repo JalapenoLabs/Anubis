@@ -42,18 +42,28 @@ export function LegalAgreementSwitch(props: Props) {
   const hrefFor = props.hrefFor ?? defaultLegalHref
   const required = props.documents.filter((document) => document.requiresAcceptance)
 
-  const links = required.map((document) => <a
-    key={document.key}
-    href={hrefFor(document)}
-    target='_blank'
-    rel='noopener noreferrer'
-    className='font-medium text-primary underline'
-    // A link inside the label must open its document, never toggle the switch.
-    onClick={(event) => event.stopPropagation()}
-    onPointerDown={(event) => event.stopPropagation()}
-  >{
-      document.title
-    }</a>)
+  const links = required.map((document) => {
+    const href = hrefFor(document)
+
+    return <a
+      key={document.key}
+      href={href}
+      target='_blank'
+      rel='noopener noreferrer'
+      className='font-medium text-primary underline'
+      onClick={(event) => {
+        // A click inside a label is also a press of its control, and reading
+        // the terms must never agree to them. Cancelling the click cancels the
+        // label's half; the document then opens in a new tab by hand.
+        event.preventDefault()
+        event.stopPropagation()
+        window.open(href, '_blank', 'noopener,noreferrer')
+      }}
+      onPointerDown={(event) => event.stopPropagation()}
+    >{
+        document.title
+      }</a>
+  })
 
   const renderLabel = props.renderLabel ?? englishAgreement
 
