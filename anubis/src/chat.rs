@@ -394,7 +394,7 @@ mod tests {
             // Each piece of syntax arrives escaped, which Discord shows as the
             // characters themselves and never acts on.
             let text = text.expect("every piece is rendered");
-            assert!(text.contains(r"\<@123>"), "a mention survived: {text}");
+            assert!(text.contains(r"\<@123\>"), "a mention survived: {text}");
             assert!(
                 text.contains(r"\[free\]\(https\://"),
                 "a masked link survived: {text}"
