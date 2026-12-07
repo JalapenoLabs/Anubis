@@ -30,7 +30,7 @@ use anubis::scaffold::{
     table_block,
 };
 
-use super::{app_root, display, fail, format_rust_files, read};
+use super::{app_root, backend_root, display, fail, format_rust_files, read};
 
 /// The grants a scaffolded model receives, one per role-suffixed anchor.
 ///
@@ -40,19 +40,74 @@ const ROLE_GRANTS: [(&str, &str); 2] = [
     (anchor::ROLES_EDITOR, "manage"),
 ];
 
+/// The frontend module `scaffold model` keeps in step with `config/roles.yml`.
+const ROLES_CLIENT: &str = "frontend/src/roles.generated.ts";
+
+/// Which halves of a slice one `model`, `field`, or `join` run writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slice {
+    /// The backend and the frontend, stamped from the starter's pages.
+    FullStack,
+    /// The backend alone (`--backend-only`), for an application that keeps a
+    /// frontend of its own, or has none, and so carries none of the template
+    /// pages a full-stack run reads.
+    BackendOnly,
+}
+
+impl Slice {
+    /// The slice the command line asked for.
+    pub(crate) fn from_backend_only(backend_only: bool) -> Self {
+        if backend_only {
+            return Self::BackendOnly;
+        }
+        Self::FullStack
+    }
+
+    /// The application root the run works in, found as this slice needs it.
+    ///
+    /// A full-stack run inside an application with no `frontend/` names the
+    /// flag that serves it, rather than saying it found no application.
+    fn root(self) -> Result<PathBuf, String> {
+        match self {
+            Self::FullStack => app_root().map_err(|reason| match backend_root() {
+                Ok(root) => format!(
+                    "{} has no frontend/, so there is nowhere to stamp pages; scaffold its \
+                     backend alone with `--backend-only`",
+                    root.display(),
+                ),
+                Err(_no_backend) => reason,
+            }),
+            Self::BackendOnly => backend_root(),
+        }
+    }
+}
+
+/// The refusal a full-stack run earns on meeting a model with no pages.
+///
+/// A model scaffolded `--backend-only` has no route module, form, or pages, so
+/// a full-stack run that would import from them, or insert into them, stops
+/// before writing anything and says how to go on.
+fn missing_pages(model: &Names, missing: &str) -> String {
+    format!(
+        "{missing} is missing: {} was scaffolded without its pages (`--backend-only`). Run this \
+         with `--backend-only` too, or build its pages first.",
+        model.pascal(),
+    )
+}
+
 /// Runs `anubis scaffold model <Model> <ParentChain> [field:type ...]`.
-pub(crate) fn model(model: &str, ownership: &str, fields: &[String]) -> ExitCode {
+pub(crate) fn model(model: &str, ownership: &str, fields: &[String], slice: Slice) -> ExitCode {
     let scaffold = match ModelScaffold::parse(model, ownership, fields) {
         Ok(scaffold) => scaffold,
         Err(error) => return fail(error.message()),
     };
 
-    let root = match app_root() {
+    let root = match slice.root() {
         Ok(root) => root,
         Err(reason) => return fail(&reason),
     };
 
-    let plan = match plan(&root, &scaffold) {
+    let plan = match plan(&root, &scaffold, slice) {
         Ok(plan) => plan,
         Err(reason) => return fail(&reason),
     };
@@ -70,6 +125,9 @@ struct Plan {
     created: Vec<(PathBuf, String)>,
     /// Application files that gain lines above their anchors.
     updated: Vec<(PathBuf, String)>,
+    /// Frontend files a backend-only run would otherwise have written, named in
+    /// its report so nobody mistakes the result for a finished slice.
+    left_out: Vec<String>,
 }
 
 impl Plan {
@@ -92,7 +150,13 @@ impl Plan {
 }
 
 /// Plans the whole scaffold, reading the application's own templates.
-fn plan(root: &Path, scaffold: &ModelScaffold) -> Result<Plan, String> {
+///
+/// A backend-only run reads no frontend file at all, which is what lets an
+/// application without the starter's pages scaffold. It still regenerates the
+/// roles module when the application has one, because that file is compiled
+/// from `config/roles.yml`, which every run changes, rather than stamped from a
+/// page.
+fn plan(root: &Path, scaffold: &ModelScaffold, slice: Slice) -> Result<Plan, String> {
     let template = scaffold.template();
     let replacements = scaffold.replacements();
 
@@ -105,7 +169,16 @@ fn plan(root: &Path, scaffold: &ModelScaffold) -> Result<Plan, String> {
         &replacements,
     )?);
     created.extend(stamp_migration(root, scaffold, template, &replacements)?);
-    created.extend(stamp_frontend(root, template, &replacements)?);
+
+    let mut left_out = Vec::new();
+    match slice {
+        Slice::FullStack => created.extend(stamp_frontend(root, template, &replacements)?),
+        Slice::BackendOnly => {
+            for source in template.frontend_files() {
+                left_out.push(replacements.apply(source));
+            }
+        }
+    }
     // The stamped files carry the template's per-field anchors, so the fields
     // beyond the template's own shape are wired exactly as `scaffold field`
     // would wire them into a model generated last month.
@@ -114,12 +187,27 @@ fn plan(root: &Path, scaffold: &ModelScaffold) -> Result<Plan, String> {
     let schema = update_schema(root, scaffold, template, &replacements)?;
     let library = update_lib(root, scaffold)?;
     let roles = update_roles(root, scaffold)?;
-    let roles_client = regenerate_roles_client(root, &roles.1)?;
+    let roles_client = regenerate_roles_client(root, &roles.1, slice)?;
 
-    let mut updated = vec![schema, library, roles, roles_client];
-    updated.extend(update_frontend(root, scaffold)?);
+    let mut updated = vec![schema, library, roles];
+    match roles_client {
+        Some(regenerated) => updated.push(regenerated),
+        None => left_out.push(ROLES_CLIENT.to_owned()),
+    }
+    match slice {
+        Slice::FullStack => updated.extend(update_frontend(root, scaffold)?),
+        Slice::BackendOnly => {
+            for (relative, _insertions) in frontend_wiring(scaffold) {
+                left_out.push(relative);
+            }
+        }
+    }
 
-    Ok(Plan { created, updated })
+    Ok(Plan {
+        created,
+        updated,
+        left_out,
+    })
 }
 
 /// Stamps the template module into the application's own module directory.
@@ -309,6 +397,15 @@ fn stamp_frontend_files(
             ));
         }
 
+        // An application that keeps its own frontend carries none of the
+        // template pages, and the fix is a flag rather than a missing file.
+        if !root.join(source).is_file() {
+            return Err(format!(
+                "{source} is missing, and a full-stack scaffold stamps the frontend from it. An \
+                 application that keeps a frontend of its own scaffolds the backend alone with \
+                 `--backend-only`.",
+            ));
+        }
         let stamped = replacements.apply(&read(&root.join(source))?);
         files.push((PathBuf::from(destination), drop_template_only(&stamped)));
     }
@@ -330,70 +427,90 @@ fn drop_template_only(contents: &str) -> String {
 }
 
 /// Wires the model's frontend slice into the files the application shares.
+fn update_frontend(
+    root: &Path,
+    scaffold: &ModelScaffold,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    if let Some(attachment) = scaffold.child_attachment()
+        && !root.join(&attachment.page).is_file()
+    {
+        let parent = scaffold
+            .ancestors()
+            .first()
+            .expect("a model with an attachment has a parent");
+        // A parent scaffolded backend-only exists without its page, and
+        // scaffolding it again would only say it already exists.
+        if root
+            .join(format!("backend/src/{}/model.rs", parent.snake_plural()))
+            .is_file()
+        {
+            return Err(missing_pages(parent, &attachment.page));
+        }
+        return Err(format!(
+            "{} is missing; scaffold the parent model before the models it owns, so there is a \
+             show page for this one to attach to",
+            attachment.page,
+        ));
+    }
+
+    let mut updated = Vec::new();
+    for (relative, insertions) in frontend_wiring(scaffold) {
+        updated.push(update_anchors(root, &relative, &insertions)?);
+    }
+    Ok(updated)
+}
+
+/// The files the application shares that a model's frontend slice is wired
+/// into, each with the lines it receives above which anchors.
 ///
 /// Every model registers its locale file, its show page's url, and that page's
 /// route. Beyond that the depths differ: a team-owned model also owns a list
 /// page and the navigation entry that reaches it, while a nested model at any
 /// depth attaches a section to the show page its parent's scaffold generated.
-fn update_frontend(
-    root: &Path,
-    scaffold: &ModelScaffold,
-) -> Result<Vec<(PathBuf, String)>, String> {
-    let mut updated = vec![
-        update_anchors(
-            root,
-            "frontend/src/i18n.ts",
-            &[
+/// One list serves both slices: a full-stack run applies it, and a
+/// backend-only run names every file in it as left out.
+fn frontend_wiring(scaffold: &ModelScaffold) -> Vec<(String, Vec<(&'static str, String)>)> {
+    let mut wiring = vec![
+        (
+            "frontend/src/i18n.ts".to_owned(),
+            vec![
                 (anchor::LOCALE_IMPORTS, scaffold.locale_import()),
                 (anchor::LOCALES, scaffold.locale_spread()),
             ],
-        )?,
-        update_anchors(
-            root,
-            "frontend/src/urls.ts",
-            &[
+        ),
+        (
+            "frontend/src/urls.ts".to_owned(),
+            vec![
                 (anchor::URLS, scaffold.url_entries()),
                 (anchor::URL_FACTORIES, scaffold.url_factory()),
             ],
-        )?,
-        update_anchors(
-            root,
-            "frontend/src/App.tsx",
-            &[
+        ),
+        (
+            "frontend/src/App.tsx".to_owned(),
+            vec![
                 (anchor::PAGE_IMPORTS, scaffold.page_imports()),
                 (anchor::ROUTES, scaffold.route_elements()),
             ],
-        )?,
+        ),
     ];
 
-    if let Some(attachment) = scaffold.child_attachment() {
-        if !root.join(&attachment.page).is_file() {
-            return Err(format!(
-                "{} is missing; scaffold the parent model before the models it owns, so there \
-                 is a show page for this one to attach to",
-                attachment.page,
-            ));
-        }
-        updated.push(update_anchors(
-            root,
-            &attachment.page,
-            &[
+    match scaffold.child_attachment() {
+        Some(attachment) => wiring.push((
+            attachment.page,
+            vec![
                 (anchor::CHILD_IMPORTS, attachment.import),
                 (anchor::CHILDREN, attachment.element),
             ],
-        )?);
-        return Ok(updated);
+        )),
+        // Only the chain's root earns a place in the navigation: everything
+        // below it is reached by opening the record that owns it.
+        None => wiring.push((
+            "frontend/src/components/AppShell.tsx".to_owned(),
+            vec![(anchor::NAV, scaffold.nav_item())],
+        )),
     }
 
-    // Only the chain's root earns a place in the navigation: everything below
-    // it is reached by opening the record that owns it.
-    updated.push(update_anchors(
-        root,
-        "frontend/src/components/AppShell.tsx",
-        &[(anchor::NAV, scaffold.nav_item())],
-    )?);
-
-    Ok(updated)
+    wiring
 }
 
 /// Applies anchor insertions to one file the application already owns.
@@ -577,19 +694,30 @@ fn update_roles(root: &Path, scaffold: &ModelScaffold) -> Result<(PathBuf, Strin
 }
 
 /// Recompiles the frontend's permissions module from the updated roles.
-fn regenerate_roles_client(root: &Path, roles: &str) -> Result<(PathBuf, String), String> {
-    let relative = PathBuf::from("frontend/src/roles.generated.ts");
-    if !root.join(&relative).is_file() {
-        return Err(format!(
-            "{} is missing; it is generated from config/roles.yml and scaffolding keeps the \
-             two in step",
-            display(&relative),
-        ));
-    }
-
+///
+/// The updated roles are validated whatever the slice. A full-stack application
+/// always carries the module. A backend-only one regenerates it when it has
+/// one, since a frontend of the application's own may still read the
+/// permissions it compiles, and answers `None` when it has none.
+fn regenerate_roles_client(
+    root: &Path,
+    roles: &str,
+    slice: Slice,
+) -> Result<Option<(PathBuf, String)>, String> {
     let set = anubis::roles::RoleSet::from_yaml(roles)
         .map_err(|error| format!("the updated config/roles.yml is invalid: {error}"))?;
-    Ok((relative, set.to_typescript()))
+
+    let relative = PathBuf::from(ROLES_CLIENT);
+    if root.join(&relative).is_file() {
+        return Ok(Some((relative, set.to_typescript())));
+    }
+    match slice {
+        Slice::BackendOnly => Ok(None),
+        Slice::FullStack => Err(format!(
+            "{ROLES_CLIENT} is missing; it is generated from config/roles.yml and scaffolding \
+             keeps the two in step",
+        )),
+    }
 }
 
 /// Prints what was generated, and what still needs a hand.
@@ -615,6 +743,7 @@ fn report(scaffold: &ModelScaffold, plan: &Plan) {
     for (path, _contents) in &plan.updated {
         println!("  {}", display(path));
     }
+    print_left_out(&plan.left_out);
 
     println!();
     println!(
@@ -629,21 +758,45 @@ fn report(scaffold: &ModelScaffold, plan: &Plan) {
             .map(|field| format!("{} ({})", field.name(), field.field().type_name()))
             .collect::<Vec<_>>()
             .join(", ");
+        let reach = if plan.left_out.is_empty() {
+            "end to end"
+        } else {
+            "through the backend"
+        };
         println!(
-            "Wired end to end alongside them: {names}. Added columns are nullable, or \
-             non-null with a database default, so a later migration never strands \
-             existing rows."
+            "Wired {reach} alongside them: {names}. Added columns are nullable, or non-null \
+             with a database default, so a later migration never strands existing rows."
         );
     }
 
     println!();
     println!("Next steps:");
     println!("  review the generated module, then boot the app to apply the migration");
+    if !plan.left_out.is_empty() {
+        println!(
+            "  build the screens in your own frontend, against the model's account routes or \
+             /api/v1"
+        );
+    }
     println!("  cargo test");
 }
 
+/// Names the frontend files a backend-only run left to the application.
+///
+/// Printed beside what was written, so a backend-only model is never mistaken
+/// for a finished slice. Prints nothing for a full-stack run.
+fn print_left_out(left_out: &[String]) {
+    if left_out.is_empty() {
+        return;
+    }
+    println!("left out (--backend-only), for the application's own frontend:");
+    for relative in left_out {
+        println!("  {relative}");
+    }
+}
+
 /// Runs `anubis scaffold field <Model> <field:type>`.
-pub(crate) fn field(model: &str, argument: &str) -> ExitCode {
+pub(crate) fn field(model: &str, argument: &str, slice: Slice) -> ExitCode {
     let names = match Names::parse(model) {
         Ok(names) => names,
         Err(error) => return fail(&error.to_string()),
@@ -653,7 +806,7 @@ pub(crate) fn field(model: &str, argument: &str) -> ExitCode {
         Err(error) => return fail(error.message()),
     };
 
-    let root = match app_root() {
+    let root = match slice.root() {
         Ok(root) => root,
         Err(reason) => return fail(&reason),
     };
@@ -663,7 +816,15 @@ pub(crate) fn field(model: &str, argument: &str) -> ExitCode {
     let parsed = match parsed.association() {
         None => parsed,
         Some(association) => match resolve_join(&root, &names, association.target()) {
-            Ok(join) => parsed.through(join),
+            Ok(join) => {
+                // The owner's form reads its options from the join's route
+                // module, which a backend-only join never wrote.
+                let module = format!("frontend/src/api/routes/{}Routes.ts", join.camel());
+                if slice == Slice::FullStack && !root.join(&module).is_file() {
+                    return fail(&missing_pages(&join, &module));
+                }
+                parsed.through(join)
+            }
             Err(reason) => return fail(&reason),
         },
     };
@@ -676,7 +837,7 @@ pub(crate) fn field(model: &str, argument: &str) -> ExitCode {
     }
     let scaffold = FieldScaffold::new(names.clone(), parsed);
 
-    let plan = match plan_field(&root, &names, &scaffold) {
+    let plan = match plan_field(&root, &names, &scaffold, slice) {
         Ok(plan) => plan,
         Err(reason) => return fail(&reason),
     };
@@ -696,13 +857,19 @@ struct FieldPlan {
 }
 
 /// Plans the migration, the schema column, and every artifact insertion.
-fn plan_field(root: &Path, names: &Names, scaffold: &FieldScaffold) -> Result<FieldPlan, String> {
+///
+/// A backend-only run edits the backend artifacts alone and names every
+/// frontend one as left out, whether or not the application has it.
+fn plan_field(
+    root: &Path,
+    names: &Names,
+    scaffold: &FieldScaffold,
+    slice: Slice,
+) -> Result<FieldPlan, String> {
     let module = names.snake_plural();
     let table = names.snake_plural();
-    if !root
-        .join(format!("backend/src/{module}/model.rs"))
-        .is_file()
-    {
+    let model_path = root.join(format!("backend/src/{module}/model.rs"));
+    if !model_path.is_file() {
         return Err(format!(
             "no model named `{}` in this application: backend/src/{module}/model.rs does not \
              exist. Generate the model first with `anubis scaffold model {} Team`.",
@@ -710,6 +877,20 @@ fn plan_field(root: &Path, names: &Names, scaffold: &FieldScaffold) -> Result<Fi
             names.pascal(),
         ));
     }
+    let locale = locale_file(names);
+
+    // A model scaffolded backend-only has neither its route module nor its
+    // locale file. A full-stack run on it would write the backend half and
+    // call the rest missing, so it stops first and names the flag.
+    let route_module = format!("frontend/src/api/routes/{}Routes.ts", names.camel());
+    if slice == Slice::FullStack
+        && !root.join(&route_module).is_file()
+        && !root.join(&locale).is_file()
+    {
+        return Err(missing_pages(names, &route_module));
+    }
+    // A team-owned model's table is its list page, a nested one's its section.
+    let is_team_owned = read(&model_path)?.contains("pub team_id: Uuid,");
 
     // A has-many-through adds no column to this model's table: its values are
     // rows in the join table, so the run writes no migration and touches no
@@ -725,7 +906,16 @@ fn plan_field(root: &Path, names: &Names, scaffold: &FieldScaffold) -> Result<Fi
 
     let fields = std::slice::from_ref(scaffold);
     let mut absent = Vec::new();
+    let mut left_out = Vec::new();
     for (relative, artifact) in model_artifacts(names) {
+        if slice == Slice::BackendOnly && artifact.is_frontend() {
+            let is_list_page = relative.starts_with("frontend/src/pages/");
+            // Only the table this model's depth would have is left out.
+            if artifact != Artifact::Table || is_list_page == is_team_owned {
+                left_out.push(relative);
+            }
+            continue;
+        }
         let path = root.join(&relative);
         if !path.is_file() {
             absent.push(relative);
@@ -735,8 +925,9 @@ fn plan_field(root: &Path, names: &Names, scaffold: &FieldScaffold) -> Result<Fi
         updated.push((PathBuf::from(relative), contents));
     }
 
-    let locale = locale_file(names);
-    if root.join(&locale).is_file() {
+    if slice == Slice::BackendOnly {
+        left_out.push(locale);
+    } else if root.join(&locale).is_file() {
         let contents = insert_locale(&locale, &read(&root.join(&locale))?, names, fields)?;
         updated.push((PathBuf::from(locale), contents));
     } else {
@@ -744,7 +935,11 @@ fn plan_field(root: &Path, names: &Names, scaffold: &FieldScaffold) -> Result<Fi
     }
 
     Ok(FieldPlan {
-        plan: Plan { created, updated },
+        plan: Plan {
+            created,
+            updated,
+            left_out,
+        },
         absent,
     })
 }
@@ -992,6 +1187,7 @@ fn report_field(names: &Names, scaffold: &FieldScaffold, plan: &FieldPlan) {
             println!("  {relative}");
         }
     }
+    print_left_out(&plan.plan.left_out);
 
     println!();
     match scaffold.field().field_type() {
@@ -1094,18 +1290,18 @@ fn report_oauth(scaffold: OauthScaffold) {
 }
 
 /// Runs `anubis scaffold join <JoinModel> <a_id{class_name=A}> <b_id{class_name=B}>`.
-pub(crate) fn join(join: &str, owner: &str, target: &str) -> ExitCode {
+pub(crate) fn join(join: &str, owner: &str, target: &str, slice: Slice) -> ExitCode {
     let scaffold = match JoinScaffold::parse(join, owner, target) {
         Ok(scaffold) => scaffold,
         Err(error) => return fail(error.message()),
     };
 
-    let root = match app_root() {
+    let root = match slice.root() {
         Ok(root) => root,
         Err(reason) => return fail(&reason),
     };
 
-    let plan = match plan_join(&root, &scaffold) {
+    let plan = match plan_join(&root, &scaffold, slice) {
         Ok(plan) => plan,
         Err(reason) => return fail(&reason),
     };
@@ -1118,7 +1314,7 @@ pub(crate) fn join(join: &str, owner: &str, target: &str) -> ExitCode {
 }
 
 /// Plans the whole join, reading the application's own join template.
-fn plan_join(root: &Path, scaffold: &JoinScaffold) -> Result<Plan, String> {
+fn plan_join(root: &Path, scaffold: &JoinScaffold, slice: Slice) -> Result<Plan, String> {
     require_team_owned(root, scaffold.owner())?;
     require_team_owned(root, scaffold.target())?;
     if let Some(existing) = find_join(root, scaffold.owner(), scaffold.target())? {
@@ -1128,6 +1324,16 @@ fn plan_join(root: &Path, scaffold: &JoinScaffold) -> Result<Plan, String> {
             scaffold.owner().pascal(),
             scaffold.target().pascal(),
         ));
+    }
+
+    // The join's route module imports the target's own, which a backend-only
+    // target never wrote.
+    let target_module = format!(
+        "frontend/src/api/routes/{}Routes.ts",
+        scaffold.target().camel()
+    );
+    if slice == Slice::FullStack && !root.join(&target_module).is_file() {
+        return Err(missing_pages(scaffold.target(), &target_module));
     }
 
     let template = scaffold.template();
@@ -1150,11 +1356,19 @@ fn plan_join(root: &Path, scaffold: &JoinScaffold) -> Result<Plan, String> {
         &PathBuf::from("backend/migrations").join(scaffold.migration_directory(&version)),
         &replacements,
     )?);
-    created.extend(stamp_frontend_files(
-        root,
-        template.frontend_files(),
-        &replacements,
-    )?);
+    let mut left_out = Vec::new();
+    match slice {
+        Slice::FullStack => created.extend(stamp_frontend_files(
+            root,
+            template.frontend_files(),
+            &replacements,
+        )?),
+        Slice::BackendOnly => {
+            for source in template.frontend_files() {
+                left_out.push(replacements.apply(source));
+            }
+        }
+    }
 
     let schema = update_join_schema(root, scaffold, &replacements)?;
     let library = update_anchors(
@@ -1169,6 +1383,7 @@ fn plan_join(root: &Path, scaffold: &JoinScaffold) -> Result<Plan, String> {
     Ok(Plan {
         created,
         updated: vec![schema, library],
+        left_out,
     })
 }
 
@@ -1319,6 +1534,7 @@ fn report_join(scaffold: &JoinScaffold, plan: &Plan) {
     for (path, _contents) in &plan.updated {
         println!("  {}", display(path));
     }
+    print_left_out(&plan.left_out);
 
     println!();
     println!(
@@ -1330,11 +1546,18 @@ fn report_join(scaffold: &JoinScaffold, plan: &Plan) {
         scaffold.target().pascal(),
     );
 
+    // The association field goes the way the join went: a backend-only join
+    // left no frontend for the field to wire into.
+    let flag = if plan.left_out.is_empty() {
+        ""
+    } else {
+        " --backend-only"
+    };
     println!();
     println!("Next steps:");
     println!("  boot the app to apply the migration");
     println!(
-        "  anubis scaffold field {} {}_ids:super_select{{class_name={}}}",
+        "  anubis scaffold field{flag} {} {}_ids:super_select{{class_name={}}}",
         scaffold.owner().pascal(),
         scaffold.target().snake(),
         scaffold.target().pascal(),
@@ -1409,9 +1632,11 @@ fn plan_webhook(root: &Path, scaffold: &WebhookScaffold) -> Result<Plan, String>
         ],
     )?;
 
+    // A receiver owns no frontend file, so there is nothing to leave out.
     Ok(Plan {
         created,
         updated: vec![(relative, schema), library],
+        left_out: Vec::new(),
     })
 }
 

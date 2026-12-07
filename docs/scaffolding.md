@@ -215,9 +215,9 @@ What a `scaffold model` run adds beyond the account slice is two lines in `lib.r
 | Command | Purpose |
 |---|---|
 | `anubis new <name> [--license mit]` | Stamp a new application from the starter template |
-| `anubis scaffold model <Model> <ParentChain> <field:type ...>` | Full-stack CRUD scaffold |
-| `anubis scaffold field <Model> <field:type>` | Add a field to an existing model, propagated everywhere |
-| `anubis scaffold join <JoinModel> <a_id{class_name=A}> <b_id{class_name=B}>` | Join model for has-many-through |
+| `anubis scaffold model <Model> <ParentChain> <field:type ...>` | Full-stack CRUD scaffold; `--backend-only` writes the backend half alone |
+| `anubis scaffold field <Model> <field:type>` | Add a field to an existing model, propagated everywhere; `--backend-only` leaves the pages alone |
+| `anubis scaffold join <JoinModel> <a_id{class_name=A}> <b_id{class_name=B}>` | Join model for has-many-through; `--backend-only` leaves out its route module |
 | `anubis scaffold oauth <provider>` | Print how to enable an OAuth login provider (the one-line Google Auth moment) |
 | `anubis scaffold webhook <Provider>` | Receiving endpoint for a third party's webhooks |
 | `anubis routes` | Print the route table |
@@ -259,7 +259,7 @@ anubis scaffold model Project Team name:text_field
 anubis scaffold model Goal Project,Team name:text_field description:text_area
 ```
 
-The command runs inside an application, which is a directory holding `backend/`, `frontend/`, and `config/roles.yml`; the search walks up from the working directory, so it works from anywhere inside one, and inside this repository it finds `starter/`. Anywhere else it stops and says so.
+The command runs inside an application, which is a directory holding `backend/`, `frontend/`, and `config/roles.yml` (a [backend-only](#backend-only-an-application-with-a-frontend-of-its-own) run asks for no `frontend/`); the search walks up from the working directory, so it works from anywhere inside one, and inside this repository it finds `starter/`. Anywhere else it stops and says so.
 
 ```
 anubis scaffold model Task Goal,Project,Team name:text_field
@@ -320,6 +320,24 @@ Cosmetic limitation: prose in doc comments is transformed word for word, not rew
 The scoping rules `scaffold join` and `belongs_to` enforce are unchanged: both still require **team-owned** sides, so one comparison decides whether a submitted id is this tenant's. A model owned through a parent is refused by name on either. Lifting that is a separate piece of work, because a join whose sides sit at different depths needs a scope query per side rather than a shared one.
 
 The living templates are `CreativeConcept` (team-owned), `TangibleThing` (nested), and `GranularDetail` (nested twice), and the depth-three narrative in `backend/tests/granular_details_flow.rs` proves the whole chain against a real Postgres, refusal by refusal.
+
+## Backend only: an application with a frontend of its own
+
+```
+anubis scaffold model --backend-only Invoice Team name:text_field amount:number_field
+anubis scaffold field --backend-only Invoice paid:boolean
+anubis scaffold join --backend-only InvoiceTag "invoice_id{class_name=Invoice}" "tag_id{class_name=Tag}"
+```
+
+A full-stack scaffold stamps its pages from the starter's own, so an application whose frontend predates its backend, or that serves none, carries no template pages and cannot run one: it stops at the first page it would read and names the flag. `--backend-only` on `scaffold model`, `scaffold field`, and `scaffold join` plans and writes the backend half alone and reads no frontend file:
+
+- `scaffold model` writes the module, the migration, the `schema.rs` block, the `lib.rs` mounts and document merge, the `config/roles.yml` grants, and the narrative test, exactly as a full-stack run does. It regenerates `frontend/src/roles.generated.ts` when the application has one, because that file is compiled from `roles.yml` rather than stamped from a page, and a frontend of the application's own may still read it. A nested model attaches to no page, so its parent needs none.
+- `scaffold field` edits the model, its routes, and its narrative, and leaves the route module, form, table, show page, and locale file alone.
+- `scaffold join` writes the join's backend and leaves out its route module.
+
+Every run prints what it left out, under `left out (--backend-only)`, beside what it wrote, so nobody mistakes a backend-only model for a finished slice; a join's next step names the association field with the same flag. The run takes no setting from the application: the flag is explicit on every command, and forgetting it fails safe, since the full-stack run stops before writing anything. Full-stack and backend-only models can live in one application, and a full-stack run stops the same way, naming the flag, wherever it would reach pages a backend-only model never had: a join to it, an association field over a backend-only join, a field on it, or a model nested under it. In an application with no `frontend/` at all, a full-stack run says so and names the flag.
+
+The screens are then the application's own, reading the model's account routes or its `/api/v1` surface. The scaffold proof runs a backend-only domain with every template page moved aside ([Proving the generators](#proving-the-generators)).
 
 ## `anubis scaffold field`: one column, everywhere
 
@@ -797,7 +815,7 @@ Still deferred for `scaffold field`:
 
 ## Proving the generators
 
-A generator is only as good as its last run, so the proof is continuous rather than ceremonial. `scripts/ci-scaffold-proof.sh` runs the whole family against the real `starter/` tree, in one sequence that covers every shape a template takes: a team-owned model with extra fields, a field added afterwards, every field type the templates prove, all three ownership depths with each nested model attaching itself to its parent's page, a field added at the deepest one, a join with the has-many-through field that reads through it, a membership assignment on two ownership depths, a model-backed assignment with `source` spelled out, a sign-in provider, and an incoming webhook receiver. It then holds the output to the bar the hand-written code is held to: `cargo fmt --check` on untouched generated Rust, clippy with warnings denied, the generated narratives against a real Postgres, and the frontend typecheck, lint, test, and production build over the generated TypeScript.
+A generator is only as good as its last run, so the proof is continuous rather than ceremonial. `scripts/ci-scaffold-proof.sh` runs the whole family against the real `starter/` tree, in one sequence that covers every shape a template takes: a team-owned model with extra fields, a field added afterwards, every field type the templates prove, all three ownership depths with each nested model attaching itself to its parent's page, a field added at the deepest one, a join with the has-many-through field that reads through it, a membership assignment on two ownership depths, a model-backed assignment with `source` spelled out, a sign-in provider, and an incoming webhook receiver, and then a second domain in backend-only mode with every template page moved aside. It then holds the output to the bar the hand-written code is held to: `cargo fmt --check` on untouched generated Rust, clippy with warnings denied, the generated narratives against a real Postgres, and the frontend typecheck, lint, test, and production build over the generated TypeScript.
 
 CI runs it on every push and pull request, and the job is blocking. Run it yourself before touching a living template, with `yarn dev` stopped so nothing else writes to the database it uses:
 

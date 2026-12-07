@@ -751,6 +751,20 @@ pub enum Artifact {
     ShowPage,
 }
 
+impl Artifact {
+    /// Whether the artifact belongs to the frontend half of the slice.
+    ///
+    /// A backend-only scaffold leaves these to the application's own frontend,
+    /// so `scaffold field --backend-only` names them rather than editing them.
+    #[must_use]
+    pub fn is_frontend(self) -> bool {
+        match self {
+            Self::Model | Self::Routes | Self::Test => false,
+            Self::ApiRoutes | Self::Form | Self::Table | Self::ShowPage => true,
+        }
+    }
+}
+
 /// One field, planned against one model: every line it contributes.
 ///
 /// # Examples

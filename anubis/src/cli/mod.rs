@@ -65,27 +65,42 @@ pub(crate) fn format_rust_files(written: &[PathBuf]) {
 /// anywhere inside an application; inside this repository it finds `starter/`,
 /// the template host app.
 pub(crate) fn app_root() -> Result<PathBuf, String> {
+    find_root(is_app_root, "backend/, frontend/, and config/roles.yml")
+}
+
+/// The root of an application whose frontend is its own, or that has none.
+///
+/// A backend-only scaffold reads and writes `backend/` and `config/` alone, so
+/// it asks for no `frontend/`: an application that keeps a frontend of its own,
+/// or serves none, is still an application to it.
+pub(crate) fn backend_root() -> Result<PathBuf, String> {
+    find_root(is_backend_root, "backend/ and config/roles.yml")
+}
+
+/// Walks up from the working directory to the first directory `is_root` accepts.
+fn find_root(is_root: fn(&Path) -> bool, holding: &str) -> Result<PathBuf, String> {
     let working_directory = std::env::current_dir()
         .map_err(|error| format!("failed to read the working directory: {error}"))?;
 
     working_directory
         .ancestors()
-        .find(|candidate| is_app_root(candidate))
+        .find(|candidate| is_root(candidate))
         .map(Path::to_path_buf)
         .ok_or_else(|| {
             format!(
                 "{} is not inside an Anubis application; run this from a directory holding \
-                 backend/, frontend/, and config/roles.yml (in this repository that is \
-                 starter/)",
+                 {holding} (in this repository that is starter/)",
                 working_directory.display(),
             )
         })
 }
 
 fn is_app_root(path: &Path) -> bool {
-    path.join("backend/src").is_dir()
-        && path.join("frontend").is_dir()
-        && path.join("config/roles.yml").is_file()
+    is_backend_root(path) && path.join("frontend").is_dir()
+}
+
+fn is_backend_root(path: &Path) -> bool {
+    path.join("backend/src").is_dir() && path.join("config/roles.yml").is_file()
 }
 
 pub(crate) fn read(path: &Path) -> Result<String, String> {
