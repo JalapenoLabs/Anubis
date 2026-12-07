@@ -83,6 +83,9 @@ roles:
 /// The application's own event, declared for the staff channels.
 const SERVER_CREATED: &str = "server.created";
 
+/// An event whose renderer panics, as an application's bug would.
+const SERVER_BROKEN: &str = "server.broken";
+
 /// A credential the application declares, whose changes the channels hear.
 const OVH_SECRET: &str = "OVH_APPLICATION_SECRET";
 
@@ -431,6 +434,32 @@ impl Deployment {
         );
     }
 
+    /// Waits until `channel_id`'s statuses satisfy `settled`, answering them.
+    ///
+    /// A service takes a post before the worker writes down how it went, so
+    /// what a receiver saw is ahead of the rows for a moment.
+    async fn await_statuses(
+        &self,
+        channel_id: Uuid,
+        settled: impl Fn(&[(String, String)]) -> bool,
+    ) -> Vec<(String, String)> {
+        let waited = tokio::time::timeout(SETTLE_TIMEOUT, async {
+            loop {
+                let statuses = self.statuses(channel_id).await;
+                if settled(&statuses) {
+                    return statuses;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        if let Ok(statuses) = waited {
+            return statuses;
+        }
+        let statuses = self.statuses(channel_id).await;
+        panic!("the deliveries never settled: {statuses:?}");
+    }
+
     /// The statuses of every delivery to `channel_id`, by event, oldest first.
     async fn statuses(&self, channel_id: Uuid) -> Vec<(String, String)> {
         let mut connection = self.connection().await;
@@ -461,22 +490,31 @@ fn config() -> AppConfig {
 
 /// The framework's events and the application's own, whose renderer quotes what it is handed.
 fn events() -> Events {
-    Events::framework().declare(
-        EventType::new(
-            SERVER_CREATED,
-            "Server created",
-            "A customer ordered a server.",
+    Events::framework()
+        .declare(
+            EventType::new(
+                SERVER_BROKEN,
+                "Server broken",
+                "A renderer with a bug in it.",
+            )
+            .render(|_payload| panic!("a renderer with a bug in it")),
         )
-        .render(|payload| {
-            let name = payload["name"].as_str().unwrap_or("A server");
-            let note = payload["note"].as_str().unwrap_or_default();
-            ChatMessage::new(format!("{name} was ordered"))
-                .body(note)
-                .field("Ordered by", payload["by"].as_str().unwrap_or_default())
-                .field("Key", payload["api_key"].as_str().unwrap_or_default())
-                .tone(Tone::Success)
-        }),
-    )
+        .declare(
+            EventType::new(
+                SERVER_CREATED,
+                "Server created",
+                "A customer ordered a server.",
+            )
+            .render(|payload| {
+                let name = payload["name"].as_str().unwrap_or("A server");
+                let note = payload["note"].as_str().unwrap_or_default();
+                ChatMessage::new(format!("{name} was ordered"))
+                    .body(note)
+                    .field("Ordered by", payload["by"].as_str().unwrap_or_default())
+                    .field("Key", payload["api_key"].as_str().unwrap_or_default())
+                    .tone(Tone::Success)
+            }),
+        )
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -608,7 +646,11 @@ async fn two_channels_each_hear_only_their_own_events_and_a_burst_arrives_as_one
         3,
         "two workers never post a burst twice",
     );
-    let statuses = deployment.statuses(growth_id).await;
+    let statuses = deployment
+        .await_statuses(growth_id, |statuses| {
+            statuses.iter().all(|(_event, status)| status != "pending")
+        })
+        .await;
     let folded = statuses
         .iter()
         .filter(|(_event, status)| status == "folded")
@@ -795,10 +837,11 @@ async fn a_refused_address_pauses_its_channel_and_tells_operators_once() {
         "retried once the wait passed"
     );
     let channel: Uuid = channel_id.parse().expect("a uuid");
-    assert_eq!(
-        deployment.statuses(channel).await,
-        [(SERVER_CREATED.to_owned(), "sent".to_owned())],
-    );
+    deployment
+        .await_statuses(channel, |statuses| {
+            statuses == [(SERVER_CREATED.to_owned(), "sent".to_owned())]
+        })
+        .await;
 
     // Then Slack says the channel is archived: the channel pauses.
     deployment.services.script(
@@ -873,17 +916,29 @@ async fn a_refused_address_pauses_its_channel_and_tells_operators_once() {
         .await
         .expect("the audit log must read");
     assert_eq!(paused_by_system, [None]);
-    let refusal: Option<String> = credentials::table
-        .filter(credentials::name.eq(staff_channels::credential_name(channel)))
-        .select(credentials::refusal)
-        .first(&mut connection)
-        .await
-        .expect("the address is a credential");
-    assert!(
-        refusal.is_some_and(|refusal| refusal.contains("410")),
-        "the refusal is recorded against the address",
-    );
     drop(connection);
+    // Recorded once the pause has committed, as bookkeeping after it.
+    let recorded = tokio::time::timeout(SETTLE_TIMEOUT, async {
+        loop {
+            let mut connection = deployment.connection().await;
+            let refusal: Option<String> = credentials::table
+                .filter(credentials::name.eq(staff_channels::credential_name(channel)))
+                .select(credentials::refusal)
+                .first(&mut connection)
+                .await
+                .expect("the address is a credential");
+            if refusal.is_some_and(|refusal| refusal.contains("410")) {
+                return;
+            }
+            drop(connection);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        recorded.is_ok(),
+        "the refusal is recorded against the address"
+    );
 
     // Resuming clears the reason, and a test goes out again.
     let (status, _headers, body) = send(
@@ -986,6 +1041,26 @@ async fn a_run_that_fails_part_way_is_resumed_by_its_own_retry() {
         .expect("the release must be recorded");
     drop(boot);
     deployment.services.await_posts("releases", 1).await;
+    // Cleared only once the run has failed for it, so the failure is certain.
+    let failed = tokio::time::timeout(SETTLE_TIMEOUT, async {
+        loop {
+            let mut connection = deployment.connection().await;
+            let failures: i64 = jobs::table
+                .filter(jobs::kind.eq("anubis.staff_channels.deliver"))
+                .filter(jobs::last_error.is_not_null())
+                .count()
+                .get_result(&mut connection)
+                .await
+                .expect("the queue must read");
+            if failures > 0 {
+                return;
+            }
+            drop(connection);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(failed.is_ok(), "the run never failed recording its post");
     let mut connection = deployment.connection().await;
     diesel::sql_query("ALTER TABLE staff_channel_deliveries DROP CONSTRAINT blip")
         .execute(&mut connection)
@@ -1301,4 +1376,101 @@ impl Tracker for RecordingTracker {
             Ok(())
         })
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_cannot_go_is_given_up_without_wedging_its_channel() {
+    let Some(database) = TestDatabase::create("staff_channels_given_up").await else {
+        return;
+    };
+    let deployment = Deployment::boot(&database).await;
+    let (cookie, _operator_id) = deployment.operator("operator").await;
+    let _worker = deployment.worker(None);
+    let created = deployment
+        .add_channel(
+            &cookie,
+            &json!({
+                "name": "Ops",
+                "kind": "slack",
+                "address": deployment.services.slack("ops"),
+                "event_types": [SERVER_BROKEN, staff_channels::RELEASE_LIVE],
+            }),
+        )
+        .await;
+    let channel_id = created["id"].as_str().expect("an id").to_owned();
+    let channel: Uuid = channel_id.parse().expect("a uuid");
+
+    // A renderer that panics loses its message; the release behind it goes.
+    deployment
+        .emit(SERVER_BROKEN, json!({ "name": "Survival" }))
+        .await;
+    let mut boot = deployment.connection().await;
+    staff_channels::announce_release(&mut boot, "3.0.0")
+        .await
+        .expect("the release must be recorded");
+    drop(boot);
+    let posts = deployment.services.await_posts("ops", 1).await;
+    assert_eq!(title(&posts[0]), "Release 3.0.0 is live");
+    deployment
+        .await_statuses(channel, |statuses| {
+            statuses
+                == [
+                    (SERVER_BROKEN.to_owned(), "dead".to_owned()),
+                    (staff_channels::RELEASE_LIVE.to_owned(), "sent".to_owned()),
+                ]
+        })
+        .await;
+    // And the log still reads, the broken one by its label.
+    let (status, _headers, log) = send(
+        &deployment.operator_routes,
+        "GET",
+        &format!("/platform/staff-channels/{channel_id}/deliveries"),
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {log}");
+    assert_eq!(log["deliveries"][1]["title"], "Server broken");
+
+    // A service that rate limits every attempt pauses the channel rather than
+    // holding it unseen.
+    for _limited in 0..5 {
+        deployment.services.script(
+            "ops",
+            Scripted {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                headers: vec![("retry-after", "0")],
+                body: "rate_limited",
+            },
+        );
+    }
+    let (status, _headers, _body) = send(
+        &deployment.operator_routes,
+        "POST",
+        &format!("/platform/staff-channels/{channel_id}/test"),
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    deployment.services.await_posts("ops", 6).await;
+    let paused = tokio::time::timeout(SETTLE_TIMEOUT, async {
+        loop {
+            let (_status, _headers, body) = send(
+                &deployment.operator_routes,
+                "GET",
+                &format!("/platform/staff-channels/{channel_id}"),
+                None,
+                Some(&cookie),
+            )
+            .await;
+            if body["staff_channel"]["active"] == false {
+                return body["staff_channel"]["pause_reason"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the channel must pause");
+    assert_eq!(paused, "Slack rate limited it 5 times in a row.");
 }

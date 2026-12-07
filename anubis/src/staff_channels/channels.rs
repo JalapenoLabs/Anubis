@@ -6,6 +6,7 @@
 //! as it is, the way `anubis::webhooks::Endpoints` does.
 
 use std::fmt::{self, Debug, Formatter};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -534,11 +535,21 @@ impl StaffChannels {
     }
 
     /// A delivery as the log shows it: its label, and its message's title redacted.
+    ///
+    /// A renderer that panics reads as its event's label, so one broken
+    /// renderer never breaks the log that shows what it lost.
     fn view(&self, row: DeliveryRow) -> StaffChannelDelivery {
         let events = &self.inner.events;
-        let title = redact(events.render(&row.event_type, &row.payload).title());
+        let label = events.label(&row.event_type).to_owned();
+        let rendered = catch_unwind(AssertUnwindSafe(|| {
+            events
+                .render(&row.event_type, &row.payload)
+                .title()
+                .to_owned()
+        }));
+        let title = redact(rendered.as_deref().unwrap_or(&label));
         StaffChannelDelivery {
-            label: events.label(&row.event_type).to_owned(),
+            label,
             title,
             id: row.id,
             event_type: row.event_type,

@@ -182,13 +182,18 @@ describe('StaffChannelPage', () => {
         ? input
         : new Request(new URL(String(input), 'http://localhost'))
       const { pathname } = new URL(request.url, 'http://localhost')
-      const answers: Record<string, () => unknown> = {
+      const answers: Record<string, () => unknown | Promise<unknown>> = {
         '/auth/me': () => ({ user: user([ 'operator' ]) }),
         '/tenancy/memberships': () => ({ organizations: []}),
         '/platform/staff-channel-events': () => ({ events: EVENTS }),
         '/platform/staff-channels': () => ({ staff_channels: [ stored ]}),
-        [`/platform/staff-channels/${live.id}`]: () => {
-          stored = { ...live, active: false }
+        [`/platform/staff-channels/${live.id}`]: async () => {
+          const changes: { name?: string, active?: boolean } = await request.json()
+          stored = {
+            ...stored,
+            ...changes.name === undefined ? {} : { name: changes.name },
+            ...changes.active === undefined ? {} : { active: changes.active },
+          }
           return { staff_channel: stored }
         },
         [`/platform/staff-channels/${live.id}/deliveries`]: () => emptyLog.body,
@@ -198,7 +203,7 @@ describe('StaffChannelPage', () => {
         console.debug('the pause test has no response for', pathname)
         return new Response('{}', { status: 404 })
       }
-      return respond(answer())
+      return respond(await answer())
     })
 
     renderWithProviders(<App />, `/operator/staff-channels/${live.id}`)
@@ -213,6 +218,15 @@ describe('StaffChannelPage', () => {
       expect(screen.getAllByText('Paused').length).toBeGreaterThan(0)
     })
     expect(screen.getByLabelText(/^Name/)).toHaveProperty('value', 'Critical errors')
+    const save = screen.getByRole('button', { name: 'Save' })
+    expect(save.hasAttribute('disabled')).toBe(false)
+
+    // Saving it leaves nothing more to save.
+    fireEvent.click(save)
+    expect(await screen.findByText('Channel saved.')).toBeDefined()
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Save' }).hasAttribute('disabled')).toBe(true)
+    })
   })
 
   it('should say the channels could not be loaded rather than leave the page (regression)', async () => {

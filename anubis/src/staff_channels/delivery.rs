@@ -31,6 +31,7 @@
 //! back under the lock again.
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -210,8 +211,9 @@ enum Outcome {
     RateLimited { retry_after: TimeDelta },
     /// The service refused the address itself: deleted, revoked, or archived.
     Refused { status: i32, words: String },
-    /// The service refused this message, which the same body would repeat.
-    Rejected { status: i32, words: String },
+    /// This message cannot go: the service refused it, which the same body
+    /// would repeat, or the event's renderer could not render it.
+    Rejected { status: Option<i32>, words: String },
     /// Anything else: a `5xx`, a timeout, a connection that failed.
     Failed { status: Option<i32>, words: String },
     /// The address could not be used at all: gone from the store, or no longer
@@ -295,7 +297,21 @@ impl StaffChannels {
             }
         };
 
-        let message = compose(&self.inner.events, &post.rows).map_text(redact);
+        // A renderer is the application's code, fed from payloads; one that
+        // panics loses its message, never the channel behind it.
+        let composed = catch_unwind(AssertUnwindSafe(|| compose(&self.inner.events, &post.rows)));
+        let Ok(message) = composed else {
+            tracing::warn!(
+                staff_channel.id = %post.channel.id,
+                "a staff channel event's renderer panicked; the message is given up",
+            );
+            return Outcome::Rejected {
+                status: None,
+                words: "Its message could not be rendered: the event's renderer panicked."
+                    .to_owned(),
+            };
+        };
+        let message = message.map_text(redact);
         let body = match kind {
             Kind::Slack => message.to_slack(),
             Kind::Discord => message.to_discord(),
@@ -365,16 +381,30 @@ impl StaffChannels {
                 now + spacing.max(*wait)
             }
             Outcome::RateLimited { retry_after } => {
-                // Not a failure of the channel, so no attempt is spent.
-                let words = format!(
-                    "Rate limited; retrying in {} seconds.",
-                    retry_after.num_seconds()
-                );
-                note(connection, &ids, Some(429), &words).await?;
-                now + *retry_after
+                // An attempt the service times. A channel paced to its
+                // `Retry-After` never meets five in a row, so five mean the
+                // service keeps refusing it, and it pauses as any channel that
+                // keeps failing does rather than waiting unseen forever.
+                if attempts >= MAX_ATTEMPTS {
+                    let words = "Rate limited on every attempt.";
+                    give_up(connection, &ids, Some(429), words).await?;
+                    let reason = format!(
+                        "{} rate limited it {MAX_ATTEMPTS} times in a row.",
+                        service(channel.kind)
+                    );
+                    self.pause(connection, &channel, &reason).await?;
+                    now + spacing
+                } else {
+                    let words = format!(
+                        "Rate limited; retrying in {} seconds.",
+                        retry_after.num_seconds()
+                    );
+                    retry_later(connection, &ids, Some(429), &words).await?;
+                    now + *retry_after
+                }
             }
             Outcome::Rejected { status, words } => {
-                give_up(connection, &ids, Some(*status), words).await?;
+                give_up(connection, &ids, *status, words).await?;
                 now + spacing
             }
             Outcome::Refused { status, words } => {
@@ -397,19 +427,7 @@ impl StaffChannels {
                     self.pause(connection, &channel, &reason).await?;
                     now + spacing
                 } else {
-                    diesel::update(
-                        staff_channel_deliveries::table
-                            .filter(staff_channel_deliveries::id.eq_any(&ids)),
-                    )
-                    .set((
-                        staff_channel_deliveries::status.eq(DeliveryStatus::Failed.as_str()),
-                        staff_channel_deliveries::attempts
-                            .eq(staff_channel_deliveries::attempts + 1),
-                        staff_channel_deliveries::response_status.eq(*status),
-                        staff_channel_deliveries::last_error.eq(Some(words)),
-                    ))
-                    .execute(connection)
-                    .await?;
+                    retry_later(connection, &ids, *status, words).await?;
                     now + jobs::backoff(attempts)
                 }
             }
@@ -761,7 +779,7 @@ fn classify(status: StatusCode, headers: &HeaderMap, words: &str) -> Outcome {
         StatusCode::BAD_REQUEST
         | StatusCode::PAYLOAD_TOO_LARGE
         | StatusCode::UNPROCESSABLE_ENTITY => Outcome::Rejected {
-            status: code,
+            status: Some(code),
             words: with_status(code, words),
         },
         _ => Outcome::Failed {
@@ -968,8 +986,8 @@ async fn mark_sent(
     Ok(())
 }
 
-/// Writes a service's words onto `ids` without spending an attempt.
-async fn note(
+/// Marks `ids` failed with another post coming, each spending one attempt.
+async fn retry_later(
     connection: &mut AsyncPgConnection,
     ids: &[Uuid],
     status: Option<i32>,
@@ -979,6 +997,8 @@ async fn note(
         staff_channel_deliveries::table.filter(staff_channel_deliveries::id.eq_any(ids)),
     )
     .set((
+        staff_channel_deliveries::status.eq(DeliveryStatus::Failed.as_str()),
+        staff_channel_deliveries::attempts.eq(staff_channel_deliveries::attempts + 1),
         staff_channel_deliveries::response_status.eq(status),
         staff_channel_deliveries::last_error.eq(Some(words)),
     ))
@@ -1148,7 +1168,10 @@ mod tests {
         ));
         assert!(matches!(
             classify(StatusCode::BAD_REQUEST, &none, "invalid_payload"),
-            Outcome::Rejected { status: 400, .. }
+            Outcome::Rejected {
+                status: Some(400),
+                ..
+            }
         ));
         assert!(matches!(
             classify(StatusCode::BAD_GATEWAY, &none, ""),

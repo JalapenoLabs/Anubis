@@ -153,6 +153,8 @@ function EditStaffChannel(props: EditProps) {
       eventTypes: channel.eventTypes,
     },
   })
+  const name = useWatch({ control: form.control, name: 'name' })
+  const address = useWatch({ control: form.control, name: 'address' })
   const eventTypes = useWatch({ control: form.control, name: 'eventTypes' })
 
   // A save, a pause, or another operator's edit changes the channel
@@ -221,8 +223,13 @@ function EditStaffChannel(props: EditProps) {
     void run()
   }
 
-  const isDirty = form.formState.isDirty
-  const saveDisabledReason = isDirty
+  // Measured against the channel as the server has it, not the form's own
+  // dirty flag: an edit kept across a pause is still unsaved, and a save that
+  // landed leaves nothing to save.
+  const hasChanges = name.trim() !== channel.name
+    || address.trim() !== channel.address
+    || eventTypes.join('\n') !== channel.eventTypes.join('\n')
+  const saveDisabledReason = hasChanges
     ? null
     : t('staffChannels.nothingChanged')
 
@@ -254,7 +261,7 @@ function EditStaffChannel(props: EditProps) {
                   <Button
                     type='submit'
                     color='primary'
-                    isDisabled={!isDirty || !form.formState.isValid || form.formState.isSubmitting}
+                    isDisabled={!hasChanges || !form.formState.isValid || form.formState.isSubmitting}
                     isLoading={form.formState.isSubmitting}
                   >
                     <span>{

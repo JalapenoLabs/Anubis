@@ -100,10 +100,11 @@ A summary names the first ten events by their own titles. One event that waited 
 | The service answers | Then |
 |---|---|
 | `2xx` | Sent (or folded); recorded against the address as working |
-| `429` | Waits the `Retry-After`; no attempt is spent |
+| `429` | Waits the `Retry-After`, which spends an attempt: a channel paced to its service never meets five in a row, so the fifth makes it `dead` and pauses the channel |
 | `400`, `413`, `422` | The message itself was refused, and the same body would be again: that delivery is `dead`, the channel goes on |
 | `401`, `403`, `404`, `410` | The address is dead (Slack's `invalid_token`, `action_prohibited`, `no_service`, `channel_not_found`, `channel_is_archived`; Discord's deleted webhook or wrong token): the delivery is `dead`, the channel is paused, and the refusal is recorded against the address |
 | A `5xx`, a timeout, a connection refused | Retried on the job queue's curve (10s, 40s, 90s, 160s); the fifth failure in a row makes it `dead` and pauses the channel |
+| Nothing: the event's renderer panicked | That delivery is `dead` and the channel goes on; the log names it by its label |
 
 A channel is posted to in order, so while one post is failing nothing else goes ahead of it.
 
@@ -168,3 +169,4 @@ The starter's `main.rs` shows each line:
 - **User reports** emit `user_report.submitted` when they arrive with the browser half of error reporting ([#152](https://github.com/JalapenoLabs/Anubis/issues/152)).
 - **Retention**: deliveries accumulate, as webhook deliveries do; pruning belongs with the recurring-schedule work in [jobs.md](jobs.md#roadmap).
 - **Translated messages**: a message is English, written by its renderer, as notifications are.
+- **Reading only what a run needs**: each run reads every delivery its channel has waiting, which costs nothing for bursts of hundreds and grows with the square of one of tens of thousands.
