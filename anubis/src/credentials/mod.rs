@@ -163,6 +163,8 @@ struct Inner {
     backing: Option<Backing>,
     /// The one process setting a group reads: where Stripe's API lives.
     stripe_api_base: String,
+    /// Which deployment this is, so a consumer can say what production lacks.
+    environment: Environment,
     snapshot: RwLock<Arc<Snapshot>>,
     /// Numbers every read of the table as it starts. A snapshot carries its
     /// read's number and replaces only an older one, so two reads racing
@@ -189,12 +191,13 @@ impl Credentials {
     /// already validated, and never changes. Writes, checks, and the operator
     /// routes refuse with [`Error::is_environment`].
     ///
-    /// Announces in production what the environment leaves unset, as the
-    /// store does once it loads; build it once and hand it to every consumer.
+    /// Announces in production when billing is off for want of Stripe's keys,
+    /// as the store does once it loads; build it once and hand it to every
+    /// consumer.
     #[must_use]
     pub fn from_config(config: &AppConfig) -> Self {
         let credentials = Self::environment(config);
-        warn_about_what_is_missing(&credentials, config.environment);
+        warn_about_missing_billing(&credentials);
         credentials
     }
 
@@ -208,6 +211,7 @@ impl Credentials {
                 catalog: Catalog::framework(),
                 backing: None,
                 stripe_api_base: config.stripe_api_base.clone(),
+                environment: config.environment,
                 snapshot: RwLock::new(Arc::new(Snapshot::environment(config))),
                 reads: AtomicU64::new(0),
                 _stop_listening: None,
@@ -290,6 +294,11 @@ impl Credentials {
     #[must_use]
     pub fn problems(&self) -> Vec<String> {
         self.snapshot().problems.clone()
+    }
+
+    /// Whether this is a production deployment, for a consumer warning about what it lacks.
+    pub(crate) fn is_production(&self) -> bool {
+        self.inner.environment.is_production()
     }
 
     /// Whether the values come from the database, rather than the environment.
@@ -774,6 +783,7 @@ impl Builder {
                 catalog: self.catalog,
                 backing: Some(backing),
                 stripe_api_base: self.stripe_api_base,
+                environment: self.environment,
                 snapshot: RwLock::new(Arc::new(Snapshot::default())),
                 reads: AtomicU64::new(0),
                 _stop_listening: Some(stop_listening),
@@ -799,7 +809,7 @@ impl Builder {
             stopped,
         ));
 
-        warn_about_what_is_missing(&credentials, self.environment);
+        warn_about_missing_billing(&credentials);
         Ok(credentials)
     }
 }
@@ -814,37 +824,31 @@ impl Debug for Builder {
     }
 }
 
-/// Announces, in production, the framework credentials that are not configured.
+/// Announces, in production, that billing is off or deaf for want of Stripe's keys.
 ///
-/// Each is a legitimate shape (an application that charges nothing, a first
-/// deploy that sends no mail), so these are warnings, but each is also the
-/// likeliest reason a production deployment misbehaves in that area.
-fn warn_about_what_is_missing(credentials: &Credentials, environment: Environment) {
-    if !environment.is_production() {
+/// Each is a legitimate shape (an application that charges nothing), so these
+/// are warnings, but each is also the likeliest reason a production deployment
+/// misbehaves in billing. The mail relay is the mailer's to announce, since
+/// the mailer is what falls back to the log.
+fn warn_about_missing_billing(credentials: &Credentials) {
+    if !credentials.is_production() {
         return;
     }
 
-    let stripe = credentials.stripe();
-    if stripe.is_none() {
+    let Some(stripe) = credentials.stripe() else {
         tracing::warn!(
             "STRIPE_SECRET_KEY is not set: billing is disabled, every organization is on the \
              free plan, and checkout and the customer portal answer 503 until it is",
         );
-    }
-    if stripe.is_some_and(|stripe| stripe.webhook_secret().is_none()) {
+        return;
+    };
+    if stripe.webhook_secret().is_none() {
         // Billing that takes money without hearing what happened to it is
         // worse than billing that is switched off.
         tracing::warn!(
             "STRIPE_WEBHOOK_SECRET is not set while billing is enabled: the receiver refuses \
              every event, so a completed checkout will charge the customer and leave this \
              application on the free plan",
-        );
-    }
-    if credentials.smtp().is_none() {
-        tracing::warn!(
-            "SMTP_URL is not set: email delivery is disabled and every message is written to \
-             the log instead, so verification, password reset, sign-in code, and invitation \
-             email reach nobody until it is",
         );
     }
 }

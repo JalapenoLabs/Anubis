@@ -87,7 +87,7 @@ The framework's consumers read at every call rather than once at boot, which is 
 | Sign-in providers | `auth::router_with(.., Options::new().credentials(&credentials))`: a provider is enabled the moment its client id and secret are both stored |
 | Error reports | `reporting::github::GitHub::new(Arc::new(credentials.clone()))`: `Credentials` is a `github::Credentials`, and records how GitHub answered against the token |
 
-`Credentials::from_config(&config)` is the environment's values read once, for tests and for an application that keeps its secrets in the environment. It reads exactly as the store does and refuses every write. Either way, a production process warns once its values are in hand when Stripe, its webhook secret, or the mail relay is missing.
+`Credentials::from_config(&config)` is the environment's values read once, for tests and for an application that keeps its secrets in the environment. It reads exactly as the store does and refuses every write. Either way, in production the credentials warn when they are built (or, for the store, loaded) if billing is off for want of Stripe's keys, and each mailer warns as it is built if it is falling back to the log.
 
 ## Every process keeps current
 

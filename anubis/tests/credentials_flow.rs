@@ -17,6 +17,7 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -266,6 +267,65 @@ async fn fake_relay() -> (u16, tokio::task::JoinHandle<String>) {
         mail_from
     });
     (port, session)
+}
+
+/// How many connections a [`counting_relay`] accepted, and how many messages it queued.
+#[derive(Debug, Clone, Default)]
+struct RelayCounts {
+    connections: Arc<AtomicUsize>,
+    messages: Arc<AtomicUsize>,
+}
+
+/// A relay that keeps every connection open for as many messages as it is sent.
+async fn counting_relay() -> (u16, RelayCounts) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port must be free");
+    let port = listener
+        .local_addr()
+        .expect("the relay has an address")
+        .port();
+    let counts = RelayCounts::default();
+
+    let counted = counts.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _peer)) = listener.accept().await {
+            counted.connections.fetch_add(1, Ordering::SeqCst);
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let mut in_data = false;
+                writer
+                    .write_all(b"220 relay.test ESMTP\r\n")
+                    .await
+                    .expect("the relay must greet");
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let command = line.to_ascii_uppercase();
+                    let answer = if in_data {
+                        if line != "." {
+                            continue;
+                        }
+                        in_data = false;
+                        counted.messages.fetch_add(1, Ordering::SeqCst);
+                        "250 queued"
+                    } else if command.starts_with("DATA") {
+                        in_data = true;
+                        "354 go ahead"
+                    } else if command.starts_with("QUIT") {
+                        break;
+                    } else {
+                        "250 ok"
+                    };
+                    let answered = writer.write_all(format!("{answer}\r\n").as_bytes()).await;
+                    if answered.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, counts)
 }
 
 /// A relay that refuses one kind of event, as a staff channel's queue might.
@@ -1247,6 +1307,68 @@ async fn a_verdict_about_a_replaced_value_is_dropped() {
         .expect("the row reads");
     assert!(refused_at.is_none(), "the replacement was never refused");
     assert!(notices(&harness.pool, operator_id).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_unrelated_change_keeps_the_relays_connection() {
+    let Some(database) = TestDatabase::create("credentials_mail_pool").await else {
+        return;
+    };
+    let pool = database.pool().await;
+    let (stripe_base, _stripe_log) = fake_stripe().await;
+    let config = config(&stripe_base, &SecretKey::generate());
+    let credentials = open_with(&pool, &config, Catalog::framework(), Relayed::default()).await;
+    let (port, counts) = counting_relay().await;
+
+    let mut connection = pool.get().await.expect("a connection");
+    let context = anubis::audit::Context::system();
+    let relay_url = format!("smtp://127.0.0.1:{port}");
+    for (name, value) in [
+        ("SMTP_URL", relay_url.as_str()),
+        ("MAIL_FROM", "Acme <a@acme.example>"),
+    ] {
+        credentials
+            .set(&mut connection, &context, name, value, None)
+            .await
+            .expect("stored");
+    }
+    credentials.refresh().await.expect("reloads");
+    let mailer = Mailer::from_credentials(&credentials);
+    let email = || {
+        Email::new(
+            EmailKind::Application("credentials_test"),
+            "someone@example.com",
+            "Hello",
+            "A message.",
+        )
+    };
+    mailer.send(email()).await.expect("the first email is sent");
+
+    // Stripe's key has nothing to do with mail: the relay's pooled connection
+    // carries the next email too.
+    credentials
+        .set(
+            &mut connection,
+            &context,
+            "STRIPE_SECRET_KEY",
+            "sk_test_unrelated_generated",
+            None,
+        )
+        .await
+        .expect("stored");
+    credentials.refresh().await.expect("reloads");
+    mailer
+        .send(email())
+        .await
+        .expect("the second email is sent");
+
+    // Spelled out, because Diesel's `RunQueryDsl::load` is also in scope.
+    assert_eq!(AtomicUsize::load(&counts.messages, Ordering::SeqCst), 2);
+    assert_eq!(
+        AtomicUsize::load(&counts.connections, Ordering::SeqCst),
+        1,
+        "the transport was rebuilt for a change that was not the relay's"
+    );
 }
 
 #[tokio::test]

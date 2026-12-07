@@ -367,7 +367,7 @@ The two secrets are [credentials](credentials.md): kept in the database, sealed,
 `STRIPE_SECRET_KEY` is the switch, and it follows the same posture as `SMTP_URL`:
 
 - **Unset** (the development default): every organization is on the free plan, `GET` keeps answering with `billing_enabled: false`, and checkout and portal answer `503` naming the key. The UI hides what cannot work.
-- **Production without it**: the application boots and warns once the credentials store has loaded. An application that does not charge yet should not be blocked on billing configuration.
+- **Production without it**: the application boots and warns when its credentials are built, or for the store, once it has loaded. An application that does not charge yet should not be blocked on billing configuration.
 - **Malformed**: a publishable key (`pk_...`) is refused by name, at boot from the environment and on the operator screen alike, because it is the key people reach for first and every call made with it would fail at Stripe. A key Stripe refuses is recorded with Stripe's words and operators are told.
 
 `STRIPE_WEBHOOK_SECRET` is the second switch, and it governs the receiver alone, read at every request:

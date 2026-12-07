@@ -174,7 +174,7 @@ Rotate on a schedule you can live with, and immediately if the key leaks. Rotati
 
 Leaving it unset keeps the log mailer in development and test, which is what makes `yarn dev` zero-configuration: the verification link is printed to the console.
 
-Production without `SMTP_URL` still boots, and logs a prominent warning once the credentials store has loaded that email delivery is disabled. A hard failure would block a first deploy that has nothing to email anyone about, and would turn a mail outage into an outage of the whole application. The warning names the flows that silently stop working: verification, password reset, sign-in codes, and invitations.
+Production without `SMTP_URL` still boots, and the mailer logs a prominent warning as it is built that email delivery is disabled: `Mailer::from_config` when the environment configures no relay, and `Mailer::from_credentials` when the store holds none. A hard failure would block a first deploy that has nothing to email anyone about, and would turn a mail outage into an outage of the whole application. The warning names the flows that silently stop working: verification, password reset, sign-in codes, and invitations.
 
 ### Failure behavior
 

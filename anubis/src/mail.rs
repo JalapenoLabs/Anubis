@@ -301,10 +301,20 @@ impl Mailer {
     /// Panics when a relay is configured and no tokio runtime is running; see
     /// [`Mailer::smtp`].
     pub fn from_config(config: &AppConfig) -> Result<Self, Error> {
-        match &config.smtp {
-            Some(smtp) => Self::build_smtp(smtp.url(), smtp.from(), smtp.dkim()),
-            None => Ok(Self::log()),
+        if let Some(smtp) = &config.smtp {
+            return Self::build_smtp(smtp.url(), smtp.from(), smtp.dkim());
         }
+
+        // A warning rather than a refusal: a first deploy that sends no email
+        // should not be blocked on mail configuration.
+        if config.environment.is_production() {
+            tracing::warn!(
+                "SMTP_URL is not set: email delivery is disabled and every message is written to \
+                 the log instead, so verification, password reset, sign-in code, and invitation \
+                 email reach nobody until it is",
+            );
+        }
+        Ok(Self::log())
     }
 
     /// A mailer that delivers through the relay kept in `credentials`.
@@ -319,6 +329,13 @@ impl Mailer {
     /// [`Mailer::smtp`] does.
     #[must_use]
     pub fn from_credentials(credentials: &Credentials) -> Self {
+        if credentials.is_production() && credentials.smtp().is_none() {
+            tracing::warn!(
+                "SMTP_URL is not set: email goes to the log instead, so verification, password \
+                 reset, sign-in code, and invitation email reach nobody until an operator \
+                 stores a relay",
+            );
+        }
         Self {
             backend: Backend::Stored(StoredSmtp {
                 credentials: credentials.clone(),
@@ -1059,5 +1076,62 @@ mod tests {
             .with_param("link", "second");
 
         assert_eq!(email.params.get("link").map(String::as_str), Some("second"));
+    }
+
+    /// Every log line written while it is the default subscriber.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("the capture lock must not be poisoned")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'writer self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn production_says_once_per_mailer_that_mail_goes_to_the_log_and_billing_is_off() {
+        // A throwaway key: production refuses to start without one.
+        let config = AppConfig::from_lookup(|name| match name {
+            "ANUBIS_ENV" => Some("production".to_owned()),
+            "ANUBIS_SECRET_KEY" => Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_owned()),
+            _ => None,
+        })
+        .expect("a production configuration parses");
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let credentials = crate::credentials::Credentials::from_config(&config);
+            let _from_config = Mailer::from_config(&config).expect("the log mailer builds");
+            let _from_credentials = Mailer::from_credentials(&credentials);
+        });
+
+        let logged = String::from_utf8(captured.0.lock().expect("unpoisoned").clone())
+            .expect("log lines are text");
+        assert_eq!(
+            logged.matches("STRIPE_SECRET_KEY is not set").count(),
+            1,
+            "{logged}"
+        );
+        assert_eq!(logged.matches("SMTP_URL is not set").count(), 2, "{logged}");
     }
 }

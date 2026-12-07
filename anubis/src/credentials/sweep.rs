@@ -91,10 +91,12 @@ impl Credentials {
 
         // Queued first, so a pass that fails and runs out of attempts still
         // leaves tomorrow's waiting. A retry of this one finds it there and
-        // queues no other.
+        // queues no other. The connection goes back to the pool at once,
+        // because each check below takes one of its own to record.
         let backing = self.backing()?;
         let mut connection = backing.pool.get().await?;
         schedule(&mut connection, Utc::now() + CHECK_INTERVAL).await?;
+        drop(connection);
 
         let names: Vec<String> = self
             .catalog()
@@ -113,6 +115,7 @@ impl Credentials {
             }
         }
 
+        let mut connection = backing.pool.get().await?;
         warn_about_expiries(&mut connection, backing, self.catalog()).await?;
         Ok(())
     }
