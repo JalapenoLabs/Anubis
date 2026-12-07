@@ -18,7 +18,7 @@ type Props = {
 export function AuthLayout(props: Props) {
   const { t } = useTranslation()
 
-  return <main className='flex min-h-screen items-center justify-center p-6'>
+  return <main className='flex min-h-screen items-center justify-center p-4 sm:p-6'>
     <div className='w-full max-w-md'>
       <div className='relaxed text-center'>
         <h1 className='title'>{

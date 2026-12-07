@@ -28,9 +28,16 @@
     margin-bottom: 0.75rem;
   }
 
-  /* Bulma-style horizontal layout helpers. */
+  /* Bulma-style horizontal layout helpers.
+
+     Every one of them wraps. A level is a row of things that belong beside
+     each other when there is room, and a heading next to its button is the
+     shape half this application is built from: on a phone there is no room,
+     and a row that cannot wrap pushes the page sideways instead. Wrapping
+     costs a desktop layout nothing, because a row that fits never wraps. */
   .level {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 1rem;
@@ -38,6 +45,7 @@
 
   .level-left {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: flex-start;
     gap: 1rem;
@@ -45,6 +53,7 @@
 
   .level-center {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: center;
     gap: 1rem;
@@ -52,6 +61,7 @@
 
   .level-right {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: flex-end;
     gap: 1rem;

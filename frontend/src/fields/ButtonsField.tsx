@@ -34,8 +34,13 @@ export function ButtonsField<Values extends FieldValues>(props: Props<Values>) {
     error={errorMessage}
     className={props.className}
   >
+    {/* HeroUI's group is one nowrap row, and a row of options is exactly what
+        a narrow field has no room for, so the group scrolls inside the field
+        rather than widening it. The segmented look survives, which wrapping
+        would not: a wrapped group draws its rounded ends mid-row. */}
     <ButtonGroup
       id={fieldId}
+      className='max-w-full overflow-x-auto'
       role='radiogroup'
       aria-label={props.label}
       aria-required={props.isRequired}

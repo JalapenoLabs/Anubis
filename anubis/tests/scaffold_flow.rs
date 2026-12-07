@@ -254,11 +254,16 @@ fn scaffolding_two_models_writes_a_full_stack_slice() {
     assert_anchored(&application, "🐺 anubis:routes", "<ProjectsPage />");
 
     // Only the chain's root reaches the navigation: a nested model is opened
-    // from the record that owns it.
+    // from the record that owns it. The entry lands in the one list the shell
+    // renders from twice, so it shows up inline and in the collapsed menu.
     let shell = read(&app.join("frontend/src/components/AppShell.tsx"));
-    assert!(shell.contains("t('projects.navLink')"), "{shell}");
+    assert!(
+        shell.contains("{ to: UrlTree.projects, label: t('projects.navLink') },"),
+        "{shell}",
+    );
     assert!(!shell.contains("t('goals.navLink')"), "{shell}");
     assert_anchored(&shell, "🐺 anubis:nav", "UrlTree.projects");
+    assert!(shell.contains("navLinks.map"), "{shell}");
 
     let i18n = read(&app.join("frontend/src/i18n.ts"));
     assert!(i18n.contains("import goalsEnUS from './locales/models/goals.en-US.json'"));

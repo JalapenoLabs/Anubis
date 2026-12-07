@@ -26,4 +26,9 @@ export const RICH_TEXT_PROSE = [
   '[&_code]:font-mono [&_code]:text-small',
   '[&_a]:text-primary [&_a]:underline',
   '[&_hr]:my-4 [&_hr]:border-default-200',
+  // A pasted image and a pasted table both arrive at their natural width,
+  // which on a phone is wider than the screen. The image scales down; the
+  // table keeps its columns and scrolls inside its own box.
+  '[&_img]:h-auto [&_img]:max-w-full',
+  '[&_table]:my-2 [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto',
 ].join(' ')

@@ -118,7 +118,9 @@ export function AvatarCard(props: Props) {
       <h3 className='compact text-xl font-semibold'>{
           t('settings.profile.avatarTitle')
         }</h3>
-      <div className='level-left items-start'>
+      {/* The picture sits beside its controls when there is room and above
+          them when there is not; the controls own whatever width is left. */}
+      <div className='flex flex-col items-start gap-4 sm:flex-row'>
         <Avatar
           size='lg'
           showFallback
@@ -126,7 +128,7 @@ export function AvatarCard(props: Props) {
           src={previewUrl ?? api.avatarUrl(props.user)}
           name={props.user.email.slice(0, 2).toUpperCase()}
         />
-        <div className='w-full'>
+        <div className='w-full min-w-0'>
           <p className='compact opacity-70'>{
               t('settings.profile.avatarHelp')
             }</p>

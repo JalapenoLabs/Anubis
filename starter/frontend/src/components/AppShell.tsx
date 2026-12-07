@@ -24,6 +24,9 @@ import {
   NavbarBrand,
   NavbarContent,
   NavbarItem,
+  NavbarMenu,
+  NavbarMenuItem,
+  NavbarMenuToggle,
 } from '@heroui/react'
 import { NotificationBell } from '@jalapenolabs/anubis'
 import { Breadcrumbs } from './Breadcrumbs'
@@ -44,6 +47,17 @@ type Props = {
   /** The page's trail, rendered above the content. */
   breadcrumbs?: Breadcrumb[]
   children: ReactNode
+}
+
+/**
+ * One primary navigation entry, rendered into the bar and into the menu.
+ *
+ * `to` doubles as the React key, because two entries pointing at the same
+ * screen would be the same entry.
+ */
+type NavLink = {
+  to: string
+  label: string
 }
 
 /**
@@ -68,6 +82,25 @@ export function AppShell(props: Props) {
   const { refresh } = useCurrentUser()
   const { memberships, current, selectTeam } = useTeamContext()
   const [ isCreatingOrganization, setIsCreatingOrganization ] = useState(false)
+  const [ isMenuOpen, setIsMenuOpen ] = useState(false)
+
+  // Both navigations render from this one list: the inline links a wide
+  // viewport shows, and the collapsed menu a narrow one opens. `anubis
+  // scaffold model` adds a model by inserting one entry at the anchor, so a
+  // scaffold reaches both surfaces without the generator knowing either exists.
+  const navLinks: NavLink[] = [
+    { to: UrlTree.creativeConcepts, label: t('creativeConcepts.navLink') },
+    // 🐺 anubis:nav
+  ]
+
+  // The team-scoped screens come last, because they need a selected team and
+  // a scaffolded model never does.
+  if (current) {
+    navLinks.push(
+      { to: getTeamDevelopersUrl(current.team.id), label: t('developers.navLink') },
+      { to: getTeamSettingsUrl(current.team.id), label: t('team.settings.navLink') },
+    )
+  }
 
   function onSwitcherAction(key: string | number) {
     const action = String(key)
@@ -128,18 +161,36 @@ export function AppShell(props: Props) {
 
   return <div className='min-h-screen'>
     {/* `lg` is 1024px, which is `max-w-5xl` on the content below, and both
-        carry the same 24px of inner padding. The brand and the page heading
-        therefore share one left edge; a wider bar would hang the navigation
-        outside the column every page is written in. */}
-    <Navbar isBordered maxWidth='lg'>
-      <NavbarBrand className='gap-4'>
+        carry the same inner padding, narrowing together on a phone. The brand
+        and the page heading therefore share one left edge at every width; a
+        wider bar would hang the navigation outside the column every page is
+        written in. */}
+    <Navbar
+      isBordered
+      maxWidth='lg'
+      classNames={{ wrapper: 'px-4 sm:px-6' }}
+      isMenuOpen={isMenuOpen}
+      onMenuOpenChange={setIsMenuOpen}
+    >
+      {/* The bar keeps what a phone still needs at a tap: the brand, the team
+          the session is scoped to, notifications, and the account menu. Only
+          the page links collapse. */}
+      <NavbarMenuToggle
+        className='lg:hidden'
+        srOnlyText={
+          isMenuOpen
+            ? t('common.closeNavigation')
+            : t('common.openNavigation')
+        }
+      />
+      <NavbarBrand className='gap-3 sm:gap-4'>
         <Link to={UrlTree.root} className='text-lg font-bold'>{
             t('app.title')
           }</Link>
         <Dropdown placement='bottom-start'>
           <DropdownTrigger>
-            <Button size='sm' variant='flat'>
-              <span>{
+            <Button size='sm' variant='flat' className='max-w-36'>
+              <span className='truncate'>{
                   current
                     ? current.team.name
                     : t('team.switcher.noTeams')
@@ -202,34 +253,15 @@ export function AppShell(props: Props) {
           </DropdownMenu>
         </Dropdown>
       </NavbarBrand>
-      <NavbarContent justify='end'>
-        <NavbarItem>
-          <Link to={UrlTree.creativeConcepts} className='opacity-80 hover:opacity-100'>{
-              t('creativeConcepts.navLink')
-            }</Link>
-        </NavbarItem>
-        {/* 🐺 anubis:nav */}
-        { current
-          ? <NavbarItem>
-              <Link
-                to={getTeamDevelopersUrl(current.team.id)}
-                className='opacity-80 hover:opacity-100'
-              >{
-                  t('developers.navLink')
+      <NavbarContent justify='end' className='gap-3 sm:gap-4'>
+        {
+          navLinks.map((link) => (
+            <NavbarItem key={link.to} className='hidden lg:flex'>
+              <Link to={link.to} className='opacity-80 hover:opacity-100'>{
+                  link.label
                 }</Link>
             </NavbarItem>
-          : null
-        }
-        { current
-          ? <NavbarItem>
-              <Link
-                to={getTeamSettingsUrl(current.team.id)}
-                className='opacity-80 hover:opacity-100'
-              >{
-                  t('team.settings.navLink')
-                }</Link>
-            </NavbarItem>
-          : null
+          ))
         }
         <NavbarItem>
           <NotificationBell
@@ -275,8 +307,23 @@ export function AppShell(props: Props) {
           </Dropdown>
         </NavbarItem>
       </NavbarContent>
+      <NavbarMenu>
+        {
+          navLinks.map((link) => (
+            <NavbarMenuItem key={link.to}>
+              <Link
+                to={link.to}
+                className='block w-full py-1 text-lg'
+                onClick={() => setIsMenuOpen(false)}
+              >{
+                  link.label
+                }</Link>
+            </NavbarMenuItem>
+          ))
+        }
+      </NavbarMenu>
     </Navbar>
-    <main className='container mx-auto max-w-5xl p-6'>
+    <main className='container mx-auto max-w-5xl p-4 sm:p-6'>
       { props.breadcrumbs?.length
         ? <div className='relaxed'>
             <Breadcrumbs items={props.breadcrumbs} />

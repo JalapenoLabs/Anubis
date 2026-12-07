@@ -67,7 +67,10 @@ export function InviteMemberCard(props: Props) {
           props.title
         }</h3>
       <form onSubmit={onInvite}>
-        <div className='level items-start'>
+        {/* An email, a role, and a button: one row when there is room for
+            three, a column when there is not. A level would wrap the pieces
+            one at a time and leave the role box stranded beside the button. */}
+        <div className='flex flex-col gap-4 sm:flex-row sm:items-start'>
           <Input
             type='email'
             label={t('common.email')}
@@ -77,7 +80,7 @@ export function InviteMemberCard(props: Props) {
           />
           <Select
             label={t('team.members.role')}
-            className='w-48 shrink-0'
+            className='w-full sm:w-48 sm:shrink-0'
             selectedKeys={[ role ]}
             onSelectionChange={(keys) => {
               const [ first ] = Array.from(keys)
@@ -97,7 +100,7 @@ export function InviteMemberCard(props: Props) {
           <Button
             type='submit'
             color='primary'
-            className='shrink-0 self-center'
+            className='self-center sm:shrink-0'
             isDisabled={!email.trim() || isInviting}
             isLoading={isInviting}
           >

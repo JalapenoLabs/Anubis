@@ -114,7 +114,8 @@ feature categories are on the left.
 | **Testing** | Ships | Unit tests, narrative integration suites against real Postgres, concurrency and adversarial suites, Vitest on both packages, and Playwright end to end |
 | **i18n** | Partial | i18next throughout and per-model locale files emitted by the scaffolder. English is the only bundled locale |
 | **Three-level ownership** | Ships | `Task Goal,Project,Team` generates. Handlers authorize every hop of the chain, the team is read off the chain's root rather than copied onto the row, and a nested model owns the show page its own children attach to. A fourth link is refused by name |
-| **Themes, dark mode, mobile navigation** | Not yet | One Tailwind and HeroUI look, a desktop navbar, no theme engine |
+| **Responsive shell** | Ships | HeroUI's navbar collapse, with the scaffolded links feeding the bar and the mobile menu from one list, and a responsive pass over every core and scaffolded screen |
+| **Themes and dark mode** | Not yet | One Tailwind and HeroUI look, no theme engine |
 | **Admin panel, impersonation, onboarding wizard** | Not yet | No equivalent of Bullet Train's Avo integration or "become user" |
 | **Conversations** | Not yet | Tracked for after M5 |
 | **Published packages** | Not yet | Applications depend on the framework from git until the crate and the npm package publish |

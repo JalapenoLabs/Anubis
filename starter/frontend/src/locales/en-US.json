@@ -9,6 +9,8 @@
     "email": "Email",
     "password": "Password",
     "accountMenu": "Account menu",
+    "openNavigation": "Open the navigation menu",
+    "closeNavigation": "Close the navigation menu",
     "signOut": "Sign out",
     "save": "Save",
     "cancel": "Cancel",

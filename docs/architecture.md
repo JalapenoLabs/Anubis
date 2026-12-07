@@ -56,6 +56,12 @@ Rotating without that cost needs a dual-key read path: a second variable holding
 | Unit and component tests | Vitest, with Testing Library over happy-dom. See [testing.md](testing.md#frontend-tests) |
 | E2E tests | Playwright |
 
+### The application shell
+
+`frontend/src/components/AppShell.tsx` is the signed-in frame: a HeroUI `Navbar`, the breadcrumb trail, and the page. It follows HeroUI's collapse pattern. The bar keeps what a phone still needs at a tap, namely the brand, the team switcher, the notification bell, and the account menu; only the page links collapse, into a `NavbarMenu` a `NavbarMenuToggle` opens below `lg`. The bar and the page column narrow together, so the brand and the page heading share one left edge at every width.
+
+**Both navigations render from one list.** The shell builds a `navLinks` array of `{ to, label }` and maps it twice, once into `NavbarItem`s the bar shows from `lg` up and once into `NavbarMenuItem`s the menu shows. The `// 🐺 anubis:nav` anchor closes that array, so `anubis scaffold model` adds a screen by inserting a single entry and both surfaces pick it up. An application adding a link by hand writes it in the same array, never in the JSX. A link needing the selected team is pushed after the anchor, because a scaffolded model never needs one and the team-scoped screens come last.
+
 Route guards preserve where the user was headed. When the auth guard turns a signed-out visitor away, it sends them to `/sign-in?next=<path>`, and the guest guard returns them to that path the moment a session exists. The destination rides in the query string because the flow that needs it most, an invitation link opened from an email, is a cold page load that router state would not survive. Every destination passes through `sanitizeDestination` in the app's `urls.ts`, which accepts root-relative paths only, so the parameter cannot become an open redirect.
 
 ## Packaging

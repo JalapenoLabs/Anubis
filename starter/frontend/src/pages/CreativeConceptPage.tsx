@@ -81,7 +81,9 @@ export function CreativeConceptPage() {
   return <AppShell user={user} breadcrumbs={breadcrumbs}>
     <div className='relaxed'>
       <div className='level'>
-        <h2 className='title'>{
+        {/* A record's own name is the one heading here that is user-written,
+            so it breaks rather than pushing the page sideways. */}
+        <h2 className='title min-w-0 break-words'>{
             record?.name ?? t('common.loading')
           }</h2>
         { mayDestroy
