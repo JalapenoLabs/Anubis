@@ -82,7 +82,7 @@ pub use release::announce_release;
 pub use routes::router;
 
 use crate::jobs;
-use crate::reporting::redact;
+use crate::reporting::{is_secret_name, redact};
 use crate::schema::{staff_channel_deliveries, staff_channels};
 
 /// The permission subject operators are granted to read and manage staff channels.
@@ -97,6 +97,9 @@ use crate::schema::{staff_channel_deliveries, staff_channels};
 ///     Platform::StaffChannel: [manage]
 /// ```
 pub const SUBJECT: &str = "Platform::StaffChannel";
+
+/// What a value under a secret-named key reads as once masked, as `redact` writes it.
+const SECRET_MASK: &str = "[redacted]";
 
 /// Where an operator's notice about a paused channel leads by default.
 ///
@@ -169,7 +172,10 @@ async fn emit_value(
 
 /// `value` with every string in it, at any depth, passed through [`redact`].
 ///
-/// Keys are left alone: they are the payload's shape, written by code.
+/// Text is masked by shape, and a value under a secret-named key
+/// (`password`, `token`, `api_key`) is masked whatever it looks like, since
+/// in structured data the name sits apart from the value it describes. Keys
+/// themselves are left alone: they are the payload's shape, written by code.
 fn redacted(value: JsonValue) -> JsonValue {
     match value {
         JsonValue::String(text) => JsonValue::String(redact(&text)),
@@ -177,7 +183,14 @@ fn redacted(value: JsonValue) -> JsonValue {
         JsonValue::Object(entries) => JsonValue::Object(
             entries
                 .into_iter()
-                .map(|(key, value)| (key, redacted(value)))
+                .map(|(key, value)| {
+                    let masked = if is_secret_name(&key) && !value.is_null() {
+                        JsonValue::String(SECRET_MASK.to_owned())
+                    } else {
+                        redacted(value)
+                    };
+                    (key, masked)
+                })
                 .collect(),
         ),
         other @ (JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_)) => other,
@@ -194,15 +207,28 @@ mod tests {
     fn a_payload_is_redacted_at_every_depth_before_it_is_stored() {
         let payload = json!({
             "name": "ada@example.com",
-            "nested": { "note": "Authorization: Bearer abcdefghijklmnop" },
+            "nested": { "note": "Authorization: Bearer abcdefghijklmnop", "password": "plain" },
             "list": ["token=hunter2", 3, true, null],
+            "API_KEY": 123_456,
+            "session": null,
         });
 
         let masked = redacted(payload).to_string();
 
-        for secret in ["ada@example.com", "abcdefghijklmnop", "hunter2"] {
+        for secret in [
+            "ada@example.com",
+            "abcdefghijklmnop",
+            "hunter2",
+            "plain",
+            "123456",
+        ] {
             assert!(!masked.contains(secret), "{secret} leaked into {masked}");
         }
+        assert!(masked.contains(r#""password":"[redacted]""#), "{masked}");
+        assert!(
+            masked.contains(r#""session":null"#),
+            "nothing to mask: {masked}"
+        );
         assert!(
             masked.contains(r#""list":["token=[redacted]",3,true,null]"#),
             "{masked}"

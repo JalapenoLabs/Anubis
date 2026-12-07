@@ -4,7 +4,7 @@
 import { App } from '../../App'
 
 // Utility
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor } from '@testing-library/react'
 
 // Misc
@@ -156,5 +156,85 @@ describe('NewStaffChannelPage', () => {
 
     expect(await screen.findByRole('heading', { name: /Errors/ })).toBeDefined()
     expect(await screen.findByText('Nothing has been sent yet.')).toBeDefined()
+  })
+})
+
+describe('StaffChannelPage', () => {
+  const live = channel({})
+  const emptyLog = {
+    status: 200,
+    body: {
+      deliveries: [],
+      pagination: { page: 1, limit: 25, total_items: 0, total_pages: 0 },
+    },
+  }
+
+  it('should keep an unsaved edit when the channel is paused (regression)', async () => {
+    // The server's list follows the pause, as the real one does, so the page
+    // receives a changed channel underneath the edit.
+    let stored = live
+    const respond = (body: unknown) => new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+    vi.stubGlobal('fetch', async (input: Request | string | URL) => {
+      const request = input instanceof Request
+        ? input
+        : new Request(new URL(String(input), 'http://localhost'))
+      const { pathname } = new URL(request.url, 'http://localhost')
+      const answers: Record<string, () => unknown> = {
+        '/auth/me': () => ({ user: user([ 'operator' ]) }),
+        '/tenancy/memberships': () => ({ organizations: []}),
+        '/platform/staff-channel-events': () => ({ events: EVENTS }),
+        '/platform/staff-channels': () => ({ staff_channels: [ stored ]}),
+        [`/platform/staff-channels/${live.id}`]: () => {
+          stored = { ...live, active: false }
+          return { staff_channel: stored }
+        },
+        [`/platform/staff-channels/${live.id}/deliveries`]: () => emptyLog.body,
+      }
+      const answer = answers[pathname]
+      if (!answer) {
+        console.debug('the pause test has no response for', pathname)
+        return new Response('{}', { status: 404 })
+      }
+      return respond(answer())
+    })
+
+    renderWithProviders(<App />, `/operator/staff-channels/${live.id}`)
+
+    const name = await screen.findByLabelText(/^Name/)
+    fireEvent.change(name, { target: { value: 'Critical errors' }})
+    fireEvent.click(screen.getByRole('button', { name: 'Actions' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Pause' }))
+
+    expect(await screen.findByText('Channel paused.')).toBeDefined()
+    await waitFor(() => {
+      expect(screen.getAllByText('Paused').length).toBeGreaterThan(0)
+    })
+    expect(screen.getByLabelText(/^Name/)).toHaveProperty('value', 'Critical errors')
+  })
+
+  it('should say the channels could not be loaded rather than leave the page (regression)', async () => {
+    stubFetch({
+      '/auth/me': {
+        status: 200,
+        body: { user: user([ 'operator' ]) },
+      },
+      '/tenancy/memberships': {
+        status: 200,
+        body: { organizations: []},
+      },
+      '/platform/staff-channel-events': {
+        status: 200,
+        body: { events: EVENTS },
+      },
+      '/platform/staff-channels': { status: 500 },
+    })
+
+    renderWithProviders(<App />, `/operator/staff-channels/${live.id}`)
+
+    expect(await screen.findByText('The staff channels could not be loaded.')).toBeDefined()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeDefined()
   })
 })

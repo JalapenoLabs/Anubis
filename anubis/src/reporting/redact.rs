@@ -47,6 +47,7 @@ use regex::Regex;
 /// Compiled once per process: a regex is expensive to build and cheap to run,
 /// and this runs on every report.
 static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    let secret_field = format!(r#"(?i)\b({SECRET_NAMES})\b(["']?\s*[:=]\s*["']?)[^\s"'&,;}}]+"#);
     [
         (
             r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
@@ -60,10 +61,7 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+):[^\s@/]+@",
             "${1}:[redacted]@",
         ),
-        (
-            r#"(?i)\b(password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|id_token|api_?key|session|session_?id|csrf)\b(["']?\s*[:=]\s*["']?)[^\s"'&,;}]+"#,
-            "${1}${2}[redacted]",
-        ),
+        (secret_field.as_str(), "${1}${2}[redacted]"),
         (
             r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}",
             "${1} [redacted]",
@@ -88,6 +86,26 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     })
     .collect()
 });
+
+/// The names a field holding a secret goes by, as one alternation.
+///
+/// Shared by the rule that masks `password=...` in text and by
+/// [`is_secret_name`], which a structured payload's keys are checked against.
+const SECRET_NAMES: &str = "password|passwd|pwd|secret|client_secret|token|access_token|\
+    refresh_token|id_token|api_?key|session|session_?id|csrf";
+
+/// A whole field name that is one of [`SECRET_NAMES`], case ignored.
+static SECRET_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!("(?i)^(?:{SECRET_NAMES})$")).expect("the secret names are a valid pattern")
+});
+
+/// Whether `name` is one a field holding a secret goes by, such as `password` or `api_key`.
+///
+/// For structured data, where a value sits under its name rather than beside
+/// it in text: a value under such a name is a secret whatever it looks like.
+pub(crate) fn is_secret_name(name: &str) -> bool {
+    SECRET_NAME.is_match(name.trim())
+}
 
 /// Masks every secret-shaped span of `text`; see the module docs for which.
 ///

@@ -76,6 +76,25 @@ export function StaffChannelPage() {
     </AppShell>
   }
 
+  // A list that failed to load says so, rather than reading as a channel
+  // that is gone.
+  if (staffChannels.error) {
+    return <AppShell user={user}>
+      <Card className='relaxed'>
+        <CardBody className='level'>
+          <p className='opacity-80'>{
+              t('staffChannels.loadFailed')
+            }</p>
+          <Button variant='flat' onPress={staffChannels.refresh}>
+            <span>{
+                t('common.tryAgain')
+              }</span>
+          </Button>
+        </CardBody>
+      </Card>
+    </AppShell>
+  }
+
   const channel = staffChannels.channels.find((candidate) => candidate.id === channelId)
   if (!channel) {
     // A channel removed meanwhile, or never this deployment's: one level up.
@@ -99,7 +118,6 @@ export function StaffChannelPage() {
       onDelete={staffChannels.remove}
       onSendTest={staffChannels.sendTest}
     />
-    <StaffChannelDeliveries channelId={channel.id} />
   </AppShell>
 }
 
@@ -122,6 +140,8 @@ function EditStaffChannel(props: EditProps) {
   const [ errorMessage, setErrorMessage ] = useState<string | null>(null)
   const [ isActing, setIsActing ] = useState(false)
   const [ isDeleting, setIsDeleting ] = useState(false)
+  // Moved after a test is queued, so the log reads it at once.
+  const [ logVersion, setLogVersion ] = useState(0)
 
   const form = useForm<StaffChannelFormValues>({
     resolver,
@@ -135,8 +155,9 @@ function EditStaffChannel(props: EditProps) {
   })
   const eventTypes = useWatch({ control: form.control, name: 'eventTypes' })
 
-  // A save, or another operator's edit, changes the channel underneath the
-  // form; the form follows what the server has.
+  // A save, a pause, or another operator's edit changes the channel
+  // underneath the form; untouched fields follow what the server has, and
+  // fields the operator is still editing keep their text.
   const { reset } = form
   useEffect(() => {
     reset({
@@ -144,7 +165,7 @@ function EditStaffChannel(props: EditProps) {
       kind: channel.kind,
       address: channel.address,
       eventTypes: channel.eventTypes,
-    })
+    }, { keepDirtyValues: true })
   }, [ channel, reset ])
 
   const onSave = form.handleSubmit(async (values) => {
@@ -184,7 +205,10 @@ function EditStaffChannel(props: EditProps) {
 
   function onAction(key: string | number) {
     const actions = {
-      test: () => act(() => props.onSendTest(channel.id), t('staffChannels.testQueued')),
+      test: () => act(async () => {
+        await props.onSendTest(channel.id)
+        setLogVersion((version) => version + 1)
+      }, t('staffChannels.testQueued')),
       pause: () => act(() => props.onUpdate(channel.id, { active: false }), t('staffChannels.paused')),
       resume: () => act(() => props.onUpdate(channel.id, { active: true }), t('staffChannels.resumed')),
       delete: () => setIsDeleting(true),
@@ -347,6 +371,7 @@ function EditStaffChannel(props: EditProps) {
         </CardBody>
       </Card>
     </form>
+    <StaffChannelDeliveries channelId={channel.id} version={logVersion} />
     <DeleteStaffChannelModal
       channel={isDeleting ? channel : null}
       onClose={() => setIsDeleting(false)}

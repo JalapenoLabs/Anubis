@@ -2,7 +2,7 @@
 
 Operators want the events that matter in their own team channels: a new error report, a sign-up, a refused credential, a release going live. A staff channel is one Slack or Discord channel the deployment posts those events to, and `anubis::staff_channels` is the whole feature.
 
-It is built in and blank: no channel exists until an operator adds one, any number may exist, and each chooses its own events from none. A team might keep one channel for errors and refused credentials and another for sign-ups and releases. A deployment that adds no channel posts nothing and pays one indexed query per event.
+It is built in and blank: no channel exists until an operator adds one, any number may exist, and each chooses its own events from none. A team might keep one channel for errors and refused credentials and another for sign-ups and releases. A deployment that adds no channel posts nothing and pays one query of a table holding a handful of rows per event.
 
 Staff channels are the operators' feed, on the platform tier. A team's own events reach its own Discord or Slack through [outgoing webhooks](webhooks.md), which share the message renderer and the declaration described below.
 
@@ -79,7 +79,7 @@ anubis::staff_channels::emit(connection, "server.created", &json!({ "name": serv
 
 A run posts one message to one channel and then queues the next run. Three rules decide what that message is and when it goes.
 
-**One run per channel.** The channel's row names the run under way, taken under the row's lock, so two workers (or two processes) never post to one channel at once. An event arriving while a run is posting, or due to, is left to that run; one arriving while the next run waits for later (a burst's minute, a backoff) plans in its place when it is due sooner, so news is never held behind another kind's minute, and a burst's events still queue one later run between them. A run whose job was lost is taken over by the next event once it is fifteen minutes overdue.
+**One run per channel, and only a run posts.** The channel's row names the run under way, taken under the row's lock, so two workers (or two processes) never post to one channel at once. An event's job never posts itself: when a run is posting or due, the event is left to it, and otherwise the job queues a run for when the event is due, ahead of one waiting for later (a burst's minute, a backoff), so news is never held behind another kind's minute and a burst's events still queue one later run between them. A run's job carries the run's id, so when a run fails part way (the database blips while it records a post) the queue's retry resumes it, posting again at worst. A run whose job is gone altogether is taken over by the next event once it is fifteen minutes overdue.
 
 **Paced to the service.** Nothing is posted before the channel's `next_send_at`. Slack documents one message a second per channel for an incoming webhook, so every channel waits at least a second between posts. Discord reports its buckets in each answer's `X-RateLimit-Remaining` and `X-RateLimit-Reset-After`, and a post that spent the bucket waits for its reset. Either service's `429` waits its `Retry-After`, held to an hour at most. A run that has to wait queues the next run for that moment rather than holding a worker.
 
@@ -93,7 +93,7 @@ A run posts one message to one channel and then queues the next run. Three rules
 
 A summary names the first ten events by their own titles. One event that waited alone goes as itself. Other kinds are not held back by a burst, and a test is never folded. In the log, a folded delivery reads `folded`, with the time its summary was sent.
 
-**Every message is redacted.** The payload is passed through `reporting::redact` before it is stored, every string at every depth, and the rendered message (its title, body, fields, and link) passes through it again before it leaves, so an application's renderer cannot leak what it was handed: credential headers, bearer and basic credentials, secret-named fields, credentials in a URL, vendor key shapes, JSON web tokens, private keys, and every email address. Discord receives the message as one embed with markdown escaped and mentions suppressed, Slack as Block Kit with its control characters escaped; both are `anubis::chat::ChatMessage`'s rendering, the one outgoing webhooks use.
+**Every message is redacted.** The payload is passed through `reporting::redact` before it is stored, every string at every depth, a value under a secret-named key (`password`, `token`, `api_key`, and the rest of redaction's list) masked whatever it looks like, and the rendered message (its title, body, fields, and link) passes through it again before it leaves, so an application's renderer cannot leak what it was handed: credential headers, bearer and basic credentials, secret-named fields, credentials in a URL, vendor key shapes, JSON web tokens, private keys, and every email address. Discord receives the message as one embed with markdown escaped and mentions suppressed, Slack as Block Kit with its control characters escaped; both are `anubis::chat::ChatMessage`'s rendering, the one outgoing webhooks use.
 
 ### When a post fails
 

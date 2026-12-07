@@ -365,7 +365,10 @@ fn behind_the_spa(app: Router, config: &AppConfig) -> Router {
 /// Records the version this process was built with, posting `release.live` the first time.
 ///
 /// Only the first boot of a version announces it, so instances booting
-/// together, and an old one restarting mid-rollout, post nothing. A version
+/// together, and an old one restarting mid-rollout, post nothing. The starter
+/// announces its crate's version, so a release is news only when that
+/// version moves: bump it with each release, or pass the version file your
+/// release writes (`include_str!`) instead. A version
 /// that cannot be recorded is logged rather than stopping the boot: the
 /// announcement is news, not something the application needs to serve.
 async fn announce_release(pool: &db::DbPool) {

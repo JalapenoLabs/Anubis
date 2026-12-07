@@ -379,7 +379,7 @@ impl StaffChannels {
                 } else {
                     None
                 };
-                let changes = changes(&before, &edited);
+                let changes = changes(&before, &edited, destination.is_some());
                 if changes.is_empty() {
                     return Ok((before, false));
                 }
@@ -630,7 +630,11 @@ struct Edited {
 }
 
 /// The audit change set from `before` to `after`, naming only what moved.
-fn changes(before: &ChannelRow, after: &Edited) -> audit::Changes {
+///
+/// A replaced address is named even when it shows the same as the one it
+/// replaced: a new token for the same channel, or a changed query, hides the
+/// same way, and is still a new address.
+fn changes(before: &ChannelRow, after: &Edited, address_replaced: bool) -> audit::Changes {
     let mut changes = audit::Changes::new();
     if after.name != before.name {
         changes = changes.field("name", before.name.as_str(), after.name.as_str());
@@ -645,7 +649,7 @@ fn changes(before: &ChannelRow, after: &Edited) -> audit::Changes {
     if after.active != before.active {
         changes = changes.field("active", before.active, after.active);
     }
-    if after.shown_address != before.shown_address {
+    if address_replaced || after.shown_address != before.shown_address {
         changes = changes.field(
             "address",
             before.shown_address.as_str(),

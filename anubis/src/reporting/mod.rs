@@ -102,6 +102,8 @@ pub use fingerprint::{FINGERPRINT_CHARS, fingerprint, normalize, significant_fra
 pub use issue::{clip, title};
 #[doc(inline)]
 pub use redact::redact;
+// The staff channels mask a structured payload's secret-named values with it.
+pub(crate) use redact::is_secret_name;
 #[doc(inline)]
 pub use store::{
     ErrorReport, MAX_ISSUES_PER_WINDOW, Outcome, State, new_since, recent, record, seen,

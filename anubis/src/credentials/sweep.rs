@@ -482,6 +482,10 @@ async fn record_refusal(
     }
     // A name nobody declared is its owner's to tell people about.
     let Some(label) = about.label else {
+        tracing::debug!(
+            credential.name = about.name,
+            "{{credential.name}} is not declared, so its refusal is recorded and not announced",
+        );
         return Ok(());
     };
     let title = format!("{label} was refused");

@@ -98,6 +98,8 @@ fn unlock<Guarded>(guarded: &Mutex<Guarded>) -> MutexGuard<'_, Guarded> {
 struct Posted {
     /// The first path segment, which names the channel in these tests.
     receiver: String,
+    /// The rest of the path, the token among it.
+    rest: String,
     body: Value,
 }
 
@@ -180,6 +182,16 @@ impl FakeServices {
             .collect()
     }
 
+    /// The paths `receiver` was posted at, after its name, oldest first.
+    fn paths_taken_by(&self, receiver: &str) -> Vec<String> {
+        unlock(&self.state)
+            .posted
+            .iter()
+            .filter(|posted| posted.receiver == receiver)
+            .map(|posted| posted.rest.clone())
+            .collect()
+    }
+
     /// Waits until `receiver` has been sent `count` posts, answering them.
     async fn await_posts(&self, receiver: &str, count: usize) -> Vec<Value> {
         let waited = tokio::time::timeout(SETTLE_TIMEOUT, async {
@@ -204,13 +216,14 @@ impl FakeServices {
 /// Records a post and answers it the way its receiver was scripted to, or accepts it.
 async fn take(
     State(state): State<Arc<Mutex<Services>>>,
-    Path((receiver, _rest)): Path<(String, String)>,
+    Path((receiver, rest)): Path<(String, String)>,
     body: String,
 ) -> impl IntoResponse {
     let mut state = unlock(&state);
     let body: Value = serde_json::from_str(&body).expect("every post is JSON");
     state.posted.push(Posted {
         receiver: receiver.clone(),
+        rest,
         body,
     });
     let scripted = state
@@ -460,6 +473,7 @@ fn events() -> Events {
             ChatMessage::new(format!("{name} was ordered"))
                 .body(note)
                 .field("Ordered by", payload["by"].as_str().unwrap_or_default())
+                .field("Key", payload["api_key"].as_str().unwrap_or_default())
                 .tone(Tone::Success)
         }),
     )
@@ -634,13 +648,14 @@ async fn two_channels_each_hear_only_their_own_events_and_a_burst_arrives_as_one
                 "name": "Survival",
                 "note": "provisioned with token=hunter2hunter2",
                 "by": "ada@example.com",
+                "api_key": "plainkeyvalue",
             }),
         )
         .await;
     assert_eq!(reached, 1, "only the critical channel subscribes to it");
     let critical_posts = deployment.services.await_posts("critical", 2).await;
     assert_eq!(title(&critical_posts[1]), "Survival was ordered");
-    for secret in ["hunter2hunter2", "ada@example.com"] {
+    for secret in ["hunter2hunter2", "ada@example.com", "plainkeyvalue"] {
         assert!(
             !text_of(&critical_posts[1]).contains(secret),
             "{secret} leaked: {}",
@@ -885,6 +900,114 @@ async fn a_refused_address_pauses_its_channel_and_tells_operators_once() {
     assert_eq!(
         body["staff_channel"]["address"], paused["address"],
         "the shown address sent back keeps the one it has",
+    );
+
+    // A new token for the same channel shows the same, and still replaces the
+    // address (regression: it was taken for the shown one and dropped).
+    let replacement = format!(
+        "{}/archived/T000/B000/replacementtoken",
+        deployment.services.base
+    );
+    let (status, _headers, body) = send(
+        &deployment.operator_routes,
+        "PATCH",
+        &format!("/platform/staff-channels/{channel_id}"),
+        Some(&json!({ "address": replacement })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["staff_channel"]["address"], paused["address"]);
+    let (status, _headers, _body) = send(
+        &deployment.operator_routes,
+        "POST",
+        &format!("/platform/staff-channels/{channel_id}/test"),
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    deployment.services.await_posts("archived", 4).await;
+    let paths = deployment.services.paths_taken_by("archived");
+    assert_eq!(
+        paths.last().map(String::as_str),
+        Some("T000/B000/replacementtoken"),
+        "the test goes to the new address: {paths:?}",
+    );
+    let mut connection = deployment.connection().await;
+    let replaced: i64 = audit_events::table
+        .filter(audit_events::action.eq("staff_channel.updated"))
+        .filter(audit_events::changes.has_key("address"))
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("the audit log must read");
+    assert_eq!(replaced, 1, "the replacement is audited");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_fails_part_way_is_resumed_by_its_own_retry() {
+    let Some(database) = TestDatabase::create("staff_channels_resumed").await else {
+        return;
+    };
+    let deployment = Deployment::boot(&database).await;
+    let (cookie, _operator_id) = deployment.operator("operator").await;
+    let _worker = deployment.worker(None);
+    let created = deployment
+        .add_channel(
+            &cookie,
+            &json!({
+                "name": "Releases",
+                "kind": "discord",
+                "address": deployment.services.discord("releases"),
+                "event_types": [staff_channels::RELEASE_LIVE],
+            }),
+        )
+        .await;
+    let channel_id: Uuid = created["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("an id");
+
+    // The post goes out, and writing down how it went fails once, as a
+    // database blip would; nothing else ever nudges this channel again.
+    let mut connection = deployment.connection().await;
+    diesel::sql_query(
+        "ALTER TABLE staff_channel_deliveries ADD CONSTRAINT blip \
+         CHECK (status NOT IN ('sent', 'folded')) NOT VALID",
+    )
+    .execute(&mut connection)
+    .await
+    .expect("the blip must be armed");
+    drop(connection);
+    let mut boot = deployment.connection().await;
+    staff_channels::announce_release(&mut boot, "2.0.0")
+        .await
+        .expect("the release must be recorded");
+    drop(boot);
+    deployment.services.await_posts("releases", 1).await;
+    let mut connection = deployment.connection().await;
+    diesel::sql_query("ALTER TABLE staff_channel_deliveries DROP CONSTRAINT blip")
+        .execute(&mut connection)
+        .await
+        .expect("the blip must clear");
+    drop(connection);
+
+    // The run's retry resumes it: the delivery is sent, at least once.
+    let sent = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let statuses = deployment.statuses(channel_id).await;
+            if statuses == [(staff_channels::RELEASE_LIVE.to_owned(), "sent".to_owned())] {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        sent.is_ok(),
+        "the run was never resumed: {:?}",
+        deployment.statuses(channel_id).await
     );
 }
 

@@ -202,6 +202,7 @@ async fn create_organization(
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" ");
+            let created_by = (!created_by.is_empty()).then_some(created_by);
             staff_channels::emit(
                 transaction,
                 staff_channels::ORGANIZATION_CREATED,

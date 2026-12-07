@@ -3,7 +3,7 @@
 import type { StaffChannelDelivery } from '@jalapenolabs/anubis'
 
 // Core
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { usePlatformStaffChannelDeliveries } from '@jalapenolabs/anubis'
 
@@ -30,6 +30,11 @@ import { deliveryStatusColor } from '../../staffChannels'
 
 type Props = {
   channelId: string
+  /**
+   * Moves when the page knows the log changed (a test it just queued), which
+   * reads the log again without the operator asking.
+   */
+  version: number
 }
 
 /**
@@ -43,6 +48,13 @@ export function StaffChannelDeliveries(props: Props) {
   const [ page, setPage ] = useState(1)
   const log = usePlatformStaffChannelDeliveries(platformApi, props.channelId, page)
   const totalPages = log.page?.totalPages ?? 0
+
+  const { refresh } = log
+  useEffect(() => {
+    if (props.version) {
+      void refresh()
+    }
+  }, [ props.version, refresh ])
 
   return <Card className='relaxed'>
     <CardHeader className='level'>
