@@ -350,10 +350,16 @@ async fn report_unexplained(
 
 #[cfg(test)]
 mod tests {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use tower::ServiceExt as _;
     use tracing::Level;
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    use super::{ErrorLayer, Fields, panic_message, render};
+    use super::{ErrorLayer, Fields, instrument, panic_message, render};
     use crate::jobs::Job;
     use crate::reporting::{FileErrorReport, Reporter, Source};
 
@@ -414,6 +420,40 @@ mod tests {
             reporter.take_flag("request-1"),
             "the request is remembered as explained, so its 500 is not reported twice",
         );
+        // Taken before anything here changed. What a request span carries is
+        // added to a report's facts and never to what it is counted against,
+        // so a fault logged in a request is the same fault it always was.
+        assert_eq!(report.fingerprint(), "099c7460ce178280");
+    }
+
+    #[tokio::test]
+    async fn a_500_nobody_logged_is_reported_under_its_route() {
+        let (reporter, mut inbox) = Reporter::new(Source::Server);
+        let router = Router::new().route(
+            "/operator/entries/{entry_id}",
+            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let app = instrument(router, reporter);
+
+        let request = Request::builder()
+            .uri("/operator/entries/42")
+            .body(Body::empty())
+            .expect("a well-formed request");
+        let response = app.oneshot(request).await.expect("the router answers");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let report = inbox
+            .receiver
+            .try_recv()
+            .expect("the unexplained 500 must be reported");
+        assert_eq!(report.kind(), "http.request.failed");
+        assert_eq!(
+            report.summary(),
+            "GET /operator/entries/{entry_id} answered 500 without logging why"
+        );
+        // Taken before anything here changed, and the same value the
+        // fingerprint module pins for this route.
+        assert_eq!(report.fingerprint(), "882604166179fd46");
     }
 
     fn fields(pairs: &[(&'static str, &str)]) -> Fields {
