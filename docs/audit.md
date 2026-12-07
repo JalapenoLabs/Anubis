@@ -16,11 +16,13 @@ Two properties are the whole design. **A recorded event commits with the write t
 | `request_id` | The `x-request-id` of the request that did it |
 | `ip_address`, `user_agent`, `reported_location` | Where the request came from; see [where an act came from](#where-an-act-came-from) |
 | `connected_client` | The connected client the act was made through, when an MCP tool ran the route; see [acts a connected client made](#acts-a-connected-client-made) |
-| `created_at` | When it was recorded |
+| `created_at` | When it was recorded: the moment the row was written, not the moment its transaction began |
 
 **Names are copied, not joined.** A log that renders "(deleted user)" where a name belongs has lost the answer it exists to give, so `actor_name` and `subject_label` hold how both read at the moment of the act. A deleted account nulls `user_id` and leaves the name standing; a destroyed record leaves its label behind.
 
 **At most one tenant column is set, and both may be empty.** A team-level act names its team. An organization-level act (renaming the organization, removing an organization member, dissolving a team) names its organization. An account-level act, such as a password change, names neither, because it happens outside every tenant the account belongs to. Dissolving an organization also names neither: the audit rows cascade from the organization they name, so naming it would delete the record of its own deletion, and the act lands in the actor's own log instead, which is the one place that outlives the organization.
+
+**The log reads in the order acts were recorded.** `created_at` defaults to `clock_timestamp()`, the moment the row is written, rather than `now()`, the moment its transaction began. A request that queues behind a lock, such as the organization row every tenancy change takes first, has begun its transaction before the request ahead of it commits; stamped from that start, its act would read as the earlier of the two although it took effect last, and the log's newest entry would not describe the state it left. Written after the act it waited for committed, it reads after it, and several events written in one transaction read in the order they were written. `racing_grant_changes_land_whole_and_record_each_change_once` and `the_log_orders_acts_by_when_they_were_recorded` in the concurrency suite hold this.
 
 ## Recording
 
