@@ -2,8 +2,14 @@
 //!
 //! [`emit`](super::emit) writes a `pending` row per subscribed endpoint and
 //! enqueues one [`DeliverWebhook`] job per row, both through the caller's
-//! connection. A [`Deliverer`] registered on a worker then POSTs the payload,
-//! signs it, and records what came back on the row.
+//! connection. A [`Deliverer`] registered on a worker then sends it in the
+//! endpoint's format (the payload signed as JSON, or rendered as a Discord or
+//! Slack message) and records what came back on the row.
+//!
+//! A chat message is rendered here, at send time, from the payload the row
+//! keeps, so a redelivery and a test delivery take the same path as the first
+//! attempt, and the row always shows the event as it happened rather than one
+//! service's rendering of it.
 //!
 //! The row is the team's whole debugging story, which is why it outlives the
 //! job: `dead_jobs` is for the operator running the application, and
@@ -19,7 +25,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
-use super::endpoint;
+use super::endpoint::{self, Format};
+use super::events::Events;
+use super::options::Options;
 use super::signature;
 use crate::auth::secret_box::SecretKey;
 use crate::config::AppConfig;
@@ -169,6 +177,8 @@ pub struct Deliverer {
     key: SecretKey,
     /// Whether a stored `http://` URL may still be delivered to.
     allow_insecure: bool,
+    /// How each event reads in a Discord or Slack channel.
+    events: Events,
 }
 
 impl Deliverer {
@@ -176,13 +186,27 @@ impl Deliverer {
     ///
     /// The configuration supplies the signing key and decides whether plain
     /// `http://` endpoints may be delivered to, which is the same rule that
-    /// governs whether one may be subscribed in the first place.
+    /// governs whether one may be subscribed in the first place. Events render
+    /// for Discord and Slack by the default rendering; an application that
+    /// declares events builds the deliverer with [`Deliverer::with_options`].
     ///
     /// # Panics
     /// Panics if the HTTP client cannot be built, which means the process has
     /// no usable TLS backend and nothing it does over the network would work.
     #[must_use]
     pub fn new(pool: DbPool, config: &AppConfig) -> Self {
+        Self::with_options(pool, config, &Options::default())
+    }
+
+    /// Builds a deliverer that renders the events `options` declares.
+    ///
+    /// Pass the same options the management routes were given, so an event
+    /// reads in a channel the way the application declared it.
+    ///
+    /// # Panics
+    /// Panics if the HTTP client cannot be built, as [`Deliverer::new`] does.
+    #[must_use]
+    pub fn with_options(pool: DbPool, config: &AppConfig, options: &Options) -> Self {
         Self {
             pool,
             http: reqwest::Client::builder()
@@ -194,6 +218,7 @@ impl Deliverer {
                 .expect("the HTTP client must build"),
             key: config.secret_key.clone(),
             allow_insecure: !config.environment.is_production(),
+            events: options.declared_events().clone(),
         }
     }
 
@@ -272,45 +297,78 @@ impl Deliverer {
         }
     }
 
-    /// Signs and sends one request, returning the status a `2xx` answered with.
+    /// Sends one delivery in its endpoint's format, returning the status a `2xx` answered with.
     async fn attempt(
         &self,
         connection: &mut AsyncPgConnection,
         delivery: &WebhookDelivery,
         endpoint: &endpoint::WebhookEndpoint,
     ) -> Result<i32, Failure> {
-        // Re-checked at send time, not only at subscribe time: the rule depends
-        // on the environment, and an endpoint subscribed in development must
-        // not become a plaintext request when the same database is promoted.
-        endpoint::validate_url(&endpoint.url, self.allow_insecure).map_err(Failure::of)?;
-
-        let secret = endpoint::signing_secret(connection, &self.key, endpoint.id)
+        let credential = endpoint::credential(connection, &self.key, endpoint.id)
             .await
             .map_err(Failure::of)?
             .ok_or_else(|| {
-                Failure::of("the endpoint's signing secret could not be opened; recreate it")
+                Failure::of("the endpoint's credential could not be opened; recreate it")
             })?;
 
-        // Serialized once and sent verbatim, because the signature covers these
-        // exact bytes and a re-serialization is free to reorder them.
-        let body = serde_json::to_string(&delivery.payload).map_err(Failure::of)?;
-        let timestamp = Utc::now().timestamp();
+        let request = match endpoint.format {
+            Format::Json => {
+                // Re-checked at send time, not only at subscribe time: the
+                // rule depends on the environment, and an endpoint subscribed
+                // in development must not become a plaintext request when the
+                // same database is promoted.
+                let destination = endpoint::validate_destination(
+                    &endpoint.url,
+                    Format::Json,
+                    self.allow_insecure,
+                )
+                .map_err(Failure::of)?;
 
-        let response = self
-            .http
-            .post(&endpoint.url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(signature::ID_HEADER, delivery.id.to_string())
-            .header(signature::EVENT_HEADER, &delivery.event_type)
-            .header(signature::TIMESTAMP_HEADER, timestamp.to_string())
-            .header(
-                signature::SIGNATURE_HEADER,
-                signature::sign(&secret, timestamp, &body),
-            )
-            .body(body)
+                // Serialized once and sent verbatim, because the signature
+                // covers these exact bytes and a re-serialization is free to
+                // reorder them.
+                let body = serde_json::to_string(&delivery.payload).map_err(Failure::of)?;
+                let timestamp = Utc::now().timestamp();
+                self.http
+                    .post(destination)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .header(signature::ID_HEADER, delivery.id.to_string())
+                    .header(signature::EVENT_HEADER, &delivery.event_type)
+                    .header(signature::TIMESTAMP_HEADER, timestamp.to_string())
+                    .header(
+                        signature::SIGNATURE_HEADER,
+                        signature::sign(&credential, timestamp, &body),
+                    )
+                    .body(body)
+            }
+            Format::Discord | Format::Slack => {
+                // The sealed credential is the whole address, checked again
+                // for the same reason a JSON endpoint's is.
+                let destination = endpoint::validate_destination(
+                    &credential,
+                    endpoint.format,
+                    self.allow_insecure,
+                )
+                .map_err(Failure::of)?;
+
+                let message = self.events.render(&delivery.event_type, &delivery.payload);
+                let rendered = if endpoint.format == Format::Discord {
+                    message.to_discord()
+                } else {
+                    message.to_slack()
+                };
+                let body = serde_json::to_string(&rendered).map_err(Failure::of)?;
+                self.http
+                    .post(destination)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body)
+            }
+        };
+
+        let response = request
             .send()
             .await
-            .map_err(Failure::of)?;
+            .map_err(|error| Failure::of(sending_failure(error)))?;
 
         let status = i32::from(response.status().as_u16());
         if response.status().is_success() {
@@ -353,6 +411,25 @@ impl Failure {
             response_status: None,
         }
     }
+}
+
+/// What a request that got no answer says about itself, without its URL.
+///
+/// The URL is left out because a chat endpoint's address is its credential,
+/// and this text lands on the row, in the job's error, and in the log. The
+/// causes are kept, because "error sending request" alone tells the team
+/// nothing they can fix, while "connection refused" or a certificate error
+/// does.
+fn sending_failure(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut message = error.to_string();
+    let mut cause = std::error::Error::source(&error);
+    while let Some(source) = cause {
+        message.push_str(": ");
+        message.push_str(&source.to_string());
+        cause = source.source();
+    }
+    message
 }
 
 /// The columns one attempt writes back.

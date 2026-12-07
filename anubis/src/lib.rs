@@ -13,6 +13,7 @@ pub mod api;
 pub mod audit;
 pub mod auth;
 pub mod billing;
+pub mod chat;
 pub mod config;
 pub mod credentials;
 pub mod db;

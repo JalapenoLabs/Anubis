@@ -83,7 +83,12 @@ pub async fn boot() -> Option<(Router, TestOutbox)> {
         )
         .nest(
             "/developers",
-            anubis::webhooks::router(pool.clone(), roles.clone(), &config),
+            anubis::webhooks::router_with(
+                pool.clone(),
+                roles.clone(),
+                &config,
+                anubis_starter::webhook_options(),
+            ),
         )
         .nest(
             "/api/v1",

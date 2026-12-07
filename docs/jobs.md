@@ -85,7 +85,7 @@ Both tables are ordinary Postgres tables and are meant to be queried:
 
 | Job | Queue | What it does |
 |---|---|---|
-| `anubis::webhooks::DeliverWebhook` | `webhooks` | POSTs one signed outgoing webhook delivery, recording the answer on its row |
+| `anubis::webhooks::DeliverWebhook` | `webhooks` | Sends one outgoing webhook delivery in its endpoint's format (signed JSON, or a Discord or Slack message), recording the answer on its row |
 | `anubis::billing::ProcessStripeEvent` | `billing` | Turns one stored Stripe event into one of the organization's subscription rows and its line items, or into wallet ledger entries for a payment or a refund |
 | `anubis::billing::SyncSeats` | `billing` | Tells Stripe how many seats an organization uses after a membership change |
 | `anubis::billing::RechargeWallet` | `billing` | Charges a wallet's saved card for its armed auto-recharge, reading Stripe back first so a lost answer is never charged twice. See [billing.md](billing.md#auto-recharge) |

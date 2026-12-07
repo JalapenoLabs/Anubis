@@ -22,7 +22,7 @@ use anubis::roles::RoleSet;
 use anubis::{db, server, telemetry};
 use anubis_starter::{
     APP_MIGRATIONS, BILLING_YML, ROLES_YML, account_router, api_v1_router, mcp_tools, oauth_scopes,
-    openapi, register_jobs, webhooks_router,
+    openapi, register_jobs, webhook_options, webhooks_router,
 };
 use axum::Router;
 use mimalloc::MiMalloc;
@@ -99,6 +99,11 @@ async fn main() {
     // two budgets and one inbox would take both.
     let rate_limit = anubis::rate_limit::RateLimiter::new(&config.rate_limit);
 
+    // The application's own webhook events and its say over new endpoints,
+    // shared by the Developers routes and the worker's deliverer so an event
+    // reads the same wherever it is subscribed from.
+    let webhook_options = webhook_options();
+
     let app = Router::new()
         // Public profile pictures at /users/{user_id}/avatar.
         .merge(anubis::auth::avatar_router(pool.clone()))
@@ -164,11 +169,16 @@ async fn main() {
             "/developers",
             anubis::api::management::router(pool.clone(), roles.clone()),
         )
-        // Outgoing webhook subscriptions and their delivery log, beside the
-        // platform applications above.
+        // Outgoing webhook subscriptions, their delivery log, and the events
+        // they may subscribe to, beside the platform applications above.
         .nest(
             "/developers",
-            anubis::webhooks::router(pool.clone(), roles.clone(), &config),
+            anubis::webhooks::router_with(
+                pool.clone(),
+                roles.clone(),
+                &config,
+                webhook_options.clone(),
+            ),
         )
         // The application owns its v1 surface: the framework's endpoints, the
         // application's own, and the merged document at /openapi.json and
@@ -196,7 +206,14 @@ async fn main() {
     let app = reporting::instrument(behind_the_spa(app, &config), reporter);
 
     // Background jobs run in this process, in a worker built beside this one.
-    let worker = worker(&pool, plans, &config, channels, &credentials);
+    let worker = worker(
+        &pool,
+        plans,
+        &config,
+        channels,
+        &webhook_options,
+        &credentials,
+    );
 
     let (stop_worker, worker_stops) = tokio::sync::oneshot::channel::<()>();
     let working = tokio::spawn(worker.run(async move {
@@ -338,9 +355,11 @@ fn worker(
     plans: PlanSet,
     config: &AppConfig,
     channels: anubis::realtime::Channels,
+    webhook_options: &anubis::webhooks::Options,
     credentials: &Credentials,
 ) -> anubis::jobs::Worker {
-    let deliverer = anubis::webhooks::Deliverer::new(pool.clone(), config);
+    let deliverer =
+        anubis::webhooks::Deliverer::with_options(pool.clone(), config, webhook_options);
     let reconciler = anubis::billing::Reconciler::new(pool.clone(), plans, credentials);
     let seats = reconciler.clone();
     let recharger = reconciler.clone();

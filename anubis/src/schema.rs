@@ -321,9 +321,9 @@ diesel::table! {
 diesel::table! {
     /// Team-owned outgoing webhook subscriptions. See `docs/webhooks.md`.
     ///
-    /// `secret` holds the signing secret sealed with
-    /// [`crate::auth::secret_box`], not a hash: signing a body requires the
-    /// secret itself.
+    /// `secret` holds the credential a delivery needs, sealed with
+    /// [`crate::auth::secret_box`] rather than hashed: the signing secret of
+    /// a `json` endpoint, or the whole address of a `discord` or `slack` one.
     webhook_endpoints (id) {
         id -> Uuid,
         team_id -> Uuid,
@@ -334,6 +334,9 @@ diesel::table! {
         secret -> Text,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        format -> Text,
+        resource_kind -> Nullable<Text>,
+        resource_id -> Nullable<Uuid>,
     }
 }
 
