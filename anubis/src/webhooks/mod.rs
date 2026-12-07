@@ -109,6 +109,13 @@ pub use management::{router, router_with};
 #[doc(inline)]
 pub use options::{Admission, Candidate, EndpointGate, GateError, GateFuture, Options};
 
+// The staff channels post to the same two services and declare their events
+// with the same `EventType`, so they share how a chat address is checked,
+// shown, and kept out of an error, and how an event reads by default.
+pub(crate) use delivery::sending_failure;
+pub(crate) use endpoint::{hidden_address, is_shown_address, validate_destination};
+pub(crate) use events::{is_declarable, render_declared};
+
 /// The actions a scaffolded model emits, one per write it performs.
 ///
 /// `destroyed` rather than `deleted`, matching Bullet Train and the framework's

@@ -452,7 +452,7 @@ pub(super) fn validate_url(url: &str, allow_insecure: bool) -> Result<Url, &'sta
 ///
 /// # Errors
 /// Returns a user-safe message naming the rule the URL broke.
-pub(super) fn validate_destination(
+pub(crate) fn validate_destination(
     url: &str,
     format: Format,
     allow_insecure: bool,
@@ -511,7 +511,7 @@ pub(super) fn validate_destination(
 /// Compared as a URL rather than as text, so surrounding whitespace or the
 /// marker percent-encoded (as a browser's URL parser writes it) still counts as
 /// the shown address sent back unchanged.
-pub(super) fn is_shown_address(submitted: &str, shown: &str) -> bool {
+pub(crate) fn is_shown_address(submitted: &str, shown: &str) -> bool {
     Url::parse(submitted.trim())
         .is_ok_and(|parsed| ends_in_hidden_segment(&parsed) && hidden_address(&parsed) == shown)
 }
@@ -531,7 +531,7 @@ fn ends_in_hidden_segment(destination: &Url) -> bool {
 /// Discord's and Slack's webhook addresses both end in the token that lets a
 /// holder post to the channel, so the shown form keeps the host and the ids
 /// before it, which are enough to recognize the channel, and drops the query.
-pub(super) fn hidden_address(destination: &Url) -> String {
+pub(crate) fn hidden_address(destination: &Url) -> String {
     let origin = destination.origin().ascii_serialization();
     let segments: Vec<&str> = destination
         .path_segments()

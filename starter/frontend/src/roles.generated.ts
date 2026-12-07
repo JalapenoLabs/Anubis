@@ -73,6 +73,7 @@ export const RoleGrants = {
   },
   operator: {
     'Platform::Credential': [ 'read', 'create', 'update', 'destroy' ],
+    'Platform::StaffChannel': [ 'read', 'create', 'update', 'destroy' ],
   },
 } as const satisfies Record<RoleKey, Partial<Record<string, readonly PermissionAction[]>>>
 

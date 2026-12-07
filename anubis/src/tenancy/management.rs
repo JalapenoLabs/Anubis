@@ -57,6 +57,7 @@ use diesel::prelude::*;
 use diesel::result::DatabaseErrorKind;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::audit::{self, Changes};
@@ -67,6 +68,7 @@ use crate::roles::{Action, MEMBERSHIP, RoleSet, Scope};
 use crate::schema::{
     invitations, organization_memberships, organizations, team_memberships, teams, users,
 };
+use crate::staff_channels;
 use crate::tenancy::access::{
     Access, organization_membership_access, resolve_organization_access, resolve_team_access,
     team_membership_access,
@@ -191,6 +193,23 @@ async fn create_organization(
                     .organization(organization.id)
                     .subject(organization.id)
                     .label(&organization.name),
+            )
+            .await?;
+            // The name only, never the address, which every message redacts;
+            // an account with no name sends none, and the field is left out.
+            let created_by = [user.first_name.as_deref(), user.last_name.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            staff_channels::emit(
+                transaction,
+                staff_channels::ORGANIZATION_CREATED,
+                &json!({
+                    "organization_id": organization.id,
+                    "name": organization.name,
+                    "created_by": created_by,
+                }),
             )
             .await?;
             Ok((organization, team))

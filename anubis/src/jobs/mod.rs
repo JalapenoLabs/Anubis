@@ -78,6 +78,9 @@ use uuid::Uuid;
 
 #[doc(inline)]
 pub use worker::{Worker, WorkerBuilder};
+// The staff channels retry a failed post on the queue's own curve, so a
+// channel that is down is waited on exactly as a failing job is.
+pub(crate) use worker::backoff;
 
 /// The queue a job runs on unless its type names another.
 pub const DEFAULT_QUEUE: &str = "default";

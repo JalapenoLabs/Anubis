@@ -37,6 +37,7 @@ pub mod scaffold;
 pub mod schema;
 pub mod server;
 pub mod spa;
+pub mod staff_channels;
 pub mod telemetry;
 pub mod tenancy;
 pub mod upgrade;

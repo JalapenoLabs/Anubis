@@ -145,6 +145,21 @@ pub fn webhook_options() -> anubis::webhooks::Options {
     anubis::webhooks::Options::new().events(events)
 }
 
+/// The events the deployment's staff channels may subscribe to.
+///
+/// The framework's own (sign-ups, new organizations, error reports, the
+/// credentials' news, a release going live, and user reports) come first. An
+/// event of the application's (an order refunded, a server created) is
+/// declared here with `.declare(..)`, with the label and description the staff
+/// channels screen shows and a renderer to the Slack or Discord message, and
+/// emitted with `anubis::staff_channels::emit` in the transaction that caused
+/// it. `main.rs` hands these to the routes and the worker alike. None are
+/// declared yet; see `docs/staff-channels.md`.
+#[must_use]
+pub fn staff_channel_events() -> anubis::staff_channels::Events {
+    anubis::staff_channels::Events::framework()
+}
+
 /// The application's own background jobs, registered on the worker.
 ///
 /// `main.rs` builds the worker with the framework's jobs and hands it here, so

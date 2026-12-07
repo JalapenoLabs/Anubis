@@ -420,7 +420,7 @@ impl Failure {
 /// causes are kept, because "error sending request" alone tells the team
 /// nothing they can fix, while "connection refused" or a certificate error
 /// does.
-fn sending_failure(error: reqwest::Error) -> String {
+pub(crate) fn sending_failure(error: reqwest::Error) -> String {
     let error = error.without_url();
     let mut message = error.to_string();
     let mut cause = std::error::Error::source(&error);

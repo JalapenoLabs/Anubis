@@ -8,12 +8,14 @@
 
 use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::auth::User;
 use crate::schema::{
     organization_memberships, organizations, sub_tenants, team_memberships, teams,
 };
+use crate::staff_channels;
 use crate::tenancy::grants::{self, Holder};
 use crate::tenancy::model::{
     NewOrganization, NewOrganizationMembership, NewSubTenant, NewTeam, NewTeamMembership,
@@ -37,13 +39,30 @@ const DEFAULT_SUB_TENANT_NAME: &str = "Main";
 /// organization is named after the email's local part and holds one team. The
 /// caller runs this inside the same transaction that inserts the user, so a
 /// half-bootstrapped account can never exist.
+///
+/// It is also the one step every new account takes, however it was made (a
+/// registration, a first OpenID Connect sign-in, an accepted platform
+/// invitation, or the boot appointing the first operator), so it is where the
+/// staff channels hear `account.signed_up`. The event carries the account's
+/// id and its address's domain, never the address, and the personal
+/// organization is part of the sign-up rather than an `organization.created`
+/// of its own.
 pub(crate) async fn create_personal_organization(
     connection: &mut AsyncPgConnection,
     user: &User,
 ) -> Result<(Organization, Team), diesel::result::Error> {
     // Registration validated the email, so the local part is non-empty.
     let name = user.email.split('@').next().unwrap_or("Personal");
-    create_organization(connection, user.id, name).await
+    let created = create_organization(connection, user.id, name).await?;
+
+    let email_domain = user.email.rsplit_once('@').map(|(_local, domain)| domain);
+    staff_channels::emit(
+        connection,
+        staff_channels::ACCOUNT_SIGNED_UP,
+        &json!({ "user_id": user.id, "email_domain": email_domain }),
+    )
+    .await?;
+    Ok(created)
 }
 
 /// Creates an organization with its roles, its default sub-tenant, and team.
