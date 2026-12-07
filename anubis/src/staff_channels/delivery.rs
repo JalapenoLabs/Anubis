@@ -595,7 +595,7 @@ async fn plan(
         return Ok(None);
     }
 
-    let last_sent = last_sent(connection, channel.id, &waiting, now).await?;
+    let last_sent = last_sent(connection, channel.id, &waiting).await?;
     let Some(choice) = choose(&waiting, &last_sent, now) else {
         idle(connection, channel.id).await?;
         return Ok(None);
@@ -642,12 +642,15 @@ struct Choice<'a> {
 
 /// Picks the next message from `waiting` (oldest first), given when each kind last went.
 ///
-/// Each kind of event is a queue of its own. A kind that has not gone within
-/// [`FOLD_WINDOW`] is due now, and its oldest row goes alone; a kind that has
-/// is due when its window closes, and everything of it that is waiting goes
-/// then, folded into one summary when there is more than one. A test is never
-/// folded. The kind due soonest wins, and of kinds due together the one whose
-/// oldest row arrived first.
+/// Each kind of event is a queue of its own. When its oldest waiting row
+/// arrived within [`FOLD_WINDOW`] of the last one of its kind posted, the kind
+/// is held: it is due when that window closes, and everything of it waiting
+/// then goes together, folded into one summary when there is more than one.
+/// It stays held however late its run comes, so a burst is summarized even
+/// when the run that posts it is overdue. Otherwise the kind is due now and
+/// its oldest row goes alone, which is what opens the next window. A test is
+/// never held. The kind due soonest wins, and of kinds due together the one
+/// whose oldest row arrived first.
 fn choose<'a>(
     waiting: &'a [DeliveryRow],
     last_sent: &HashMap<String, DateTime<Utc>>,
@@ -667,11 +670,14 @@ fn choose<'a>(
     kinds
         .into_iter()
         .map(|(kind, rows)| {
-            let window_closes = last_sent
+            let oldest = rows.as_slice().first().map(|row| row.created_at);
+            let held_until = last_sent
                 .get(kind)
                 .map(|last| *last + FOLD_WINDOW)
-                .filter(|closes| *closes > now && kind != TEST_EVENT);
-            match window_closes {
+                .filter(|closes| {
+                    kind != TEST_EVENT && oldest.is_some_and(|oldest| oldest < *closes)
+                });
+            match held_until {
                 Some(closes) => Choice { due: closes, rows },
                 None => Choice {
                     due: now,
@@ -856,18 +862,23 @@ async fn has_waiting(connection: &mut AsyncPgConnection, channel_id: Uuid) -> Qu
     .await
 }
 
-/// When each kind of event in `waiting` last reached the channel, within the fold window.
+/// When each kind of event in `waiting` last reached the channel.
+///
+/// Only sends from a window before the oldest waiting row on are read: an
+/// earlier one cannot hold any waiting row back.
 async fn last_sent(
     connection: &mut AsyncPgConnection,
     channel_id: Uuid,
     waiting: &[DeliveryRow],
-    now: DateTime<Utc>,
 ) -> QueryResult<HashMap<String, DateTime<Utc>>> {
+    let Some(oldest) = waiting.first().map(|row| row.created_at) else {
+        return Ok(HashMap::new());
+    };
     let kinds: Vec<&str> = waiting.iter().map(|row| row.event_type.as_str()).collect();
     let sent: Vec<(String, Option<DateTime<Utc>>)> = staff_channel_deliveries::table
         .filter(staff_channel_deliveries::staff_channel_id.eq(channel_id))
         .filter(staff_channel_deliveries::event_type.eq_any(&kinds))
-        .filter(staff_channel_deliveries::sent_at.gt(now - FOLD_WINDOW))
+        .filter(staff_channel_deliveries::sent_at.gt(oldest - FOLD_WINDOW))
         .group_by(staff_channel_deliveries::event_type)
         .select((
             staff_channel_deliveries::event_type,
@@ -1021,6 +1032,32 @@ mod tests {
 
         assert_eq!(choice.due, at(0) + FOLD_WINDOW, "it waits for the window");
         assert_eq!(choice.rows.len(), 3, "and folds everything that waited");
+    }
+
+    #[test]
+    fn a_burst_whose_run_comes_late_is_still_one_summary() {
+        let waiting = [row(ACCOUNT_SIGNED_UP, 1), row(ACCOUNT_SIGNED_UP, 2)];
+        let last_sent = HashMap::from([(ACCOUNT_SIGNED_UP.to_owned(), at(0))]);
+
+        let choice = choose(&waiting, &last_sent, at(90)).expect("something is due");
+
+        assert!(choice.due <= at(90), "the summary is due at once");
+        assert_eq!(choice.rows.len(), 2, "and still folds the burst");
+    }
+
+    #[test]
+    fn an_event_after_a_quiet_minute_goes_alone() {
+        let waiting = [row(ACCOUNT_SIGNED_UP, 70), row(ACCOUNT_SIGNED_UP, 71)];
+        let last_sent = HashMap::from([(ACCOUNT_SIGNED_UP.to_owned(), at(0))]);
+
+        let choice = choose(&waiting, &last_sent, at(72)).expect("something is due");
+
+        assert_eq!(choice.due, at(72));
+        assert_eq!(
+            choice.rows.len(),
+            1,
+            "the first after the window opens the next"
+        );
     }
 
     #[test]

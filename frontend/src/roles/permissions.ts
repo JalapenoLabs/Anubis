@@ -22,6 +22,11 @@ export const RESOURCE_GRANT_SUBJECT = 'Tenancy::ResourceGrant'
  * names it, so it is never an organization's to grant.
  */
 export const PLATFORM_CREDENTIAL_SUBJECT = 'Platform::Credential'
+/**
+ * Reading and managing the deployment's staff channels. Only a platform role
+ * names it, so it is never an organization's to grant.
+ */
+export const PLATFORM_STAFF_CHANNEL_SUBJECT = 'Platform::StaffChannel'
 
 export type PermissionAction = 'read' | 'create' | 'update' | 'destroy'
 

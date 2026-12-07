@@ -841,3 +841,94 @@ export type PlatformCredentialValue = {
   /** ISO 8601; omit or `null` for none. */
   expiresAt?: string | null
 }
+
+/** The chat service a staff channel posts to. */
+export type StaffChannelKind = 'slack' | 'discord'
+
+/**
+ * A Slack or Discord channel the deployment posts operator events to.
+ *
+ * Its address shows with the token, the last path segment, replaced by `…`:
+ * the address itself is a credential and never leaves the server.
+ */
+export type StaffChannel = {
+  id: string
+  name: string
+  kind: StaffChannelKind
+  /** The address as it is shown, its token hidden. */
+  address: string
+  /** The events it receives, in the order the registry lists them; may be empty. */
+  eventTypes: string[]
+  /** Whether it receives new events. */
+  active: boolean
+  /** Why the framework paused it (an address refused, or one that kept failing). */
+  pauseReason: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+/** One event a staff channel may subscribe to, as the settings screen lists it. */
+export type StaffChannelEvent = {
+  eventType: string
+  label: string
+  description: string
+}
+
+/**
+ * Where one delivery stands. `folded` went inside a summary of a burst of its
+ * kind; `skipped` was dropped because its channel was paused first.
+ */
+export type StaffChannelDeliveryStatus =
+  | 'pending'
+  | 'failed'
+  | 'sent'
+  | 'folded'
+  | 'dead'
+  | 'skipped'
+
+/** One delivery in a staff channel's log. */
+export type StaffChannelDelivery = {
+  id: string
+  eventType: string
+  /** What the registry calls the event. */
+  label: string
+  /** The message's title as it reads in the channel, redacted. */
+  title: string
+  status: StaffChannelDeliveryStatus
+  attempts: number
+  responseStatus: number | null
+  /** What went wrong last, in the service's words. */
+  lastError: string | null
+  sentAt: string | null
+  createdAt: string
+}
+
+/** One page of a staff channel's delivery log, newest first. */
+export type StaffChannelDeliveriesPage = {
+  deliveries: StaffChannelDelivery[]
+  page: number
+  limit: number
+  totalItems: number
+  totalPages: number
+}
+
+/** A staff channel to add. Its events start from none unless chosen here. */
+export type NewStaffChannel = {
+  name: string
+  kind: StaffChannelKind
+  /** The whole webhook address, as the service copies it. */
+  address: string
+  eventTypes: string[]
+}
+
+/**
+ * What changes about a staff channel; anything absent stays as it is. The
+ * address it shows, sent back unchanged, keeps the one it has.
+ */
+export type StaffChannelChanges = {
+  name?: string
+  address?: string
+  eventTypes?: string[]
+  /** `false` pauses it; `true` resumes it and clears the reason it was paused for. */
+  active?: boolean
+}
