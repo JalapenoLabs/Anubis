@@ -548,10 +548,9 @@ mod tests {
             let refusal = definition
                 .validated(value)
                 .expect_err(&format!("{name} must refuse {value:?}"));
-            assert!(
-                !refusal.contains(value.trim()),
-                "{name} quoted the value: {refusal}"
-            );
+            // A blank value has nothing to quote.
+            let quoted = !value.trim().is_empty() && refusal.contains(value.trim());
+            assert!(!quoted, "{name} quoted the value: {refusal}");
         }
 
         let acceptances = [
