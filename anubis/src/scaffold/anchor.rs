@@ -73,8 +73,19 @@ pub const URL_FACTORIES: &str = "🐺 anubis:url-factories";
 /// spells as a JSX comment and `lib.rs` as a Rust one.
 pub const PAGE_IMPORTS: &str = "🐺 anubis:page-imports";
 
-/// `frontend/src/components/AppShell.tsx`: navigation entries.
+/// `frontend/src/components/AppShell.tsx`: entries in the `navLinks` array.
+///
+/// The shell renders its inline bar and its collapsed mobile menu from that one
+/// array, so a model's single entry reaches both.
 pub const NAV: &str = "🐺 anubis:nav";
+
+/// The spelling [`NAV`] has in a shell that writes each link as JSX.
+///
+/// There the anchor sits between `NavbarItem` elements as a JSX comment. The
+/// entry a scaffold writes is an object literal for the `navLinks` array, and
+/// inserted above this spelling it would land in the middle of markup, so a
+/// scaffold refuses a shell carrying it and names the one-time move instead.
+pub const JSX_NAV: &str = "{/* 🐺 anubis:nav */}";
 
 /// `frontend/src/i18n.ts`: per-model locale imports.
 pub const LOCALE_IMPORTS: &str = "🐺 anubis:locale-imports";

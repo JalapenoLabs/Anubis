@@ -521,6 +521,23 @@ fn update_anchors(
 ) -> Result<(PathBuf, String), String> {
     let relative = PathBuf::from(relative);
     let mut contents = read(&root.join(&relative))?;
+
+    // A shell that writes its links as JSX would take the navigation entry in
+    // the middle of its markup; see `anchor::JSX_NAV`.
+    let adds_navigation = insertions.iter().any(|(anchor, _)| *anchor == anchor::NAV);
+    if adds_navigation && contents.contains(anchor::JSX_NAV) {
+        return Err(format!(
+            "{}: the navigation still lists its links as JSX around `{}`, and a scaffold now \
+             adds one entry to a `navLinks` array the shell renders into both the bar and the \
+             collapsed mobile menu. Move the links into that array, close it with `// {}`, and \
+             render it as the starter's AppShell.tsx does (docs/architecture.md, \
+             \"The application shell\"); then run this again.",
+            display(&relative),
+            anchor::JSX_NAV,
+            anchor::NAV,
+        ));
+    }
+
     for (anchor, addition) in insertions {
         contents = insert_above_anchor(&contents, anchor, addition)
             .map_err(|error| format!("{}: {error}", display(&relative)))?;

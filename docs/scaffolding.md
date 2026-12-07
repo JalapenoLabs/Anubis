@@ -8,7 +8,7 @@ This page is the full statement of the design. [getting-started.md](getting-star
 
 Templates are real, functional, compiling code, not a DSL. The generator transforms template files into your model's names and namespaces, and the output is standard Rust and standard React that you own and edit freely.
 
-Generated files contain magic anchor comments (`// 🐺 anubis:record-fields`, `{/* 🐺 anubis:nav */}`) that later scaffold commands use as insertion targets. Do not delete them. This is exactly Bullet Train's magic-comment mechanism, and it is what makes `scaffold field` able to keep editing files you have customized.
+Generated files contain magic anchor comments (`// 🐺 anubis:record-fields`, `{/* 🐺 anubis:children */}`) that later scaffold commands use as insertion targets. Do not delete them. This is exactly Bullet Train's magic-comment mechanism, and it is what makes `scaffold field` able to keep editing files you have customized.
 
 The template models mirror Bullet Train's naming for the same reason Bullet Train chose it: `scaffolding::absolutely_abstract::CreativeConcept` (root), `scaffolding::completely_concrete::TangibleThing` (child), and `scaffolding::exceedingly_granular::GranularDetail` (grandchild) carry enough namespacing fidelity to transform into any real-world chain of namespaces. They live in the starter host app as compiling, CI-tested code, so the templates can never rot. `scaffolding::incidentally_linked::IncidentalLinkage` is the fourth, the join model, and `scaffolding::merely_peripheral::PeripheralNotion` is the second team-owned model it links. `scaffolding::hypothetically_remote::HypotheticalSenderWebhook` is the last, the incoming webhook receiver, named for a sender the application will never meet.
 
@@ -66,6 +66,8 @@ The vocabulary comes in two halves. **Model anchors** sit in files the whole app
 | `// 🐺 anubis:locales` | `frontend/src/i18n.ts` | per-model locale spreads |
 | `// 🐺 anubis:child-imports` | every show page | imports of child section components |
 | `{/* 🐺 anubis:children */}` | every show page | child section elements |
+
+The navigation anchor closes the shell's `navLinks` array, which the bar and the collapsed mobile menu both render from. A shell that writes its links as JSX instead, with `{/* 🐺 anubis:nav */}` between `NavbarItem` elements, is refused by name: the entry a scaffold writes is an object literal, and moving the links into the array is a one-time edit. See [architecture.md](architecture.md#the-application-shell).
 
 #### Field anchors
 
