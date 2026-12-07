@@ -1,5 +1,6 @@
 // Copyright © 2026 Jalapeno Labs
 
+import type { AnubisPlatformApi } from '../api/createAnubisPlatformApi'
 import type {
   PlatformCredentialChange,
   PlatformCredentialsOverview,
@@ -9,9 +10,6 @@ import type {
 // Core
 import { useCallback } from 'react'
 import useSWR from 'swr'
-
-// Misc
-import { useAnubisApi } from './AnubisProvider'
 
 const PLATFORM_CREDENTIALS_KEY = 'anubis/platform-credentials'
 
@@ -26,11 +24,10 @@ const EMPTY_OVERVIEW: PlatformCredentialsOverview = {
  * Every action changes the server first and refetches after, so the list never
  * shows a value as stored, checked, or cleared before it is. Each answers with
  * the credential as it now stands and what a check said, which is what a
- * screen confirms with.
+ * screen confirms with. Takes the operator client rather than reading the
+ * provider's, because the general client carries no operator routes.
  */
-export function usePlatformCredentials() {
-  const api = useAnubisApi()
-
+export function usePlatformCredentials(api: AnubisPlatformApi) {
   const { data, error, isLoading, mutate } = useSWR<PlatformCredentialsOverview>(
     PLATFORM_CREDENTIALS_KEY,
     () => api.listPlatformCredentials(),

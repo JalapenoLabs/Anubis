@@ -186,6 +186,8 @@ A credential reads as one status: `unset`, `unreadable` (sealed under a key the 
 
 The starter's screen is `/operator/credentials`, reached from the account menu by operators who hold the grant: one card per group, each credential with its status, its setting's value, its expiry, its last check, and who set it, with Replace, Check now, Set expiry, and Clear. Clearing waits five seconds before it can be confirmed, because a cleared secret cannot be read back.
 
+In `@jalapenolabs/anubis`, the operator routes are `createAnubisPlatformApi()`'s, apart from the general `createAnubisApi()`, and `usePlatformCredentials(platformApi)` reads and changes them. An application whose operators work in a separate staff app builds the platform client only there, so its customer-facing build carries none of the operator routes ([api.md](api.md)).
+
 ## Rotating `ANUBIS_SECRET_KEY`
 
 The previous key stays readable while every stored value is sealed again under the new one, so a rotation loses nothing:

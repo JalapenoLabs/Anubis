@@ -62,8 +62,9 @@ function toChange(wire: WireChange): PlatformCredentialChange {
 /**
  * The deployment's credentials, for its operators, mounted under `/platform`.
  *
- * Every route but the public settings needs a platform role granting
- * `Platform::Credential`; anyone else is answered `404`. A secret's value is
+ * Every route needs a platform role granting `Platform::Credential`; anyone
+ * else is answered `404`. The public settings beside them are in
+ * `publicSettingsRoutes`. A secret's value is
  * sent once and never handed back: these routes replace a value, never read it.
  */
 export function createPlatformCredentialRoutes(client: KyInstance) {
@@ -123,20 +124,11 @@ export function createPlatformCredentialRoutes(client: KyInstance) {
     return toChange(response)
   }
 
-  /** The public settings, by name, which any browser may read. */
-  async function getPublicSettings(): Promise<Record<string, string>> {
-    const response = await client
-      .get('platform/public-settings')
-      .json<{ settings: Record<string, string> }>()
-    return response.settings
-  }
-
   return {
     listPlatformCredentials,
     setPlatformCredential,
     setPlatformCredentialExpiry,
     verifyPlatformCredential,
     clearPlatformCredential,
-    getPublicSettings,
   } as const
 }

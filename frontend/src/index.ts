@@ -80,6 +80,8 @@ export type {
   WireRequestOptions,
 } from './webauthn/ceremony'
 export type { AnubisApi } from './api/createAnubisApi'
+export type { AnubisApiOptions } from './api/frameworkClient'
+export type { AnubisPlatformApi } from './api/createAnubisPlatformApi'
 export type { AnubisV1, ErrorV1, TeamEnvelopeV1, TeamV1 } from './api/v1.generated'
 export type { ConnectedClientsResult } from './react/useConnectedClients'
 export type { CurrentUserResult } from './react/useCurrentUser'
@@ -168,6 +170,7 @@ export { NOTIFICATIONS_PAGE_SIZE, useNotifications } from './react/useNotificati
 
 // Misc
 export { createAnubisApi } from './api/createAnubisApi'
+export { createAnubisPlatformApi } from './api/createAnubisPlatformApi'
 export { createAnubisV1 } from './api/v1.generated'
 export {
   IMAGE_REFUSED,

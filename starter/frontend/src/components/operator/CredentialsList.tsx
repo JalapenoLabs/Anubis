@@ -18,6 +18,9 @@ import { CredentialExpiryModal } from './CredentialExpiryModal'
 import { CredentialRow } from './CredentialRow'
 import { SetCredentialModal } from './SetCredentialModal'
 
+// Misc
+import { platformApi } from '../../api'
+
 type Props = {
   /** Whether the account may set, check, and date a credential. */
   canUpdate: boolean
@@ -40,7 +43,7 @@ type Editing =
  */
 export function CredentialsList(props: Props) {
   const { t } = useTranslation()
-  const credentials = usePlatformCredentials()
+  const credentials = usePlatformCredentials(platformApi)
   const [ editing, setEditing ] = useState<Editing | null>(null)
   const [ verifying, setVerifying ] = useState<string | null>(null)
   // Keyed by name; a check of a value since replaced or cleared is undefined,

@@ -33,9 +33,10 @@
 # a customer is actually charged; only `stripe_price_id` is ever sent to Stripe.
 #
 # Get the price ids from the Stripe dashboard after creating the products
-# (https://dashboard.stripe.com/test/products), and set STRIPE_SECRET_KEY in
-# .env to turn billing on. Until it is set, every organization is on the free
-# plan and checkout answers 503. See docs/billing.md.
+# (https://dashboard.stripe.com/test/products), and store STRIPE_SECRET_KEY as
+# an operator at /operator/credentials to turn billing on (a value in .env
+# seeds it once). Until it is stored, every organization is on the free plan
+# and checkout answers 503. See docs/billing.md and docs/credentials.md.
 #
 # The limit vocabulary below is this application's own: name whatever the
 # product meters.
