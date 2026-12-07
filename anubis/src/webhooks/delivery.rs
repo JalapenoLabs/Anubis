@@ -368,9 +368,7 @@ impl Deliverer {
         let response = request
             .send()
             .await
-            // Without the URL: a chat endpoint's address is its credential, and
-            // this text lands on the row, in the job's error, and in the log.
-            .map_err(|error| Failure::of(error.without_url()))?;
+            .map_err(|error| Failure::of(sending_failure(error)))?;
 
         let status = i32::from(response.status().as_u16());
         if response.status().is_success() {
@@ -413,6 +411,25 @@ impl Failure {
             response_status: None,
         }
     }
+}
+
+/// What a request that got no answer says about itself, without its URL.
+///
+/// The URL is left out because a chat endpoint's address is its credential,
+/// and this text lands on the row, in the job's error, and in the log. The
+/// causes are kept, because "error sending request" alone tells the team
+/// nothing they can fix, while "connection refused" or a certificate error
+/// does.
+fn sending_failure(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut message = error.to_string();
+    let mut cause = std::error::Error::source(&error);
+    while let Some(source) = cause {
+        message.push_str(": ");
+        message.push_str(&source.to_string());
+        cause = source.source();
+    }
+    message
 }
 
 /// The columns one attempt writes back.

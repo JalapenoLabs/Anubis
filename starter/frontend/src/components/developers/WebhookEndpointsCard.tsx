@@ -246,7 +246,7 @@ export function WebhookEndpointsCard(props: Props) {
                       : null
                     }
                   </TableCell>
-                  <TableCell>{
+                  <TableCell className='whitespace-nowrap'>{
                       formatLabels[endpoint.format]
                     }</TableCell>
                   <TableCell className='opacity-80'>{

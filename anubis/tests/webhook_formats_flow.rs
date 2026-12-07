@@ -817,6 +817,10 @@ async fn filtered_endpoints_hear_only_their_records_events_in_every_format() {
         !failure.contains("unreachable-token"),
         "the token leaked: {failure}"
     );
+    assert!(
+        failure.to_lowercase().contains("connect"),
+        "the failure names its cause, not only that sending failed: {failure}",
+    );
 
     stop.send(()).expect("the worker must still be listening");
     running.await.expect("the worker must shut down cleanly");
