@@ -53,6 +53,7 @@ use crate::credentials::Credentials;
 use crate::db::DbPool;
 use crate::http::ApiError;
 use crate::images::ImageScreen;
+use crate::legal::{AcceptanceSource, Catalog};
 use crate::mail::{Email, EmailKind, Mailer};
 use crate::rate_limit::{Budget, RateLimiter};
 use crate::schema::users;
@@ -235,12 +236,18 @@ struct CredentialsBody {
 /// The time zone and locale are optional so a client that sends neither still
 /// registers, and they are never a reason to refuse one: see
 /// [`registration_preference`].
+///
+/// The legal acceptances are required when the application publishes
+/// documents that require acceptance, and ignored when it publishes none. See
+/// `docs/legal.md`.
 #[derive(Deserialize)]
 struct RegisterBody {
     email: String,
     password: String,
     time_zone: Option<String>,
     locale: Option<String>,
+    #[serde(default)]
+    legal_acceptances: Vec<crate::legal::AcceptanceInput>,
 }
 
 #[derive(Deserialize)]
@@ -273,8 +280,28 @@ async fn register(
     State(state): State<AuthState>,
     sessions: Sessions,
     context: audit::Context,
+    Catalog(catalog): Catalog,
     Json(body): Json<RegisterBody>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // Checked before the password is hashed, so a sign-up the legal rules
+    // refuse costs nothing; see `docs/legal.md`.
+    let acceptances = match catalog.as_deref() {
+        Some(documents) => {
+            let accepted = crate::legal::validate(documents, &body.legal_acceptances)?;
+            crate::legal::require_every_document(documents, &accepted)?;
+            accepted
+        }
+        None => {
+            if !body.legal_acceptances.is_empty() {
+                tracing::debug!(
+                    "ignored legal acceptances on a registration: the application publishes \
+                     no legal documents",
+                );
+            }
+            Vec::new()
+        }
+    };
+
     let time_zone = registration_preference(body.time_zone, "time zone");
     let locale = registration_preference(body.locale, "locale");
     let credentials = validate_credentials(CredentialsBody {
@@ -310,6 +337,17 @@ async fn register(
                 })?;
 
             crate::tenancy::create_personal_organization(transaction, &user).await?;
+
+            // In the transaction that creates the account, so no account ever
+            // exists without the evidence of what it agreed to.
+            crate::legal::record_acceptances(
+                transaction,
+                &context,
+                &user,
+                &acceptances,
+                AcceptanceSource::SignUp,
+            )
+            .await?;
 
             let jar = signed_in_jar(
                 &state,
@@ -462,21 +500,24 @@ async fn logout(
     Ok((jar.remove(removal), StatusCode::NO_CONTENT))
 }
 
-/// Answers the signed-in account, a temporary password included.
+/// Answers the signed-in account, a temporary password and pending legal
+/// documents included.
 ///
 /// Takes [`SignedIn`] rather than [`CurrentUser`], because reading the flag is
-/// how the SPA learns it must send the person to change their password.
+/// how the SPA learns it must send the person to change their password, and
+/// reading the pending documents is how it learns to ask for an acceptance.
 async fn me(
     State(state): State<AuthState>,
     SignedIn(user): SignedIn,
+    catalog: Catalog,
 ) -> Result<Json<UserBody>, ApiError> {
     let mut connection = state.pool.get().await.map_err(log_internal)?;
 
-    Ok(Json(UserBody {
-        user: UserResponse::load(&mut connection, &user)
-            .await
-            .map_err(log_internal)?,
-    }))
+    let mut response = UserResponse::load(&mut connection, &user)
+        .await
+        .map_err(log_internal)?;
+    response.pending_legal_documents = catalog.pending(&user.accepted_legal_versions);
+    Ok(Json(UserBody { user: response }))
 }
 
 /// How long an account waits between verification emails it asked for.

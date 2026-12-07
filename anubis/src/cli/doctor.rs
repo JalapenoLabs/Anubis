@@ -6,8 +6,9 @@
 //! configured `DATABASE_URL`, so bad credentials surface here instead of at
 //! first boot. `ANUBIS_SECRET_KEY` is parsed with the same parser
 //! configuration uses, so a key that would fail a production boot fails here.
-//! Run from an application root, doctor also validates `config/roles.yml` and
-//! `config/billing.yml` with the same parsers the server boots with.
+//! Run from an application root, doctor also validates `config/roles.yml`,
+//! `config/billing.yml`, and `config/legal.yml` with the same parsers the
+//! server boots with.
 //!
 //! The session store checks name where sessions are kept, reading
 //! `SESSION_STORE` and `REDIS_URL` with the configuration's own parser. When
@@ -53,6 +54,7 @@ pub(crate) fn run() -> ExitCode {
     checks.push(secret_key_check());
     checks.push(roles_check());
     checks.push(billing_check());
+    checks.push(legal_check());
 
     let mut failed = false;
     for check in &checks {
@@ -350,6 +352,41 @@ fn billing_check() -> Check {
         Err(error) => Check {
             status: Status::Fail,
             detail: format!("config/billing.yml is invalid: {error}"),
+        },
+    }
+}
+
+/// The application's `config/legal.yml`, parsed the way the server parses it.
+///
+/// Absent is a normal state, as it is for billing: an application with no
+/// legal documents has no catalog, no acceptance gate, and no consent banner.
+fn legal_check() -> Check {
+    let Ok(yaml) = std::fs::read_to_string("config/legal.yml") else {
+        return Check {
+            status: Status::Ok,
+            detail: "config/legal.yml not found; legal documents are off for this application"
+                .to_owned(),
+        };
+    };
+
+    match anubis::legal::DocumentSet::from_yaml(&yaml) {
+        Ok(documents) => {
+            let required = documents
+                .documents()
+                .iter()
+                .filter(|document| document.requires_acceptance())
+                .count();
+            Check {
+                status: Status::Ok,
+                detail: format!(
+                    "config/legal.yml is valid ({} documents, {required} requiring acceptance)",
+                    documents.documents().len(),
+                ),
+            }
+        }
+        Err(error) => Check {
+            status: Status::Fail,
+            detail: format!("config/legal.yml is invalid: {error}"),
         },
     }
 }

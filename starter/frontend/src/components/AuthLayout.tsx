@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next'
 
 // UI
 import { Card, CardBody, CardHeader } from '@heroui/react'
+import { SiteFooter } from './SiteFooter'
 
 type Props = {
   title: string
@@ -18,8 +19,9 @@ type Props = {
 export function AuthLayout(props: Props) {
   const { t } = useTranslation()
 
-  return <main className='flex min-h-screen items-center justify-center p-6'>
-    <div className='w-full max-w-md'>
+  return <div className='flex min-h-screen flex-col'>
+    <main className='flex flex-1 items-center justify-center p-6'>
+      <div className='w-full max-w-md'>
       <div className='relaxed text-center'>
         <h1 className='title'>{
             t('app.title')
@@ -38,6 +40,8 @@ export function AuthLayout(props: Props) {
             props.children
           }</CardBody>
       </Card>
-    </div>
-  </main>
+      </div>
+    </main>
+    <SiteFooter />
+  </div>
 }

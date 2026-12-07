@@ -27,6 +27,12 @@ export type {
   EmailChangeRequest,
   InvitationAcceptance,
   InvitationPreview,
+  CookieConsentRecord,
+  CookieDecision,
+  LegalAcceptance,
+  LegalCatalogDocument,
+  PendingLegalDocument,
+  RecordedCookieConsent,
   InviteMemberRequest,
   MembershipOrganization,
   MembershipTeam,
@@ -96,6 +102,14 @@ export type { CurrentUserResult } from './react/useCurrentUser'
 export type { InvitationResult } from './react/useInvitation'
 export type { MembershipsResult } from './react/useMemberships'
 export type { NotificationBellLabels } from './react/NotificationBell'
+export type { CookieBannerLabels } from './legal/CookieBanner'
+export type { CookieConsentState } from './legal/CookieConsentProvider'
+export type { CookieCategoryCopy, CookiePreferencesLabels } from './legal/CookiePreferencesModal'
+export type { StoredCookieConsent } from './legal/cookieConsentStorage'
+export type { LegalAcceptanceModalLabels } from './legal/LegalAcceptanceModal'
+export type { LegalDirectoryLabels } from './legal/LegalDirectory'
+export type { LegalDocumentLayoutLabels } from './legal/LegalDocumentLayout'
+export type { LegalFooterLinksLabels } from './legal/LegalFooterLinks'
 export type { NotificationsResult } from './react/useNotifications'
 export type { OauthProvidersResult } from './react/useOauthProviders'
 export type { PlatformCredentialsResult } from './react/usePlatformCredentials'
@@ -180,6 +194,20 @@ export { useEventStream } from './react/useEventStream'
 export { NotificationBell } from './react/NotificationBell'
 export { NOTIFICATIONS_PAGE_SIZE, useNotifications } from './react/useNotifications'
 
+// Legal documents and consent
+export { CookieBanner } from './legal/CookieBanner'
+export { CookieConsentProvider, useCookieConsent, useOptionalCookieConsent } from './legal/CookieConsentProvider'
+export { CookiePreferencesModal } from './legal/CookiePreferencesModal'
+export { DEFAULT_COOKIE_CONSENT_KEY } from './legal/cookieConsentStorage'
+export { LegalAcceptanceModal } from './legal/LegalAcceptanceModal'
+export { LegalAgreementSwitch } from './legal/LegalAgreementSwitch'
+export { LegalDirectory } from './legal/LegalDirectory'
+export { LegalDocumentLayout } from './legal/LegalDocumentLayout'
+export { LegalFooterLinks } from './legal/LegalFooterLinks'
+export { buildLegalAcceptances } from './legal/acceptances'
+export { formatLegalDate } from './legal/formatLegalDate'
+export { legalAcceptanceHook } from './legal/legalAcceptanceHook'
+
 // Misc
 export { createAnubisApi } from './api/createAnubisApi'
 export { createAnubisPlatformApi } from './api/createAnubisPlatformApi'
@@ -187,6 +215,8 @@ export { createAnubisV1 } from './api/v1.generated'
 export {
   IMAGE_REFUSED,
   IMAGE_SCREEN_UNAVAILABLE,
+  LEGAL_ACCEPTANCE_REQUIRED,
+  LEGAL_VERSION_OUTDATED,
   PASSWORD_CHANGE_REQUIRED,
   getApiErrorCode,
   getApiErrorMessage,

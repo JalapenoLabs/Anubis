@@ -14,9 +14,13 @@ import { vi } from 'vitest'
 import { SWRConfig } from 'swr'
 
 // Misc
-import { AnubisProvider } from '@jalapenolabs/anubis'
+import { AnubisProvider, CookieConsentProvider } from '@jalapenolabs/anubis'
 import { api } from '../api'
+import { COOKIE_POLICY_KEY, CookieCategories, LegalDocuments } from '../legal.generated'
 import '../i18n'
+
+/** The cookie policy's version, exactly as `main.tsx` reads it. */
+const COOKIE_POLICY_VERSION = LegalDocuments.find((document) => document.key === COOKIE_POLICY_KEY)?.version ?? null
 
 /** One stubbed response, keyed by the path the component under test requests. */
 type StubbedResponse = {
@@ -48,9 +52,11 @@ export function renderWithProviders(ui: ReactNode, initialEntry: string = '/') {
               provider: () => cache,
               dedupingInterval: 0,
             }}
-          >{
+          >
+            <CookieConsentProvider policyVersion={COOKIE_POLICY_VERSION} categories={CookieCategories}>{
               ui
-            }</SWRConfig>
+            }</CookieConsentProvider>
+          </SWRConfig>
         </AnubisProvider>
       </HeroUIProvider>
     </MemoryRouter>,

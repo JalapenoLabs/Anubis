@@ -19,6 +19,11 @@
 //! - a request under a reserved prefix, answered with a JSON `404`,
 //! - a request that is not a `GET` or `HEAD`, answered with a JSON `404`.
 //!
+//! [`Assets::legal`] adds two more: a short or misspelled address for a legal
+//! document, answered with a permanent redirect to the real one, and
+//! `robots.txt` and `sitemap.xml`, rendered from the legal catalog when the
+//! build ships no file of that name. See `docs/legal.md`.
+//!
 //! # Reserved prefixes
 //!
 //! An unmatched `/api/v1/typo` must not answer `200 OK` with `index.html`. The
@@ -65,6 +70,8 @@
 //! ```
 
 use std::backtrace::{Backtrace, BacktraceStatus};
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -78,6 +85,7 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::http::ApiError;
+use crate::legal::{DocumentSet, LEGAL_PATH};
 
 /// The file a bundler emits as the application shell.
 const INDEX_FILE: &str = "index.html";
@@ -157,6 +165,12 @@ struct Inner {
     files: ServeDir,
     index: ServeFile,
     reserved: Vec<String>,
+    /// Permanent redirects, keyed by the exact path they answer.
+    redirects: HashMap<String, String>,
+    /// Rendered `robots.txt`, served when the build ships none.
+    robots: Option<String>,
+    /// Rendered `sitemap.xml`, served when the build ships none.
+    sitemap: Option<String>,
 }
 
 impl Assets {
@@ -195,8 +209,30 @@ impl Assets {
                     .iter()
                     .map(|&prefix| prefix.into())
                     .collect(),
+                redirects: HashMap::new(),
+                robots: None,
+                sitemap: None,
             }),
         })
+    }
+
+    /// Serves the legal catalog's addresses: redirects, `robots.txt`, `sitemap.xml`.
+    ///
+    /// Every redirect [`DocumentSet::redirects`] names is answered with a
+    /// permanent `308` to the document's real address, the query string
+    /// carried along, so search engines and pasted links see one address per
+    /// document. `robots.txt` allows everything and names the sitemap, and
+    /// `sitemap.xml` lists the site root, `/legal`, and every document with its
+    /// version as `lastmod`, both under `app_url`. A file of either name in the
+    /// build wins, so an application with more public pages writes its own.
+    #[must_use]
+    pub fn legal(mut self, documents: &DocumentSet, app_url: &str) -> Self {
+        let base = app_url.trim_end_matches('/');
+        let inner = Arc::make_mut(&mut self.inner);
+        inner.redirects.extend(documents.redirects());
+        inner.robots = Some(render_robots(base));
+        inner.sitemap = Some(render_sitemap(documents, base));
+        self
     }
 
     /// Reserves one more path prefix for JSON, on top of [`RESERVED_PREFIXES`].
@@ -234,6 +270,9 @@ impl Assets {
         if is_reserved(&path, &self.inner.reserved) {
             return ApiError::not_found().into_response();
         }
+        if let Some(target) = self.inner.redirects.get(&path) {
+            return permanent_redirect(target, request.uri().query());
+        }
 
         let served = match self.inner.files.clone().oneshot(request).await {
             Ok(response) => response,
@@ -246,10 +285,31 @@ impl Assets {
             if path.starts_with(HASHED_ASSETS_PREFIX) {
                 return ApiError::not_found().into_response();
             }
+            if let Some(rendered) = self.rendered(&path) {
+                return rendered;
+            }
             return self.index(method).await;
         }
 
         cached(served.map(Body::new), cache_control(&path))
+    }
+
+    /// Answers `robots.txt` or `sitemap.xml` from the legal catalog, if it was given.
+    fn rendered(&self, path: &str) -> Option<Response> {
+        let (body, content_type) = match path {
+            "/robots.txt" => (self.inner.robots.as_ref()?, "text/plain; charset=utf-8"),
+            "/sitemap.xml" => (
+                self.inner.sitemap.as_ref()?,
+                "application/xml; charset=utf-8",
+            ),
+            _other => return None,
+        };
+        let response = (
+            [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
+            body.clone(),
+        )
+            .into_response();
+        Some(cached(response, REVALIDATE))
     }
 
     /// Serves the application shell, the answer to every client-side route.
@@ -298,6 +358,64 @@ fn is_reserved(path: &str, prefixes: &[String]) -> bool {
 /// The axum handler behind [`Assets::into_service`].
 async fn serve(State(assets): State<Assets>, request: Request) -> Response {
     assets.respond(request).await
+}
+
+/// A `308` to `target`, keeping the query string the request carried.
+///
+/// Permanent, because the short address will always mean the same document,
+/// and `308` rather than `301` so a client never rewrites the method.
+fn permanent_redirect(target: &str, query: Option<&str>) -> Response {
+    let location = match query {
+        Some(query) => format!("{target}?{query}"),
+        None => target.to_owned(),
+    };
+    let Ok(location) = HeaderValue::from_str(&location) else {
+        tracing::warn!(
+            redirect.target = target,
+            "a legal redirect carried an unusable query string; answering 404",
+        );
+        return ApiError::not_found().into_response();
+    };
+    (
+        StatusCode::PERMANENT_REDIRECT,
+        [(header::LOCATION, location)],
+    )
+        .into_response()
+}
+
+/// The `robots.txt` a site with a legal catalog serves when it ships none.
+fn render_robots(base: &str) -> String {
+    format!("User-agent: *\nAllow: /\n\nSitemap: {base}/sitemap.xml\n")
+}
+
+/// The `sitemap.xml` naming the site root, the legal directory, and every document.
+fn render_sitemap(documents: &DocumentSet, base: &str) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+    );
+    let base = escape_xml(base);
+    let _ = writeln!(out, "  <url><loc>{base}/</loc></url>");
+    let _ = writeln!(out, "  <url><loc>{base}{LEGAL_PATH}</loc></url>");
+    for document in documents.documents() {
+        // Slugs are validated as lowercase letters, digits, and hyphens, so
+        // they need no escaping.
+        let _ = writeln!(
+            out,
+            "  <url><loc>{base}{}</loc><lastmod>{}</lastmod></url>",
+            document.path(),
+            document.version().format("%Y-%m-%d"),
+        );
+    }
+    out.push_str("</urlset>\n");
+    out
+}
+
+/// Escapes the characters XML reserves inside an element.
+fn escape_xml(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Picks the caching policy a path's contents deserve.

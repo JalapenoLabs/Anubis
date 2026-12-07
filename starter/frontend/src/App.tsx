@@ -39,10 +39,14 @@ import { CredentialsPage } from './pages/operator/CredentialsPage'
 import { NewStaffChannelPage } from './pages/operator/NewStaffChannelPage'
 import { StaffChannelPage } from './pages/operator/StaffChannelPage'
 import { StaffChannelsPage } from './pages/operator/StaffChannelsPage'
+import { LegalDirectoryPage } from './pages/legal/LegalDirectoryPage'
+import { LegalDocumentPage } from './pages/legal/LegalDocumentPage'
+import { LegalOverlays } from './components/legal/LegalOverlays'
 // 🐺 anubis:page-imports
 
 // Misc
 import { TeamProvider } from './context/TeamProvider'
+import { LegalDocuments } from './legal.generated'
 
 // Misc
 import {
@@ -52,6 +56,7 @@ import {
   POST_SIGN_IN_REDIRECT_TO,
   UNKNOWN_ROUTE_REDIRECT_TO,
   UrlTree,
+  getLegalDocumentUrl,
   getUrlWithDestination,
   sanitizeDestination,
 } from './urls'
@@ -136,7 +141,34 @@ function ConsentRoute() {
   </RequireAuth>
 }
 
+/**
+ * Every short address that names a legal document, and where it goes.
+ *
+ * Each document's slug and aliases at the root, and its aliases under
+ * `/legal`, plus the directory's own two. The server answers the same table
+ * with a 308 in production, from the same `config/legal.yml`; these cover
+ * development, where Vite serves the page.
+ */
+const LEGAL_REDIRECTS: readonly (readonly [ string, string ])[] = [
+  [ '/legals', UrlTree.legal ],
+  [ '/policies', UrlTree.legal ],
+  ...LegalDocuments.flatMap((document) => {
+    const target = getLegalDocumentUrl(document.slug)
+    return [
+      [ `/${document.slug}`, target ] as const,
+      ...document.aliases.map((alias) => [ `/${alias}`, target ] as const),
+    ]
+  }),
+]
+
 export function App() {
+  return <>
+    <AppRoutes />
+    <LegalOverlays />
+  </>
+}
+
+function AppRoutes() {
   return <Routes>
     <Route
       path={UrlTree.root}
@@ -368,6 +400,20 @@ export function App() {
       path={UrlTree.confirmEmailChange}
       element={<ConfirmEmailChangePage />}
     />
+    {/* The legal documents are public: no guard, signed in or out */}
+    <Route
+      path={UrlTree.legal}
+      element={<LegalDirectoryPage />}
+    />
+    <Route
+      path={UrlTree.legalDocument}
+      element={<LegalDocumentPage />}
+    />
+    { LEGAL_REDIRECTS.map(([ from, to ]) => <Route
+      key={from}
+      path={from}
+      element={<Navigate to={to} replace />}
+    />)}
     <Route
       path='*'
       element={<Navigate to={UNKNOWN_ROUTE_REDIRECT_TO} replace />}

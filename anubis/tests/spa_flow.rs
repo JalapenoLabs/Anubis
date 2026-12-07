@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anubis::spa::Assets;
 use axum::Router;
 use axum::body::Body;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION};
 use axum::http::{Request, StatusCode};
 use axum::routing::{get, post};
 use http_body_util::BodyExt;
@@ -75,6 +75,7 @@ struct Answer {
     status: StatusCode,
     cache_control: String,
     content_type: String,
+    location: String,
     body: String,
 }
 
@@ -112,6 +113,7 @@ async fn send(router: &Router, method: &str, path: &str) -> Answer {
     };
     let cache_control = header(&CACHE_CONTROL);
     let content_type = header(&CONTENT_TYPE);
+    let location = header(&LOCATION);
 
     let bytes = response
         .into_body()
@@ -124,6 +126,7 @@ async fn send(router: &Router, method: &str, path: &str) -> Answer {
         status,
         cache_control,
         content_type,
+        location,
         body: String::from_utf8_lossy(&bytes).into_owned(),
     }
 }
@@ -273,4 +276,141 @@ async fn a_directory_that_is_not_a_build_output_is_refused_at_startup() {
 
     assert!(error.to_string().contains("index.html"), "got: {error}");
     let _ignored = fs::remove_dir_all(&empty);
+}
+
+/// The legal catalog the redirect and sitemap tests serve.
+const LEGAL_YML: &str = "
+documents:
+  - key: terms_and_conditions
+    title: Terms and Conditions
+    slug: terms-and-conditions
+    aliases: [tos, terms-of-service]
+    summary: The agreement that governs your use of our services.
+    version: 2026-12-07T21:05:00Z
+    requires_acceptance: true
+  - key: privacy_notice
+    title: Privacy Notice
+    slug: privacy-notice
+    aliases: [privacy]
+    summary: How we handle your personal information.
+    version: 2026-11-01T09:00:00Z
+    requires_acceptance: true
+";
+
+/// The starter's composition, with the legal catalog served from the SPA layer.
+fn app_with_legal(build: &BuildOutput) -> Router {
+    let documents = anubis::legal::DocumentSet::from_yaml(LEGAL_YML).expect("the catalog is valid");
+    let assets = Assets::new(build.path())
+        .expect("the temporary build output must open")
+        .reserve("/account")
+        .legal(&documents, "https://acme.test/");
+
+    Router::new()
+        .route("/auth/login", post(|| async { StatusCode::NO_CONTENT }))
+        .fallback_service(assets.into_service())
+}
+
+#[tokio::test]
+async fn short_legal_addresses_redirect_permanently_to_the_document() {
+    let build = BuildOutput::new();
+    let app = app_with_legal(&build);
+
+    for (from, to) in [
+        ("/tos", "/legal/terms-and-conditions"),
+        ("/legal/tos", "/legal/terms-and-conditions"),
+        ("/terms-of-service", "/legal/terms-and-conditions"),
+        ("/terms-and-conditions", "/legal/terms-and-conditions"),
+        ("/privacy", "/legal/privacy-notice"),
+        ("/policies", "/legal"),
+        ("/legals", "/legal"),
+    ] {
+        let answer = send(&app, "GET", from).await;
+
+        assert_eq!(answer.status, StatusCode::PERMANENT_REDIRECT, "for {from}");
+        assert_eq!(answer.location, to, "for {from}");
+    }
+
+    let with_query = send(&app, "GET", "/tos?ref=footer").await;
+    assert_eq!(
+        with_query.location, "/legal/terms-and-conditions?ref=footer",
+        "the query string rides along",
+    );
+
+    for page in [
+        "/legal",
+        "/legal/terms-and-conditions",
+        "/legal/no-such-document",
+    ] {
+        let answer = send(&app, "GET", page).await;
+
+        assert_eq!(answer.status, StatusCode::OK, "for {page}");
+        assert!(answer.is_index(), "{page} is the SPA's to render");
+    }
+}
+
+#[tokio::test]
+async fn robots_and_the_sitemap_come_from_the_catalog() {
+    let build = BuildOutput::new();
+    let app = app_with_legal(&build);
+
+    let robots = send(&app, "GET", "/robots.txt").await;
+    assert_eq!(robots.status, StatusCode::OK);
+    assert!(robots.content_type.starts_with("text/plain"));
+    assert!(
+        robots
+            .body
+            .contains("Sitemap: https://acme.test/sitemap.xml"),
+        "got: {}",
+        robots.body,
+    );
+
+    let sitemap = send(&app, "GET", "/sitemap.xml").await;
+    assert_eq!(sitemap.status, StatusCode::OK);
+    assert!(sitemap.content_type.starts_with("application/xml"));
+    for expected in [
+        "<loc>https://acme.test/</loc>",
+        "<loc>https://acme.test/legal</loc>",
+        "<loc>https://acme.test/legal/terms-and-conditions</loc><lastmod>2026-12-07</lastmod>",
+        "<loc>https://acme.test/legal/privacy-notice</loc><lastmod>2026-11-01</lastmod>",
+    ] {
+        assert!(
+            sitemap.body.contains(expected),
+            "missing {expected}: {}",
+            sitemap.body
+        );
+    }
+    assert!(
+        !sitemap.body.contains("/tos"),
+        "a sitemap names each document once, at its real address",
+    );
+}
+
+#[tokio::test]
+async fn a_robots_file_the_build_ships_wins() {
+    let build = BuildOutput::new();
+    fs::write(
+        build.path().join("robots.txt"),
+        "User-agent: *\nDisallow: /\n",
+    )
+    .expect("robots.txt must be writable");
+    let app = app_with_legal(&build);
+
+    let robots = send(&app, "GET", "/robots.txt").await;
+
+    assert_eq!(robots.status, StatusCode::OK);
+    assert!(robots.body.contains("Disallow: /"), "got: {}", robots.body);
+}
+
+#[tokio::test]
+async fn without_a_catalog_short_addresses_are_the_spas() {
+    let build = BuildOutput::new();
+    let app = app(&build);
+
+    let answer = send(&app, "GET", "/tos").await;
+
+    assert_eq!(answer.status, StatusCode::OK);
+    assert!(
+        answer.is_index(),
+        "an application without legal.yml redirects nothing"
+    );
 }

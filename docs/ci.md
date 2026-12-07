@@ -6,7 +6,7 @@ CI runs on GitHub Actions on GitHub-hosted `ubuntu-24.04` runners, which are fre
 
 `.github/workflows/ci.yml` runs on pushes and pull requests to `main` and `develop`. `.github/workflows/pull-review.yml` reviews pull requests with Claude and Codex, on its own runner; see [PR review](#pr-review). The CI workflow's jobs are:
 
-- **Rust job**: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, the roles, plans, and client drift checks, then `cargo audit`.
+- **Rust job**: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, the roles, plans, legal, and client drift checks, then `cargo audit`.
 - **Frontend job**: `yarn install --immutable`, then typecheck, lint, test, build, and `yarn npm audit`.
 - **Scaffold job**: `scripts/ci-scaffold-proof.sh`, which generates a domain into the starter with every scaffolder and holds the output to both jobs' gates.
 - **E2E job**: builds the backend, provisions Chromium, starts the backend and Vite, and runs the starter's Playwright specs against them.
@@ -21,6 +21,7 @@ Four files are generated and checked in, so CI regenerates each one and fails on
 |---|---|
 | `starter/frontend/src/roles.generated.ts` | `starter/config/roles.yml` |
 | `starter/frontend/src/plans.generated.ts` | `starter/config/billing.yml` |
+| `starter/frontend/src/legal.generated.ts` | `starter/config/legal.yml` |
 | `frontend/src/api/v1.generated.ts` | the framework's OpenAPI document |
 | `starter/frontend/src/api/v1.generated.ts` | the starter's merged OpenAPI document, exported by `cargo run -p anubis-starter -- openapi` |
 
@@ -100,7 +101,7 @@ Drafts are skipped until marked ready, and a push that only merges the base bran
 3. Rehearse. Run the Release workflow by hand from the Actions tab with `publish` left off: it runs every gate and both packaging steps and uploads nothing.
 4. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 
-The tag push runs the same job with the uploads switched on: the version check first, then fmt, clippy, the workspace tests, the frontend gates, all four drift checks, the vendoring step, `cargo package` (which builds the packaged crate from its own tarball), `cargo publish`, `yarn npm publish`, and a GitHub Release carrying generated notes.
+The tag push runs the same job with the uploads switched on: the version check first, then fmt, clippy, the workspace tests, the frontend gates, all five drift checks, the vendoring step, `cargo package` (which builds the packaged crate from its own tarball), `cargo publish`, `yarn npm publish`, and a GitHub Release carrying generated notes.
 
 Neither registry lets a version be republished, so a half-finished release is not retried: bump the patch version and release again. The uploads run crate first, then npm, and the GitHub Release last, so the releases page never names a version only one registry carries.
 
@@ -152,7 +153,7 @@ bash scripts/vendor-starter.sh --clean
 
 - The drift checks run the `anubis` CLI, installed with `cargo install anubis-framework --git https://github.com/JalapenoLabs/Anubis.git --locked`, because the CLI is a framework binary rather than one of the application's. `cargo install` takes the crate name and installs the binaries the crate declares, so the command names `anubis-framework` and the tool it puts on `PATH` is `anubis`. It becomes `cargo install anubis-framework --version <x>` once the crate is published.
 
-The application's drift checks are the three that belong to it: `frontend/src/roles.generated.ts` from its own `config/roles.yml`, `frontend/src/plans.generated.ts` from its own `config/billing.yml`, and `frontend/src/api/v1.generated.ts` from the document its binary exports. A test asserts the template runs every generator the framework's own workflow does, so a fourth one cannot be added here and forgotten there. Its Postgres service is named after the app and takes an ephemeral host port, exactly as the framework's does.
+The application's drift checks are the four that belong to it: `frontend/src/roles.generated.ts` from its own `config/roles.yml`, `frontend/src/plans.generated.ts` from its own `config/billing.yml`, `frontend/src/legal.generated.ts` from its own `config/legal.yml`, and `frontend/src/api/v1.generated.ts` from the document its binary exports. A test asserts the template runs every generator the framework's own workflow does, so a fifth one cannot be added here and forgotten there. Its Postgres service is named after the app and takes an ephemeral host port, exactly as the framework's does.
 
 A stamped application also gets the E2E job, and there it is blocking: `ubuntu-24.04` installs Chromium's system libraries without argument, so a failure there is the application's, not the runner's. A test asserts the template provisions a browser and runs `test:e2e`, so the specs are covered where they run.
 

@@ -33,11 +33,13 @@ const BACKEND_MANIFEST: &str = "backend/Cargo.toml";
 const FRONTEND_MANIFEST: &str = "frontend/package.json";
 
 /// The sources the generators compile, and the files they compile them into.
-/// These are the three files the application's CI checks for drift.
+/// These are the four files the application's CI checks for drift.
 const ROLES_YML: &str = "config/roles.yml";
 const ROLES_TS: &str = "frontend/src/roles.generated.ts";
 const BILLING_YML: &str = "config/billing.yml";
 const PLANS_TS: &str = "frontend/src/plans.generated.ts";
+const LEGAL_YML: &str = "config/legal.yml";
+const LEGAL_TS: &str = "frontend/src/legal.generated.ts";
 const CLIENT_TS: &str = "frontend/src/api/v1.generated.ts";
 
 /// How long crates.io gets to answer which version is the latest.
@@ -226,7 +228,7 @@ impl Plan {
 /// One thing the upgrade does after the manifests are rewritten.
 ///
 /// The two realize steps shell out, because resolving a lockfile is cargo's
-/// and yarn's own work. The three generators run in this process against the
+/// and yarn's own work. The four generators run in this process against the
 /// same library functions their subcommands call, so the version of the
 /// framework that regenerates is the version of the CLI being run.
 enum Step {
@@ -238,6 +240,8 @@ enum Step {
     Roles,
     /// The frontend plan catalog, compiled from `config/billing.yml`.
     Plans,
+    /// The frontend legal catalog, compiled from `config/legal.yml`.
+    Legal,
     /// The API client: the application exports its own OpenAPI document, and
     /// the framework renders that export.
     Client { package: String },
@@ -254,6 +258,9 @@ impl Step {
             )],
             Self::Plans => vec![format!(
                 "anubis billing generate-ts --file {BILLING_YML} --out {PLANS_TS}",
+            )],
+            Self::Legal => vec![format!(
+                "anubis legal generate-ts --file {LEGAL_YML} --out {LEGAL_TS}",
             )],
             Self::Client { package } => vec![
                 format!("cargo run --quiet -p {package} -- openapi > openapi.json"),
@@ -284,6 +291,12 @@ impl Step {
                 let plans = anubis::billing::PlanSet::from_yaml(&yaml)
                     .map_err(|error| format!("{BILLING_YML} is invalid: {error}"))?;
                 generate(root, PLANS_TS, &plans.to_typescript())
+            }
+            Self::Legal => {
+                let yaml = read(&root.join(LEGAL_YML))?;
+                let documents = anubis::legal::DocumentSet::from_yaml(&yaml)
+                    .map_err(|error| format!("{LEGAL_YML} is invalid: {error}"))?;
+                generate(root, LEGAL_TS, &documents.to_typescript())
             }
             Self::Client { package } => {
                 let exported = export_openapi(root, package)?;
@@ -330,6 +343,10 @@ fn plan(
     // An application that sells nothing has no plans file, and needs none.
     if root.join(BILLING_YML).is_file() {
         steps.push(Step::Plans);
+    }
+    // Nor does one that publishes no legal documents have a legal catalog.
+    if root.join(LEGAL_YML).is_file() {
+        steps.push(Step::Legal);
     }
     steps.push(Step::Client {
         package: name.to_owned(),
@@ -525,8 +542,8 @@ mod tests {
     }
 
     /// A plan names both manifests, and every step the application carries.
-    /// The billing generator is absent, because this scratch root holds no
-    /// `config/billing.yml`.
+    /// The billing and legal generators are absent, because this scratch root
+    /// holds neither `config/billing.yml` nor `config/legal.yml`.
     #[test]
     fn a_plan_covers_both_manifests_and_every_generator() {
         let root = std::env::temp_dir().join(format!("anubis-upgrade-plan-{}", std::process::id()));
@@ -570,6 +587,10 @@ mod tests {
         assert!(
             !commands.contains("billing generate-ts"),
             "an application with no billing.yml regenerates no plan catalog: {commands}",
+        );
+        assert!(
+            !commands.contains("legal generate-ts"),
+            "an application with no legal.yml regenerates no legal catalog: {commands}",
         );
         assert!(
             commands.contains("cargo run --quiet -p acme -- openapi"),
