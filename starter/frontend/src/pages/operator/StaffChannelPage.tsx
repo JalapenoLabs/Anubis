@@ -203,7 +203,7 @@ function EditStaffChannel(props: EditProps) {
     : t('staffChannels.nothingChanged')
 
   return <>
-    <form onSubmit={onSave}>
+    <form onSubmit={onSave} className='relaxed'>
       <div className='relaxed level'>
         <h2 className='title flex items-center gap-3'>
           <span>{
