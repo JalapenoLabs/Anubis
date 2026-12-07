@@ -28,6 +28,7 @@ use anubis::billing::{
     Subject, Subscription, SubscriptionWithItems, Subscriptions,
 };
 use anubis::config::AppConfig;
+use anubis::credentials::Credentials;
 use anubis::roles::RoleSet;
 use anubis::schema::{audit_events, organizations, stripe_billing_events, subscriptions};
 use anubis::webhooks::signature;
@@ -734,17 +735,25 @@ impl Scene {
         let (stripe_base, mock) = start_mock_stripe().await;
         let config = config(&stripe_base);
         let roles = RoleSet::from_yaml(ROLES_YML).expect("roles must parse");
+        let credentials = Credentials::from_config(&config);
         let billing = Router::new()
             .nest(
                 "/billing",
-                anubis::billing::router(harness.pool.clone(), roles, plans(), &config),
+                anubis::billing::router(
+                    harness.pool.clone(),
+                    roles,
+                    plans(),
+                    &config,
+                    &credentials,
+                ),
             )
             .nest(
                 "/webhooks",
-                anubis::billing::webhook_router(harness.pool.clone(), &config),
+                anubis::billing::webhook_router(harness.pool.clone(), &credentials),
             );
-        let reconciler = Reconciler::new(harness.pool.clone(), plans(), &config);
-        let subscriptions = Subscriptions::new(harness.pool.clone(), plans(), &config);
+        let reconciler = Reconciler::new(harness.pool.clone(), plans(), &credentials);
+        let subscriptions =
+            Subscriptions::new(harness.pool.clone(), plans(), &config, &credentials);
 
         let owner = register(
             &harness.router,
@@ -1291,7 +1300,12 @@ async fn a_record_is_bought_through_checkout_and_arrives_as_an_event() {
         _other => None,
     })
     .expect("the test config must parse");
-    let offline = Subscriptions::new(scene.harness.pool.clone(), plans(), &unconfigured);
+    let offline = Subscriptions::new(
+        scene.harness.pool.clone(),
+        plans(),
+        &unconfigured,
+        &Credentials::from_config(&unconfigured),
+    );
     let refused = offline
         .checkout(
             scene.organization_id,
@@ -2332,7 +2346,12 @@ async fn without_a_reachable_stripe_a_change_says_so_and_writes_nothing() {
         _other => None,
     })
     .expect("the test config must parse");
-    let offline = Subscriptions::new(scene.harness.pool.clone(), plans(), &unconfigured);
+    let offline = Subscriptions::new(
+        scene.harness.pool.clone(),
+        plans(),
+        &unconfigured,
+        &Credentials::from_config(&unconfigured),
+    );
     let refused = offline
         .change_items(
             &context,
@@ -2350,10 +2369,12 @@ async fn without_a_reachable_stripe_a_change_says_so_and_writes_nothing() {
     assert!(refused.is_unconfigured(), "{refused}");
 
     // A port nothing listens on: the request never reaches Stripe.
+    let unreachable_config = config("http://127.0.0.1:9");
     let unreachable = Subscriptions::new(
         scene.harness.pool.clone(),
         plans(),
-        &config("http://127.0.0.1:9"),
+        &unreachable_config,
+        &Credentials::from_config(&unreachable_config),
     );
     let failed = unreachable
         .change_items(

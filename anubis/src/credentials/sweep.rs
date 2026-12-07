@@ -1,0 +1,538 @@
+//! What the store records and announces: seeds, changes, verdicts, and the daily pass.
+//!
+//! Every write ends here. A change is recorded in the audit log and handed to
+//! the [`Relay`](super::Relay); a verdict moves the credential's bookkeeping
+//! and, on a first refusal, tells operators; and [`CheckCredentials`] runs
+//! once a day to check every credential that declares a check and to warn 14,
+//! 7, and 1 days before an expiry.
+
+use chrono::{DateTime, TimeDelta, Utc};
+use diesel::prelude::*;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::event::{Change, Event};
+use super::store::{self, EXPIRY_PROVIDER, EXPIRY_TYPED, Row, Write};
+use super::{Backing, Catalog, Credentials, Definition, Error, SUBJECT, Verdict};
+use crate::audit;
+use crate::jobs::{self, BoxError, Job};
+use crate::notifications::{self, NewNotification};
+use crate::roles::Action;
+use crate::schema::{credentials, jobs as job_rows, users};
+
+/// The queue [`CheckCredentials`] runs on.
+///
+/// Its own, because a check waits on a provider for up to a few seconds and
+/// nothing else should queue behind one that is slow.
+pub const QUEUE: &str = "credentials";
+
+/// How long after one daily pass the next runs.
+const CHECK_INTERVAL: TimeDelta = TimeDelta::days(1);
+
+/// How many days before an expiry operators are warned, nearest last.
+///
+/// Each is sent once per expiry. Three, because the first gives time to
+/// renew, the second is the reminder, and the last is the one that cannot be
+/// missed.
+const WARNING_DAYS: [i64; 3] = [14, 7, 1];
+
+/// The advisory lock that serializes scheduling the daily pass.
+///
+/// The ASCII bytes of `ANUBIS` and a counter, the framework's convention; see
+/// [`crate::db`]. Held while a process decides whether a pass is already
+/// queued, so two instances booting together queue one between them.
+const SCHEDULE_LOCK_KEY: i64 = 0x414E_5542_4953_0003;
+
+/// The daily pass: check every credential that declares a check, then warn about expiries.
+///
+/// [`super::Builder::start`] queues the first one, and each pass queues the
+/// next a day later. Register it on the worker of any one process:
+///
+/// ```ignore
+/// .register(move |job: anubis::credentials::CheckCredentials| {
+///     let credentials = credentials.clone();
+///     async move { credentials.run_checks(job).await }
+/// })
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckCredentials {
+    /// When the pass was meant to run, for the log.
+    pub scheduled_for: DateTime<Utc>,
+}
+
+impl Job for CheckCredentials {
+    const KIND: &'static str = "check_credentials";
+    const QUEUE: &'static str = QUEUE;
+    // A pass is idempotent and the next one is a day away, so a pass that
+    // keeps failing is worth an operator's eye in `dead_jobs` rather than
+    // more attempts.
+    const MAX_ATTEMPTS: i32 = 3;
+}
+
+impl Credentials {
+    /// Runs one daily pass, then queues the next.
+    ///
+    /// Each check's verdict is recorded as [`Credentials::verify`] records it,
+    /// so a first refusal warns operators. A check that cannot run is logged
+    /// and skipped, never failing the pass: one provider's outage must not
+    /// hold up the others or the expiry warnings.
+    ///
+    /// # Errors
+    /// Returns the database failure that stopped the pass, so the queue
+    /// retries it.
+    pub async fn run_checks(&self, job: CheckCredentials) -> Result<(), BoxError> {
+        tracing::info!(
+            credentials.scheduled_for = %job.scheduled_for,
+            "checking every stored credential that declares a check \
+             (scheduled for {{credentials.scheduled_for}})",
+        );
+
+        let names: Vec<String> = self
+            .catalog()
+            .iter()
+            .filter(|definition| definition.is_checkable())
+            .map(|definition| definition.name().to_owned())
+            .filter(|name| self.get(name).is_some())
+            .collect();
+        for name in names {
+            if let Err(error) = self.verify(&name).await {
+                tracing::warn!(
+                    credential.name = %name,
+                    error.message = %error,
+                    "{{credential.name}} could not be checked: {{error.message}}",
+                );
+            }
+        }
+
+        let backing = self.backing()?;
+        let mut connection = backing.pool.get().await?;
+        warn_about_expiries(&mut connection, backing, self.catalog()).await?;
+        schedule(&mut connection, Utc::now() + CHECK_INTERVAL).await?;
+        Ok(())
+    }
+}
+
+/// Queues a daily pass for `run_at`, unless one is already waiting.
+///
+/// A pass is "waiting" while no worker has claimed it, so the pass that is
+/// running and asks this is never counted as the next one.
+pub(super) async fn schedule(
+    connection: &mut AsyncPgConnection,
+    run_at: DateTime<Utc>,
+) -> QueryResult<()> {
+    connection
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            diesel::sql_query(format!("SELECT pg_advisory_xact_lock({SCHEDULE_LOCK_KEY})"))
+                .execute(transaction)
+                .await?;
+
+            let waiting: bool = diesel::select(diesel::dsl::exists(
+                job_rows::table
+                    .filter(job_rows::kind.eq(CheckCredentials::KIND))
+                    .filter(job_rows::locked_at.is_null()),
+            ))
+            .get_result(transaction)
+            .await?;
+            if waiting {
+                return Ok(());
+            }
+
+            let delay = (run_at - Utc::now()).to_std().unwrap_or_default();
+            let job = CheckCredentials {
+                scheduled_for: run_at,
+            };
+            jobs::enqueue_in(transaction, &job, delay)
+                .await
+                .map_err(|error| diesel::result::Error::QueryBuilderError(Box::new(error)))?;
+            Ok(())
+        })
+        .await
+}
+
+/// Seeds every declared credential the store has never held from `lookup`.
+pub(super) async fn seed(
+    backing: &Backing,
+    catalog: &Catalog,
+    lookup: &(dyn Fn(&str) -> Option<String> + Send + Sync),
+) -> Result<(), Error> {
+    let mut connection = backing.pool.get().await.map_err(Error::pool)?;
+
+    for definition in catalog.iter() {
+        let name = definition.name();
+        let Some(value) = lookup(name).filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        definition
+            .validated(&value)
+            .map_err(|refusal| Error::invalid(format!("{name}: {refusal}")))?;
+
+        let write = Write::value(name, definition.kind(), &backing.key, &value, None, None);
+        let label = label(definition);
+        let seeded = connection
+            .transaction::<_, diesel::result::Error, _>(async |transaction| {
+                let Some(id) = store::insert_new(transaction, &write).await? else {
+                    return Ok(false);
+                };
+                let changed = Changed {
+                    id,
+                    name,
+                    label: &label,
+                    change: Change::Set,
+                    changes: audit::Changes::new(),
+                };
+                self::changed(transaction, backing, &audit::Context::system(), changed).await?;
+                Ok(true)
+            })
+            .await?;
+
+        if seeded {
+            tracing::info!(
+                credential.name = name,
+                "seeded {{credential.name}} into the credentials store from the environment; \
+                 the store is what is read from now on",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One change to a credential, as it is audited and relayed.
+pub(super) struct Changed<'a> {
+    pub(super) id: Uuid,
+    pub(super) name: &'a str,
+    pub(super) label: &'a str,
+    pub(super) change: Change,
+    pub(super) changes: audit::Changes,
+}
+
+/// Records `changed` in the audit log and hands it to the relay.
+pub(super) async fn changed(
+    connection: &mut AsyncPgConnection,
+    backing: &Backing,
+    context: &audit::Context,
+    changed: Changed<'_>,
+) -> QueryResult<()> {
+    let action = match changed.change {
+        Change::Set => "credential.set",
+        Change::Replaced => "credential.replaced",
+        Change::ExpiryChanged => "credential.expiry_changed",
+        Change::Cleared => "credential.cleared",
+    };
+    let event = audit::Event::new(action, SUBJECT)
+        .subject(changed.id)
+        .label(changed.name)
+        .changes(changed.changes);
+    audit::record(connection, context, &event).await?;
+
+    relay(
+        connection,
+        backing,
+        Event::Changed {
+            name: changed.name.to_owned(),
+            label: changed.label.to_owned(),
+            change: changed.change,
+            by: context.actor_name().map(str::to_owned),
+        },
+    )
+    .await
+}
+
+/// Replaces a row's typed expiry, forgetting the warnings sent for the old one.
+pub(super) async fn set_expiry(
+    connection: &mut AsyncPgConnection,
+    id: Uuid,
+    expires_at: Option<DateTime<Utc>>,
+) -> QueryResult<()> {
+    diesel::update(credentials::table.find(id))
+        .set((
+            credentials::expires_at.eq(expires_at),
+            credentials::expiry_source.eq(expires_at.map(|_expiry| EXPIRY_TYPED)),
+            credentials::warned_days_before_expiry.eq(None::<i32>),
+        ))
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Records what a provider said about the value under `name`.
+///
+/// Answers nothing for an unavailable verdict, which says nothing about the
+/// value, and nothing for a name holding no value, whose verdict is stale.
+pub(super) async fn record(
+    connection: &mut AsyncPgConnection,
+    backing: &Backing,
+    name: &str,
+    label: &str,
+    verdict: &Verdict,
+) -> QueryResult<()> {
+    let Some(row) = store::lock(connection, name).await?.filter(Row::has_value) else {
+        tracing::debug!(
+            credential.name = name,
+            "a verdict about {{credential.name}} arrived after its value was cleared; ignored",
+        );
+        return Ok(());
+    };
+    let now = Utc::now();
+
+    match verdict {
+        Verdict::Working { expires_at } => {
+            diesel::update(credentials::table.find(row.id))
+                .set((
+                    credentials::checked_at.eq(now),
+                    credentials::verified_at.eq(now),
+                    credentials::refused_at.eq(None::<DateTime<Utc>>),
+                    credentials::refusal.eq(None::<String>),
+                ))
+                .execute(connection)
+                .await?;
+
+            // The provider's word beats one typed in, and moving it forgets the
+            // warnings the old date earned.
+            let stated = expires_at.filter(|expiry| row.expires_at != Some(*expiry));
+            if let Some(expiry) = stated {
+                diesel::update(credentials::table.find(row.id))
+                    .set((
+                        credentials::expires_at.eq(expiry),
+                        credentials::expiry_source.eq(EXPIRY_PROVIDER),
+                        credentials::warned_days_before_expiry.eq(None::<i32>),
+                    ))
+                    .execute(connection)
+                    .await?;
+            }
+        }
+        Verdict::Refused(refusal) => {
+            diesel::update(credentials::table.find(row.id))
+                .set((
+                    credentials::checked_at.eq(now),
+                    credentials::refused_at.eq(row.refused_at.unwrap_or(now)),
+                    credentials::refusal.eq(refusal),
+                ))
+                .execute(connection)
+                .await?;
+
+            // Only the first refusal since it last worked is news; the daily
+            // pass refusing it again tomorrow is not.
+            if row.refused_at.is_none() {
+                let title = format!("{label} was refused");
+                tell_operators(connection, backing, super::FAILED, &title, Some(refusal)).await?;
+                let event = Event::Failed {
+                    name: name.to_owned(),
+                    label: label.to_owned(),
+                    refusal: refusal.clone(),
+                };
+                relay(connection, backing, event).await?;
+            }
+        }
+        Verdict::Unavailable(_reason) => {}
+    }
+    Ok(())
+}
+
+/// Warns about every expiry that has reached a threshold it was not yet warned at.
+async fn warn_about_expiries(
+    connection: &mut AsyncPgConnection,
+    backing: &Backing,
+    catalog: &Catalog,
+) -> QueryResult<()> {
+    let now = Utc::now();
+
+    for row in store::expiring(connection).await? {
+        let Some(expires_at) = row.expires_at.filter(|_expiry| row.has_value()) else {
+            continue;
+        };
+        let days_left = days_until(now, expires_at);
+        let Some(due) = due_warning(days_left, row.warned_days_before_expiry) else {
+            continue;
+        };
+
+        let label = catalog
+            .get(&row.name)
+            .map_or_else(|| row.name.clone(), label);
+        connection
+            .transaction::<_, diesel::result::Error, _>(async |transaction| {
+                // Marked under the row's lock, so two passes running at once
+                // (a slow one and its retry) warn once between them.
+                let Some(locked) = store::lock(transaction, &row.name).await? else {
+                    return Ok(());
+                };
+                if locked.expires_at != Some(expires_at)
+                    || due_warning(days_left, locked.warned_days_before_expiry).is_none()
+                {
+                    return Ok(());
+                }
+                diesel::update(credentials::table.find(locked.id))
+                    .set(credentials::warned_days_before_expiry.eq(i32::try_from(due).ok()))
+                    .execute(transaction)
+                    .await?;
+
+                let title = expiry_title(&label, days_left);
+                let body = format!(
+                    "Replace it before {} so it keeps working.",
+                    expires_at.format("%B %-d, %Y")
+                );
+                tell_operators(transaction, backing, super::EXPIRING, &title, Some(&body)).await?;
+                let event = Event::Expiring {
+                    name: locked.name.clone(),
+                    label: label.clone(),
+                    expires_at,
+                    days_left,
+                };
+                relay(transaction, backing, event).await
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Whole days from `now` until `expires_at`, rounded up, and zero once it has passed.
+fn days_until(now: DateTime<Utc>, expires_at: DateTime<Utc>) -> i64 {
+    let left = expires_at - now;
+    if left <= TimeDelta::zero() {
+        return 0;
+    }
+    let whole_days = left.num_days();
+    if left > TimeDelta::days(whole_days) {
+        return whole_days + 1;
+    }
+    whole_days
+}
+
+/// The warning due `days_left` days before an expiry, when it was not sent yet.
+///
+/// The nearest threshold not before today. A pass missed for a week sends the
+/// nearer warning alone rather than every one it skipped, and an expiry that
+/// has passed is warned at the last threshold if it never was.
+fn due_warning(days_left: i64, warned: Option<i32>) -> Option<i64> {
+    let due = WARNING_DAYS
+        .iter()
+        .rev()
+        .copied()
+        .find(|threshold| days_left <= *threshold)?;
+    let already_warned = warned.is_some_and(|warned| i64::from(warned) <= due);
+    if already_warned {
+        return None;
+    }
+    Some(due)
+}
+
+/// The notification's line for an expiry `days_left` days away.
+fn expiry_title(label: &str, days_left: i64) -> String {
+    match days_left {
+        0 => format!("{label} has expired"),
+        1 => format!("{label} expires tomorrow"),
+        days => format!("{label} expires in {days} days"),
+    }
+}
+
+/// How a definition is named in events and notifications.
+pub(super) fn label(definition: &Definition) -> String {
+    format!("{} {}", definition.group(), definition.label())
+}
+
+/// Hands `event` to the relay, when the application configured one.
+async fn relay(
+    connection: &mut AsyncPgConnection,
+    backing: &Backing,
+    event: Event,
+) -> QueryResult<()> {
+    match &backing.relay {
+        Some(relay) => relay.relay(connection, &event).await,
+        None => Ok(()),
+    }
+}
+
+/// Notifies every account whose platform roles may read credentials.
+async fn tell_operators(
+    connection: &mut AsyncPgConnection,
+    backing: &Backing,
+    kind: &str,
+    title: &str,
+    body: Option<&str>,
+) -> QueryResult<()> {
+    let candidates: Vec<(Uuid, Vec<String>)> = users::table
+        .filter(users::platform_roles.ne(Vec::<String>::new()))
+        .select((users::id, users::platform_roles))
+        .load(connection)
+        .await?;
+
+    let operators = candidates
+        .into_iter()
+        .filter(|(_id, roles)| backing.roles.can(roles, Action::Read, SUBJECT));
+    for (user_id, _roles) in operators {
+        notifications::notify(
+            connection,
+            NewNotification {
+                user_id,
+                team_id: None,
+                kind,
+                title,
+                body,
+                href: Some(&backing.notification_href),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeDelta, TimeZone, Utc};
+
+    use super::{days_until, due_warning, expiry_title};
+
+    #[test]
+    fn days_left_round_up_and_stop_at_zero() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 6, 12, 0, 0)
+            .single()
+            .expect("valid");
+
+        assert_eq!(days_until(now, now + TimeDelta::days(14)), 14);
+        assert_eq!(
+            days_until(now, now + TimeDelta::days(13) + TimeDelta::hours(1)),
+            14
+        );
+        assert_eq!(days_until(now, now + TimeDelta::hours(1)), 1);
+        assert_eq!(days_until(now, now), 0);
+        assert_eq!(days_until(now, now - TimeDelta::days(3)), 0);
+    }
+
+    #[test]
+    fn each_threshold_is_warned_once_nearest_first_after_a_gap() {
+        assert_eq!(due_warning(20, None), None, "too early for any warning");
+        assert_eq!(due_warning(14, None), Some(14));
+        assert_eq!(due_warning(10, Some(14)), None, "14 was sent");
+        assert_eq!(due_warning(7, Some(14)), Some(7));
+        assert_eq!(due_warning(1, Some(7)), Some(1));
+        assert_eq!(due_warning(1, Some(1)), None, "1 was sent");
+        assert_eq!(
+            due_warning(5, None),
+            Some(7),
+            "a missed week sends the nearer one alone"
+        );
+        assert_eq!(
+            due_warning(0, None),
+            Some(1),
+            "an expiry nobody was warned about"
+        );
+        assert_eq!(due_warning(0, Some(1)), None);
+    }
+
+    #[test]
+    fn the_title_says_how_near_it_is() {
+        assert_eq!(
+            expiry_title("Stripe Secret key", 7),
+            "Stripe Secret key expires in 7 days"
+        );
+        assert_eq!(
+            expiry_title("Stripe Secret key", 1),
+            "Stripe Secret key expires tomorrow"
+        );
+        assert_eq!(
+            expiry_title("Stripe Secret key", 0),
+            "Stripe Secret key has expired"
+        );
+    }
+}

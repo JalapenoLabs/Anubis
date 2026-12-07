@@ -779,6 +779,32 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    /// The deployment's credentials and settings, one row per name. A secret
+    /// is sealed with [`crate::auth::secret_box`] in `sealed_value`; a
+    /// setting that is not secret is stored as written in `plain_value`. See
+    /// `anubis::credentials`.
+    credentials (id) {
+        id -> Uuid,
+        name -> Text,
+        sealed_value -> Nullable<Text>,
+        plain_value -> Nullable<Text>,
+        public -> Bool,
+        expires_at -> Nullable<Timestamptz>,
+        expiry_source -> Nullable<Text>,
+        warned_days_before_expiry -> Nullable<Int4>,
+        checked_at -> Nullable<Timestamptz>,
+        verified_at -> Nullable<Timestamptz>,
+        refused_at -> Nullable<Timestamptz>,
+        refusal -> Nullable<Text>,
+        value_set_at -> Nullable<Timestamptz>,
+        value_set_by -> Nullable<Uuid>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::joinable!(credentials -> users (value_set_by));
 diesel::joinable!(mcp_tasks -> oauth_grants (grant_id));
 diesel::joinable!(oauth_authorization_requests -> oauth_clients (client_id));
 diesel::joinable!(oauth_authorization_requests -> oauth_device_codes (device_code_id));
@@ -790,6 +816,7 @@ diesel::joinable!(oauth_authorization_codes -> oauth_grants (grant_id));
 diesel::joinable!(oauth_refresh_tokens -> oauth_grants (grant_id));
 diesel::joinable!(oauth_access_tokens -> oauth_grants (grant_id));
 diesel::allow_tables_to_appear_in_same_query!(
+    credentials,
     oauth_clients,
     oauth_authorization_requests,
     oauth_grants,

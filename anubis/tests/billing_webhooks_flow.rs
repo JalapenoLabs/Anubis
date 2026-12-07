@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anubis::billing::{PlanSet, ProcessStripeEvent, Reconciler};
 use anubis::config::AppConfig;
+use anubis::credentials::Credentials;
 use anubis::roles::RoleSet;
 use anubis::schema::{jobs, organization_memberships, organizations, stripe_billing_events};
 use anubis::webhooks::signature;
@@ -295,17 +296,18 @@ fn plans() -> PlanSet {
 /// them, plus the reconciler its worker would run.
 fn mounted(pool: anubis::db::DbPool, config: &AppConfig) -> (Router, Reconciler) {
     let roles = RoleSet::from_yaml(ROLES_YML).expect("roles must parse");
+    let credentials = Credentials::from_config(config);
     let router = Router::new()
         .nest(
             "/billing",
-            anubis::billing::router(pool.clone(), roles, plans(), config),
+            anubis::billing::router(pool.clone(), roles, plans(), config, &credentials),
         )
         .nest(
             "/webhooks",
-            anubis::billing::webhook_router(pool.clone(), config),
+            anubis::billing::webhook_router(pool.clone(), &credentials),
         );
 
-    (router, Reconciler::new(pool, plans(), config))
+    (router, Reconciler::new(pool, plans(), &credentials))
 }
 
 /// The organization the registered account was bootstrapped into.

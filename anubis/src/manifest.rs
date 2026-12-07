@@ -517,6 +517,37 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
         path: "/webhooks/stripe-billing",
         area: "billing",
     },
+    // The deployment's credentials, for its operators, and the public settings.
+    RouteEntry {
+        method: "GET",
+        path: "/platform/credentials",
+        area: "credentials",
+    },
+    RouteEntry {
+        method: "PUT",
+        path: "/platform/credentials/{name}",
+        area: "credentials",
+    },
+    RouteEntry {
+        method: "DELETE",
+        path: "/platform/credentials/{name}",
+        area: "credentials",
+    },
+    RouteEntry {
+        method: "PUT",
+        path: "/platform/credentials/{name}/expiry",
+        area: "credentials",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/platform/credentials/{name}/verify",
+        area: "credentials",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/platform/public-settings",
+        area: "credentials",
+    },
     // Developer platform applications.
     RouteEntry {
         method: "GET",
@@ -638,6 +669,7 @@ plans:
         let config = AppConfig::from_lookup(|_| None).expect("defaults are valid");
         let roles = RoleSet::from_yaml(ROLES).expect("test roles are valid");
         let mailer = crate::mail::Mailer::log();
+        let credentials = crate::credentials::Credentials::from_config(&config);
         let rate_limit = crate::rate_limit::RateLimiter::new(&config.rate_limit);
         let authorization = crate::oauth_server::Server::new(
             pool.clone(),
@@ -675,12 +707,14 @@ plans:
                     roles.clone(),
                     crate::billing::PlanSet::from_yaml(PLANS).expect("test plans are valid"),
                     &config,
+                    &credentials,
                 ),
             )
             .nest(
                 "/webhooks",
-                crate::billing::webhook_router(pool.clone(), &config),
+                crate::billing::webhook_router(pool.clone(), &credentials),
             )
+            .nest("/platform", crate::credentials::router(credentials))
             .nest(
                 "/developers",
                 crate::api::management::router(pool.clone(), roles.clone()),

@@ -7,7 +7,7 @@
 //! metering; Stripe stays the record of every payment and refund.
 //!
 //! ```ignore
-//! let wallets = anubis::billing::Wallets::new(plans.clone(), &config);
+//! let wallets = anubis::billing::Wallets::new(plans.clone(), &credentials);
 //!
 //! // Inside the transaction that records an hour of a server's usage:
 //! let charged = wallets
@@ -89,7 +89,7 @@ use super::model::Subject;
 use super::plans::{PlanSet, WalletTerms};
 use super::{QUEUE, currency};
 use crate::audit;
-use crate::config::AppConfig;
+use crate::credentials::Credentials;
 use crate::http::ApiError;
 use crate::jobs::Job;
 use crate::schema::wallets;
@@ -144,8 +144,9 @@ impl Job for RechargeWallet {
 #[derive(Clone)]
 pub struct Wallets {
     plans: Arc<PlanSet>,
-    /// Whether `STRIPE_SECRET_KEY` is set, without which nothing recharges.
-    billing_enabled: bool,
+    /// Where the Stripe key is read, at each spend: without one nothing
+    /// recharges, and storing one turns recharging on.
+    credentials: Credentials,
 }
 
 /// One charge against the wallet, as the application's metering computed it.
@@ -210,12 +211,12 @@ impl Spent {
 }
 
 impl Wallets {
-    /// Builds the wallet surface over an application's plans and configuration.
+    /// Builds the wallet surface over an application's plans and Stripe credentials.
     #[must_use]
-    pub fn new(plans: PlanSet, config: &AppConfig) -> Self {
+    pub fn new(plans: PlanSet, credentials: &Credentials) -> Self {
         Self {
             plans: Arc::new(plans),
-            billing_enabled: config.stripe.is_some(),
+            credentials: credentials.clone(),
         }
     }
 
@@ -277,7 +278,7 @@ impl Wallets {
                     // below the threshold to re-queue a recharge whose job ran
                     // out of attempts; the refusal does it instead. It never
                     // arms a new one, which keeps a refund from charging again.
-                    if self.billing_enabled {
+                    if self.credentials.stripe().is_some() {
                         requeue_stale(connection, &wallet).await?;
                     }
                     return Ok(Err(Error::insufficient(
@@ -346,7 +347,7 @@ impl Wallets {
     ) -> Result<(), Error> {
         let after = wallet.balance_micros;
         match wallet.auto_recharge() {
-            Some((threshold, _amount)) if self.billing_enabled => {
+            Some((threshold, _amount)) if self.credentials.stripe().is_some() => {
                 if after <= threshold {
                     arm_recharge(connection, wallet).await?;
                 }
@@ -376,7 +377,7 @@ impl fmt::Debug for Wallets {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Wallets")
             .field("wallet", &self.plans.wallet().is_some())
-            .field("billing_enabled", &self.billing_enabled)
+            .field("billing_enabled", &self.credentials.stripe().is_some())
             .finish_non_exhaustive()
     }
 }

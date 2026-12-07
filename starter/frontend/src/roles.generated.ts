@@ -71,7 +71,9 @@ export const RoleGrants = {
     PeripheralNotion: [ 'read', 'create', 'update', 'destroy' ],
     TangibleThing: [ 'read', 'create', 'update', 'destroy' ],
   },
-  operator: {},
+  operator: {
+    'Platform::Credential': [ 'read', 'create', 'update', 'destroy' ],
+  },
 } as const satisfies Record<RoleKey, Partial<Record<string, readonly PermissionAction[]>>>
 
 // Whether the permission keys the server resolved for a tenant allow the action.

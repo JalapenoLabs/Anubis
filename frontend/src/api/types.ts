@@ -772,3 +772,72 @@ export function toSignInResult(wire: WireUserEnvelope | WireMfaChallenge): SignI
     user: toUser(wire.user),
   }
 }
+
+/** Whether a stored credential is a secret, or a setting operators and browsers may read. */
+export type PlatformCredentialKind = 'secret' | 'setting' | 'public_setting'
+
+/**
+ * Where a credential stands, most urgent first.
+ *
+ * `unreadable` is a value the current `ANUBIS_SECRET_KEY` cannot open;
+ * `unverified` is set and not yet accepted by a check, or declares none.
+ */
+export type PlatformCredentialStatus =
+  | 'unset'
+  | 'unreadable'
+  | 'refused'
+  | 'expired'
+  | 'working'
+  | 'unverified'
+
+/** One declared credential as an operator sees it. A secret's value never appears. */
+export type PlatformCredential = {
+  /** Spelled like the environment variable it replaces, e.g. `STRIPE_SECRET_KEY`. */
+  name: string
+  /** The heading it is filed under, e.g. `Stripe`. */
+  group: string
+  label: string
+  kind: PlatformCredentialKind
+  /** Whether the provider can be asked about it. */
+  checkable: boolean
+  status: PlatformCredentialStatus
+  /** The value, for a setting only. */
+  value: string | null
+  expiresAt: string | null
+  /** Whether the expiry was typed in or stated by the provider. */
+  expirySource: 'typed' | 'provider' | null
+  checkedAt: string | null
+  verifiedAt: string | null
+  refusedAt: string | null
+  /** The provider's words, while it refuses. */
+  refusal: string | null
+  valueSetAt: string | null
+  /** Who last set the value, by name; `null` for the system. */
+  valueSetBy: string | null
+}
+
+/** Every declared credential, and what the framework cannot use. */
+export type PlatformCredentialsOverview = {
+  credentials: PlatformCredential[]
+  /** Sentences naming what does not fit together, such as a relay without a sender. */
+  problems: string[]
+}
+
+/** What a check said, including the answer that records nothing. */
+export type PlatformCredentialCheck = {
+  outcome: 'working' | 'refused' | 'unavailable'
+  message: string | null
+}
+
+/** A credential after a change, and what a check said when the change ran one. */
+export type PlatformCredentialChange = {
+  credential: PlatformCredential
+  check: PlatformCredentialCheck | null
+}
+
+/** A value to store, and the expiry an operator typed in, if any. */
+export type PlatformCredentialValue = {
+  value: string
+  /** ISO 8601; omit or `null` for none. */
+  expiresAt?: string | null
+}

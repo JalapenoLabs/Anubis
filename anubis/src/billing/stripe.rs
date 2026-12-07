@@ -66,6 +66,68 @@ use uuid::Uuid;
 
 use super::model::Subject;
 use crate::config::StripeConfig;
+use crate::credentials::Credentials;
+
+/// Billing's way to Stripe: the key as the credentials store holds it at each call.
+///
+/// Every service that calls Stripe holds one, and asks it for a [`Client`]
+/// per operation rather than keeping one, so a key an operator replaces takes
+/// effect on the next call and billing switches itself on the moment a key is
+/// stored. The HTTP connection pool is shared across every client it hands
+/// out.
+#[derive(Clone)]
+pub(crate) struct Access {
+    http: reqwest::Client,
+    credentials: Credentials,
+}
+
+impl Access {
+    /// Stripe as `credentials` hold it.
+    ///
+    /// # Panics
+    /// Panics if the HTTP client cannot be built; see [`Client::new`].
+    pub(crate) fn new(credentials: &Credentials) -> Self {
+        Self {
+            http: http_client(),
+            credentials: credentials.clone(),
+        }
+    }
+
+    /// A client with the key stored now, or `None` while none is.
+    pub(crate) fn client(&self) -> Option<Client> {
+        self.credentials
+            .stripe()
+            .map(|config| Client::over(self.http.clone(), &config))
+    }
+
+    /// Whether a key is stored, which is whether billing is enabled.
+    pub(crate) fn is_configured(&self) -> bool {
+        self.credentials.stripe().is_some()
+    }
+
+    /// The secret Stripe signs billing events with, when one is stored.
+    pub(crate) fn webhook_secret(&self) -> Option<String> {
+        self.credentials
+            .stripe()
+            .and_then(|config| config.webhook_secret().map(str::to_owned))
+    }
+}
+
+impl Debug for Access {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Access")
+            .field("configured", &self.is_configured())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The HTTP client every Stripe call goes through.
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("the HTTP client must build")
+}
 
 /// Stripe's own API host, and the default for `STRIPE_API_BASE`.
 pub const API_BASE: &str = "https://api.stripe.com";
@@ -115,11 +177,13 @@ impl Client {
     /// no usable TLS backend and nothing it does over the network would work.
     #[must_use]
     pub fn new(config: &StripeConfig) -> Self {
+        Self::over(http_client(), config)
+    }
+
+    /// A client for `config` that shares the connection pool `http` holds.
+    fn over(http: reqwest::Client, config: &StripeConfig) -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .build()
-                .expect("the HTTP client must build"),
+            http,
             secret_key: config.secret_key().to_owned(),
             base_url: config.api_base().to_owned(),
         }
@@ -586,6 +650,19 @@ impl Client {
             path,
             &format!("the list did not end within {MAX_LIST_PAGES} pages"),
         ))
+    }
+
+    /// Reads the account's balance, the cheapest call that proves the key works.
+    ///
+    /// What a credential check asks Stripe: a key that cannot read the balance
+    /// answers `401` (revoked or mistyped) or `403` (a restricted key without
+    /// the permission). See [`crate::credentials`].
+    ///
+    /// # Errors
+    /// Returns an [`Error`] when Stripe refuses the key or cannot be reached.
+    pub(crate) async fn read_balance(&self) -> Result<(), Error> {
+        let _balance: serde_json::Value = self.get("/v1/balance", &[]).await?;
+        Ok(())
     }
 
     /// POSTs a form to one Stripe endpoint and parses what comes back.

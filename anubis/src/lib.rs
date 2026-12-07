@@ -14,6 +14,7 @@ pub mod audit;
 pub mod auth;
 pub mod billing;
 pub mod config;
+pub mod credentials;
 pub mod db;
 pub mod eject;
 pub mod guard;

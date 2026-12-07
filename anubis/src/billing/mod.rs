@@ -54,7 +54,7 @@
 //! framework's webhook deliverer:
 //!
 //! ```ignore
-//! let reconciler = anubis::billing::Reconciler::new(pool.clone(), plans.clone(), &config);
+//! let reconciler = anubis::billing::Reconciler::new(pool.clone(), plans.clone(), &credentials);
 //! let seats = reconciler.clone();
 //! let recharger = reconciler.clone();
 //! let worker = anubis::jobs::Worker::builder(pool)

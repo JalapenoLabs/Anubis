@@ -41,6 +41,13 @@ export type {
   Passkey,
   PasskeyLoginChallenge,
   PasskeyRegistrationChallenge,
+  PlatformCredential,
+  PlatformCredentialChange,
+  PlatformCredentialCheck,
+  PlatformCredentialKind,
+  PlatformCredentialStatus,
+  PlatformCredentialValue,
+  PlatformCredentialsOverview,
   ProfileUpdate,
   Registration,
   ResourceGrant,
@@ -81,6 +88,7 @@ export type { MembershipsResult } from './react/useMemberships'
 export type { NotificationBellLabels } from './react/NotificationBell'
 export type { NotificationsResult } from './react/useNotifications'
 export type { OauthProvidersResult } from './react/useOauthProviders'
+export type { PlatformCredentialsResult } from './react/usePlatformCredentials'
 export type { RetryCountdown } from './react/useRetryCountdown'
 export type { ResourceGrantsResult } from './react/useResourceGrants'
 export type { ResourceOptionsResult } from './react/useResourceOptions'
@@ -175,6 +183,7 @@ export { useCurrentUser } from './react/useCurrentUser'
 export { useInvitation } from './react/useInvitation'
 export { useMemberships } from './react/useMemberships'
 export { useOauthProviders } from './react/useOauthProviders'
+export { usePlatformCredentials } from './react/usePlatformCredentials'
 export { useRetryCountdown } from './react/useRetryCountdown'
 export { useRoles } from './react/useRoles'
 
@@ -186,6 +195,7 @@ export { isMovable, moveRole, reorderRequest } from './roles/ladder'
 export {
   MEMBERSHIP_SUBJECT,
   PERMISSION_ACTIONS,
+  PLATFORM_CREDENTIAL_SUBJECT,
   RESOURCE_GRANT_SUBJECT,
   ROLE_SUBJECT,
   SUBSCRIPTION_SUBJECT,

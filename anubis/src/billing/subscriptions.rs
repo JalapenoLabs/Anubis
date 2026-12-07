@@ -10,7 +10,7 @@
 //! afterwards writes it back to the same row.
 //!
 //! ```ignore
-//! let subscriptions = anubis::billing::Subscriptions::new(pool.clone(), plans.clone(), &config);
+//! let subscriptions = anubis::billing::Subscriptions::new(pool.clone(), plans.clone(), &config, &credentials);
 //! let server = anubis::billing::Subject::new("Server", server_id);
 //!
 //! // Start: the browser goes to Stripe, and the subscription arrives as an event.
@@ -100,6 +100,7 @@ use super::stripe::{
 };
 use crate::audit::{self, Changes};
 use crate::config::AppConfig;
+use crate::credentials::Credentials;
 use crate::db::DbPool;
 use crate::http::ApiError;
 use crate::schema::{organizations, subscriptions};
@@ -122,8 +123,9 @@ pub struct Subscriptions {
     /// Writes every answer Stripe gives into the projection, the same way an
     /// event does.
     pub(super) reconciler: Reconciler,
-    /// Absent until `STRIPE_SECRET_KEY` is set, which disables every write.
-    pub(super) stripe: Option<stripe::Client>,
+    /// Unconfigured until `STRIPE_SECRET_KEY` is stored, which disables every
+    /// write; read at each call, so storing one enables them.
+    pub(super) stripe: stripe::Access,
     app_url: String,
 }
 
@@ -251,12 +253,19 @@ enum Request<'a> {
 
 impl Subscriptions {
     /// Builds the service over the application's plans and Stripe credentials.
+    ///
+    /// `config` supplies the public base URL Stripe returns the browser to.
     #[must_use]
-    pub fn new(pool: DbPool, plans: PlanSet, config: &AppConfig) -> Self {
+    pub fn new(
+        pool: DbPool,
+        plans: PlanSet,
+        config: &AppConfig,
+        credentials: &Credentials,
+    ) -> Self {
         Self {
-            reconciler: Reconciler::new(pool.clone(), plans, config),
+            reconciler: Reconciler::new(pool.clone(), plans, credentials),
             pool,
-            stripe: config.stripe.as_ref().map(stripe::Client::new),
+            stripe: stripe::Access::new(credentials),
             app_url: config.app_url.clone(),
         }
     }
@@ -279,7 +288,7 @@ impl Subscriptions {
         organization_id: Uuid,
         purchase: NewSubscription<'_>,
     ) -> Result<CheckoutSession, Error> {
-        let stripe = self.configured()?;
+        let stripe = &self.configured()?;
         validate_line_items(purchase.line_items)?;
         if !is_application_path(purchase.return_path) {
             return Err(Error::new(
@@ -352,7 +361,7 @@ impl Subscriptions {
         changes: &[ItemChange],
     ) -> Result<SubscriptionWithItems, Error> {
         validate_changes(changes)?;
-        let stripe = self.configured()?;
+        let stripe = &self.configured()?;
         let price_ids: Vec<&str> = changes
             .iter()
             .filter_map(|change| match change {
@@ -405,7 +414,7 @@ impl Subscriptions {
         landing: &str,
         email: Option<&str>,
     ) -> Result<CheckoutSession, Error> {
-        let stripe = self.configured()?;
+        let stripe = &self.configured()?;
         let mut connection = self.connection().await?;
         let customer_id = ensure_customer(&mut connection, stripe, organization_id, email).await?;
         drop(connection);
@@ -446,7 +455,7 @@ impl Subscriptions {
         organization_id: Uuid,
         top_up: &TopUp<'_>,
     ) -> Result<CheckoutSession, Error> {
-        let stripe = self.configured()?;
+        let stripe = &self.configured()?;
         let mut connection = self.connection().await?;
         let customer_id =
             ensure_customer(&mut connection, stripe, organization_id, top_up.email).await?;
@@ -525,7 +534,7 @@ impl Subscriptions {
         subject: &Subject,
         intent: &Intent,
     ) -> Result<SubscriptionWithItems, Error> {
-        let stripe = self.configured()?;
+        let stripe = &self.configured()?;
         let mut connection = self.connection().await?;
 
         let outcome = connection
@@ -642,8 +651,8 @@ impl Subscriptions {
     }
 
     /// The Stripe client, or the honest answer that this deployment has none.
-    fn configured(&self) -> Result<&stripe::Client, Error> {
-        self.stripe.as_ref().ok_or_else(|| {
+    fn configured(&self) -> Result<stripe::Client, Error> {
+        self.stripe.client().ok_or_else(|| {
             Error::new(
                 ErrorKind::Unconfigured,
                 "Billing is not configured for this deployment. Set STRIPE_SECRET_KEY to enable \
@@ -667,7 +676,7 @@ impl Debug for Subscriptions {
     /// never render its key anyway.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Subscriptions")
-            .field("stripe", &self.stripe.is_some())
+            .field("stripe", &self.stripe)
             .finish_non_exhaustive()
     }
 }

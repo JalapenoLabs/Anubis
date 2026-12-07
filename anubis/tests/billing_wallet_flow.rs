@@ -25,6 +25,7 @@ use anubis::billing::{
     PlanSet, ProcessStripeEvent, RechargeWallet, Reconciler, Spend, Subject, Wallets,
 };
 use anubis::config::AppConfig;
+use anubis::credentials::Credentials;
 use anubis::jobs::Job as _;
 use anubis::roles::RoleSet;
 use anubis::schema::{
@@ -392,17 +393,24 @@ impl Scene {
         let harness = Harness::boot_with_plans(database, plans()).await;
         let config = config(stripe_base);
         let roles = RoleSet::from_yaml(ROLES_YML).expect("roles must parse");
+        let credentials = Credentials::from_config(&config);
         let billing = Router::new()
             .nest(
                 "/billing",
-                anubis::billing::router(harness.pool.clone(), roles, plans(), &config),
+                anubis::billing::router(
+                    harness.pool.clone(),
+                    roles,
+                    plans(),
+                    &config,
+                    &credentials,
+                ),
             )
             .nest(
                 "/webhooks",
-                anubis::billing::webhook_router(harness.pool.clone(), &config),
+                anubis::billing::webhook_router(harness.pool.clone(), &credentials),
             );
-        let reconciler = Reconciler::new(harness.pool.clone(), plans(), &config);
-        let wallets = Wallets::new(plans(), &config);
+        let reconciler = Reconciler::new(harness.pool.clone(), plans(), &credentials);
+        let wallets = Wallets::new(plans(), &credentials);
 
         let owner = register(
             &harness.router,
@@ -1959,7 +1967,7 @@ async fn a_wallet_refuses_writes_once_billing_yml_names_another_currency() {
 
     let in_yen = PlanSet::from_yaml(&BILLING_YML.replace("currency: usd", "currency: jpy"))
         .expect("plans must parse");
-    let yen = Wallets::new(in_yen, &config(None));
+    let yen = Wallets::new(in_yen, &Credentials::from_config(&config(None)));
     let mut connection = scene.connection().await;
     let refused = yen
         .spend(
@@ -1983,13 +1991,15 @@ async fn a_wallet_refuses_writes_once_billing_yml_names_another_currency() {
     let roles = RoleSet::from_yaml(ROLES_YML).expect("roles must parse");
     let in_yen = PlanSet::from_yaml(&BILLING_YML.replace("currency: usd", "currency: jpy"))
         .expect("plans must parse");
+    let yen_config = config(Some(&yen_base));
     let billing = Router::new().nest(
         "/billing",
         anubis::billing::router(
             scene.harness.pool.clone(),
             roles,
             in_yen,
-            &config(Some(&yen_base)),
+            &yen_config,
+            &Credentials::from_config(&yen_config),
         ),
     );
     let path = format!("/billing/organizations/{}", scene.organization_id);

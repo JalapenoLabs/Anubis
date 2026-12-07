@@ -85,7 +85,7 @@ use super::stripe::{
 };
 use super::wallet::RechargeWallet;
 use super::wallet::payments::{self, Refunds};
-use crate::config::AppConfig;
+use crate::credentials::Credentials;
 use crate::db::DbPool;
 use crate::jobs::{BoxError, Job};
 use crate::schema::{organizations, subscription_items, subscriptions};
@@ -195,7 +195,7 @@ impl Job for SyncSeats {
 /// Register it on a worker and the framework owns the whole lifecycle:
 ///
 /// ```ignore
-/// let reconciler = anubis::billing::Reconciler::new(pool.clone(), plans.clone(), &config);
+/// let reconciler = anubis::billing::Reconciler::new(pool.clone(), plans.clone(), &credentials);
 /// let worker = anubis::jobs::Worker::builder(pool)
 ///     .register(move |job: anubis::billing::ProcessStripeEvent| {
 ///         let reconciler = reconciler.clone();
@@ -209,18 +209,19 @@ impl Job for SyncSeats {
 pub struct Reconciler {
     pool: DbPool,
     plans: Arc<PlanSet>,
-    /// Absent until `STRIPE_SECRET_KEY` is set, which disables the lifecycle.
-    stripe: Option<stripe::Client>,
+    /// Unconfigured until `STRIPE_SECRET_KEY` is stored, which disables the
+    /// lifecycle; read at each call, so storing one enables it.
+    stripe: stripe::Access,
 }
 
 impl Reconciler {
     /// Builds a reconciler over the application's plans and Stripe credentials.
     #[must_use]
-    pub fn new(pool: DbPool, plans: PlanSet, config: &AppConfig) -> Self {
+    pub fn new(pool: DbPool, plans: PlanSet, credentials: &Credentials) -> Self {
         Self {
             pool,
             plans: Arc::new(plans),
-            stripe: config.stripe.as_ref().map(stripe::Client::new),
+            stripe: stripe::Access::new(credentials),
         }
     }
 
@@ -274,7 +275,7 @@ impl Reconciler {
     /// Returns the failure so the queue retries it. Running twice is harmless:
     /// a quantity already correct sends nothing.
     pub async fn sync_seats(&self, job: SyncSeats) -> Result<(), BoxError> {
-        let Some(stripe) = self.stripe.as_ref() else {
+        let Some(stripe) = self.stripe.client() else {
             // Billing is off, so there is no subscription to bill against. Not
             // a failure: the membership change itself succeeded.
             return Ok(());
@@ -407,12 +408,12 @@ impl Reconciler {
     /// unknown. A declined card is not a failure: it ends the attempt and turns
     /// auto-recharge off.
     pub async fn recharge_wallet(&self, job: RechargeWallet) -> Result<(), BoxError> {
-        let Some(stripe) = self.stripe.as_ref() else {
+        let Some(stripe) = self.stripe.client() else {
             // Billing is off, so there is no card to charge. The attempt stays
             // armed and runs again once a spend finds it stale.
             return Ok(());
         };
-        payments::recharge(&self.pool, &self.plans, stripe, job.organization_id).await?;
+        payments::recharge(&self.pool, &self.plans, &stripe, job.organization_id).await?;
         Ok(())
     }
 
@@ -453,7 +454,7 @@ impl Reconciler {
     /// or cannot be reached, when a database write fails, or when any
     /// subscription could not be recorded.
     pub async fn reconcile(&self, organization_id: Uuid) -> Result<Vec<Subscription>, Error> {
-        let stripe = self.stripe.as_ref().ok_or_else(Error::unconfigured)?;
+        let stripe = &self.stripe.client().ok_or_else(Error::unconfigured)?;
         let mut connection = self.pool.get().await.map_err(|source| {
             Error::new(
                 ErrorKind::Database,
@@ -543,7 +544,7 @@ impl Reconciler {
         connection: &mut AsyncPgConnection,
         record: &StripeBillingEvent,
     ) -> Result<(), Error> {
-        let stripe = self.stripe.as_ref().ok_or_else(Error::unconfigured)?;
+        let stripe = &self.stripe.client().ok_or_else(Error::unconfigured)?;
         let Some(object) = record.object() else {
             return Err(Error::new(
                 ErrorKind::Data,
@@ -680,7 +681,7 @@ impl Reconciler {
         payment_intent_id: Option<&str>,
         refunds: Refunds,
     ) -> Result<(), Error> {
-        let stripe = self.stripe.as_ref().ok_or_else(Error::unconfigured)?;
+        let stripe = &self.stripe.client().ok_or_else(Error::unconfigured)?;
         let Some(payment_intent_id) = payment_intent_id else {
             tracing::debug!("a Stripe event named no payment, so the wallet has nothing to record");
             return Ok(());
@@ -1160,7 +1161,7 @@ impl fmt::Debug for Reconciler {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reconciler")
             .field("plans", &self.plans.plans().len())
-            .field("stripe", &self.stripe.is_some())
+            .field("stripe", &self.stripe)
             .finish_non_exhaustive()
     }
 }
