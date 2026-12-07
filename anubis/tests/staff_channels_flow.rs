@@ -393,6 +393,31 @@ impl Deployment {
             .expect("waiting runs must come due");
     }
 
+    /// Waits until `channel_id`'s next run is queued for later, as a held burst's is.
+    async fn await_run_waiting(&self, channel_id: Uuid) {
+        let waited = tokio::time::timeout(SETTLE_TIMEOUT, async {
+            loop {
+                let mut connection = self.connection().await;
+                let due: Option<chrono::DateTime<Utc>> = channel_rows::table
+                    .find(channel_id)
+                    .select(channel_rows::run_due_at)
+                    .first(&mut connection)
+                    .await
+                    .expect("the channel must read");
+                if due.is_some_and(|due| due > Utc::now() + TimeDelta::seconds(30)) {
+                    return;
+                }
+                drop(connection);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "the held burst never queued its run for later"
+        );
+    }
+
     /// The statuses of every delivery to `channel_id`, by event, oldest first.
     async fn statuses(&self, channel_id: Uuid) -> Vec<(String, String)> {
         let mut connection = self.connection().await;
@@ -489,6 +514,11 @@ async fn two_channels_each_hear_only_their_own_events_and_a_burst_arrives_as_one
         )
         .await;
 
+    let growth_id: Uuid = growth["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("an id");
+
     // The address is shown with its token hidden, and sealed in the store.
     let shown = critical["address"].as_str().expect("an address");
     assert!(shown.ends_with("/critical/T000/B000/…"), "{shown}");
@@ -522,7 +552,23 @@ async fn two_channels_each_hear_only_their_own_events_and_a_burst_arrives_as_one
         "the domain, never the address: {}",
         first[0]
     );
-    // An organization someone creates is news on its own, beside the burst.
+    // An organization someone creates is news on its own, beside the burst:
+    // it goes at once, though the channel's next run waits out the burst's
+    // minute (regression: a new event was left to that run and waited too).
+    deployment.await_run_waiting(growth_id).await;
+    let mut connection = deployment.connection().await;
+    let queued_for_later: i64 = jobs::table
+        .filter(jobs::kind.eq("anubis.staff_channels.deliver"))
+        .filter(jobs::run_at.gt(Utc::now() + TimeDelta::seconds(30)))
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("the queue must read");
+    assert_eq!(
+        queued_for_later, 1,
+        "the burst's nudges queue one run between them"
+    );
+    drop(connection);
     let (status, _headers, body) = send(
         &deployment.harness.router,
         "POST",
@@ -548,10 +594,6 @@ async fn two_channels_each_hear_only_their_own_events_and_a_burst_arrives_as_one
         3,
         "two workers never post a burst twice",
     );
-    let growth_id: Uuid = growth["id"]
-        .as_str()
-        .and_then(|id| id.parse().ok())
-        .expect("an id");
     let statuses = deployment.statuses(growth_id).await;
     let folded = statuses
         .iter()

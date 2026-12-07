@@ -79,7 +79,7 @@ anubis::staff_channels::emit(connection, "server.created", &json!({ "name": serv
 
 A run posts one message to one channel and then queues the next run. Three rules decide what that message is and when it goes.
 
-**One run per channel.** The channel's row names the run under way, taken under the row's lock, so two workers (or two processes) never post to one channel at once. An event arriving while a run is under way is left to that run. A run whose job was lost is taken over by the next event once it is fifteen minutes overdue.
+**One run per channel.** The channel's row names the run under way, taken under the row's lock, so two workers (or two processes) never post to one channel at once. An event arriving while a run is posting, or due to, is left to that run; one arriving while the next run waits for later (a burst's minute, a backoff) plans in its place when it is due sooner, so news is never held behind another kind's minute, and a burst's events still queue one later run between them. A run whose job was lost is taken over by the next event once it is fifteen minutes overdue.
 
 **Paced to the service.** Nothing is posted before the channel's `next_send_at`. Slack documents one message a second per channel for an incoming webhook, so every channel waits at least a second between posts. Discord reports its buckets in each answer's `X-RateLimit-Remaining` and `X-RateLimit-Reset-After`, and a post that spent the bucket waits for its reset. Either service's `429` waits its `Retry-After`, held to an hour at most. A run that has to wait queues the next run for that moment rather than holding a worker.
 

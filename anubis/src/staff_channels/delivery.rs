@@ -7,9 +7,11 @@
 //!
 //! - **One run per channel.** The channel's row names the run under way
 //!   (`run_id`, due at `run_due_at`), taken under the row's lock. A nudge
-//!   finding a run under way leaves the new rows to it; a run whose id is no
-//!   longer the channel's stops. A run that died is taken over by the next
-//!   nudge once it is [`RUN_STALE_AFTER`] overdue. So two workers never post
+//!   finding a run due or posting now leaves the new rows to it; one finding a
+//!   run queued for later plans in its place, so an event never waits on
+//!   another kind's minute; a run whose id is no longer the channel's stops. A
+//!   run that died is taken over by the next nudge once it is
+//!   [`RUN_STALE_AFTER`] overdue. So two workers never post
 //!   to one channel at once, and the channel's pacing holds whatever the
 //!   worker count.
 //! - **Paced to the service.** Nothing is posted before the channel's
@@ -550,12 +552,15 @@ async fn plan(
             );
             return Ok(None);
         }
-        // A run is under way and will reach whatever this nudge announced:
-        // the rows committed before the nudge could run.
+        // A run is due or posting now, and will reach whatever this nudge
+        // announced: the rows committed before the nudge could run. A run
+        // queued for later (a burst's minute, a backoff) is not waited on,
+        // since what just arrived may be due sooner; this nudge plans in its
+        // place, and the later run, superseded, stops when it comes.
         (None, Some(_current))
             if channel
                 .run_due_at
-                .is_some_and(|due| due > now - RUN_STALE_AFTER) =>
+                .is_some_and(|due| due <= now && due > now - RUN_STALE_AFTER) =>
         {
             return Ok(None);
         }
@@ -590,18 +595,25 @@ async fn plan(
         return Ok(None);
     }
 
-    if let Some(ready_at) = channel.next_send_at.filter(|ready_at| *ready_at > now) {
-        schedule(connection, channel.id, ready_at, now).await?;
-        return Ok(None);
-    }
-
     let last_sent = last_sent(connection, channel.id, &waiting).await?;
     let Some(choice) = choose(&waiting, &last_sent, now) else {
         idle(connection, channel.id).await?;
         return Ok(None);
     };
-    if choice.due > now {
-        schedule(connection, channel.id, choice.due, now).await?;
+    // The channel's pacing holds whatever is chosen until it allows a post.
+    let due = channel
+        .next_send_at
+        .map_or(choice.due, |ready_at| ready_at.max(choice.due));
+    if due > now {
+        // A run a nudge found queued for no later than this posts it then,
+        // so a burst's nudges queue one run between them, not one each.
+        let queued = match (job.run, channel.run_id) {
+            (None, Some(_current)) => channel.run_due_at,
+            _ => None,
+        };
+        if queued.is_none_or(|queued| queued > due) {
+            schedule(connection, channel.id, due, now).await?;
+        }
         return Ok(None);
     }
 
@@ -815,6 +827,12 @@ const fn service(kind: Kind) -> &'static str {
 }
 
 /// The channel's row, locked until the transaction ends.
+///
+/// `FOR NO KEY UPDATE` rather than `FOR UPDATE`: an event's delivery row
+/// references the channel, and inserting it takes a key-share lock on the
+/// channel's row, which `FOR UPDATE` would make wait. Nothing here changes the
+/// key, so a delivery run never holds up the sign-up or the filing whose
+/// transaction is emitting an event.
 pub(super) async fn lock(
     connection: &mut AsyncPgConnection,
     channel_id: Uuid,
@@ -822,7 +840,7 @@ pub(super) async fn lock(
     staff_channels::table
         .find(channel_id)
         .select(ChannelRow::as_select())
-        .for_update()
+        .for_no_key_update()
         .first(connection)
         .await
         .optional()
