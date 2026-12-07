@@ -1432,6 +1432,186 @@ async fn a_report_whose_filing_may_have_happened_adopts_the_issue_it_finds() {
 }
 
 #[tokio::test]
+async fn a_report_the_window_drops_never_spends_its_clients_share() {
+    let Some((_database, pool)) = database("reporting_flow window before client").await else {
+        return;
+    };
+    let credentials = anubis::credentials::Credentials::from_config(&deployment_config());
+    let router = reporting_routes(
+        &pool,
+        &credentials,
+        &limiter(),
+        SourceMaps::none(),
+        "http://127.0.0.1:9/",
+    );
+    let mut connection = pool.get().await.expect("a connection");
+    let count = async |connection: &mut AsyncPgConnection| -> i64 {
+        error_reports::table
+            .count()
+            .get_result(connection)
+            .await
+            .expect("the reports are countable")
+    };
+
+    // Other visitors fill the window.
+    for index in 0..5 {
+        let address = format!("203.0.113.{}", 10 + index);
+        post_from(
+            &router,
+            "/reporting/errors",
+            &invented_fault(index),
+            &address,
+            None,
+        )
+        .await;
+    }
+    assert_eq!(count(&mut connection).await, MAX_NEW_BROWSER_FAULTS);
+
+    // A visitor whose new faults the full window turns away...
+    for index in 100..103 {
+        post_from(
+            &router,
+            "/reporting/errors",
+            &invented_fault(index),
+            "203.0.113.1",
+            None,
+        )
+        .await;
+    }
+    assert_eq!(count(&mut connection).await, MAX_NEW_BROWSER_FAULTS);
+
+    // ...still has its whole share once the window moves on.
+    diesel::sql_query("UPDATE error_reports SET first_seen_at = now() - interval '2 hours'")
+        .execute(&mut connection)
+        .await
+        .expect("the window can be moved on");
+    for index in 200..203 {
+        post_from(
+            &router,
+            "/reporting/errors",
+            &invented_fault(index),
+            "203.0.113.1",
+            None,
+        )
+        .await;
+    }
+    assert_eq!(
+        count(&mut connection).await,
+        MAX_NEW_BROWSER_FAULTS + 3,
+        "the visitor the window turned away kept its share"
+    );
+}
+
+#[tokio::test]
+async fn a_nul_a_stranger_sends_is_stored_rather_than_failing_every_retry() {
+    let Some((_database, pool)) = database("reporting_flow nul").await else {
+        return;
+    };
+    let config = deployment_config();
+    let log = SiteverifyLog::default();
+    let siteverify = fake_siteverify(Arc::clone(&log)).await;
+    let credentials = credentials_store(&pool, &config, &siteverify, Some(GOOD_SECRET)).await;
+    let router = reporting_routes(
+        &pool,
+        &credentials,
+        &limiter(),
+        SourceMaps::none(),
+        &siteverify,
+    );
+
+    let (status, body) = post_from(
+        &router,
+        "/reporting/errors",
+        &json!({ "kind": "error", "message": "SyntaxError: Unexpected token \u{0} in JSON" }),
+        "198.51.100.40",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = post_from(
+        &router,
+        "/reporting/user-reports",
+        &json!({
+            "kind": "bug",
+            "message": "I pasted this: \u{0}",
+            "page": "/x\u{0}",
+            "turnstile_token": GOOD_TOKEN,
+        }),
+        "198.51.100.40",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let mut connection = pool.get().await.expect("a connection");
+    let faults: i64 = error_reports::table
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("the faults are countable");
+    let message: String = user_reports::table
+        .select(user_reports::message)
+        .first(&mut connection)
+        .await
+        .expect("the report was stored");
+    assert_eq!(faults, 1, "the browser's fault was recorded");
+    assert_eq!(message, "I pasted this: \u{FFFD}");
+}
+
+#[tokio::test]
+async fn a_worker_without_the_report_filer_leaves_reports_waiting() {
+    let Some((_database, pool)) = database("reporting_flow user report queue").await else {
+        return;
+    };
+    let mut connection = pool.get().await.expect("a connection");
+    let report = anubis::reporting::NewUserReport::new(
+        anubis::reporting::UserReportKind::Bug,
+        "The report must wait for a filer.",
+    )
+    .expect("a report says something");
+    anubis::reporting::submit_user_report(&mut connection, &report)
+        .await
+        .expect("the report is stored");
+
+    // A worker an application wired before user reports existed: the fault
+    // filer alone, which must not claim, and so dead-letter, a report.
+    let tracker = FakeTracker::new(Answer::Accept);
+    let filer = Filer::new(
+        pool.clone(),
+        Arc::<FakeTracker>::clone(&tracker),
+        "the suite",
+    );
+    let worker = anubis::jobs::Worker::builder(pool.clone())
+        .poll_interval(std::time::Duration::from_millis(50))
+        .register(move |job: FileErrorReport| {
+            let filer = filer.clone();
+            async move { filer.file(job).await }
+        })
+        .build();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(worker.run(async move {
+        let _stopped = stopped.await;
+    }));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let _sent = stop.send(());
+    running.await.expect("the worker stops");
+
+    let waiting: i64 = jobs::table
+        .filter(jobs::kind.eq(FileUserReport::KIND))
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("the queue is readable");
+    let dead: i64 = anubis::schema::dead_jobs::table
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("the dead jobs are readable");
+    assert_eq!(waiting, 1, "the report waits for a worker that can file it");
+    assert_eq!(dead, 0);
+}
+
+#[tokio::test]
 async fn a_tracker_outage_retries_a_report_and_a_refusal_is_recorded() {
     let Some((_database, pool)) = database("reporting_flow user report outage").await else {
         return;

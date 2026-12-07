@@ -803,6 +803,8 @@
       "bug": "What went wrong?"
     },
     "send": "Send",
+    "signedOut": "Your session ended. Your report is saved here for when you are back.",
+    "signIn": "Sign in again",
     "sent": {
       "feedback": "Thank you. The team has your feedback.",
       "bug": "Thank you. The team has your report."

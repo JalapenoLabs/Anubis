@@ -146,6 +146,35 @@ describe('createErrorReporter', () => {
     expect(context.fetchMock).not.toHaveBeenCalled()
   })
 
+  it<Context>('should never send a URL\'s query, from a message or a stack', async (context) => {
+    const reporter = createErrorReporter({ version: '1.4.0' })
+    const api = ky.create({
+      prefix: 'http://localhost/',
+      retry: 0,
+      fetch: async () => new Response('{}', { status: 404 }),
+    })
+    const error = await api.get('oauth/callback?code=abc&state=xyz').json().catch((failure: unknown) => failure)
+    expect(String(error)).toContain('code=abc')
+
+    reporter.reportError(error, 'rejection')
+    reporter.reportError(thrown('boom', 'https://app.example.com/assets/index-1a2b3c4d.js?v=3:4:34'), 'error')
+
+    const [ rejected, thrownReport ] = posted(context.fetchMock).map((report) => report.body)
+    expect(rejected.message).toContain('GET http://localhost/oauth/callback')
+    expect(JSON.stringify(rejected)).not.toContain('code=abc')
+    expect(thrownReport.stack).toContain('https://app.example.com/assets/index-1a2b3c4d.js:4:34')
+  })
+
+  it<Context>('should keep a huge thrown value small enough to leave the page', (context) => {
+    const reporter = createErrorReporter({ version: '1.4.0' })
+
+    reporter.reportError({ snapshot: 'x'.repeat(200_000) }, 'rejection')
+
+    const [ report ] = posted(context.fetchMock)
+    expect(report.body.message.length).toBeLessThanOrEqual(2_000)
+    expect(String(report.init.body).length).toBeLessThan(64 * 1024)
+  })
+
   it<Context>('should never throw when the report cannot be sent', async (context) => {
     context.fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))
     const reporter = createErrorReporter({ version: '1.4.0' })
@@ -205,27 +234,18 @@ describe('the request hook', () => {
     })
   })
 
-  it<Context>('should leave a 500 the application answered to the server, which reported it', async (context) => {
-    const answered = client(500, { 'x-request-id': 'request-1' })
-    await expect(answered.api.get('account/broken').json()).rejects.toThrow()
+  it<Context>('should leave every 5xx the application answered to its server', async (context) => {
+    // A 500 its server reported, and a 503 it answered on purpose (billing
+    // switched off, load shed): both carry the application's request id.
+    for (const status of [ 500, 503 ]) {
+      const answered = client(status, { 'x-request-id': `request-${status}` })
+      await expect(answered.api.get('account/broken').json()).rejects.toThrow()
+    }
     expect(context.fetchMock).not.toHaveBeenCalled()
 
     const fromTheProxy = client(500)
     await expect(fromTheProxy.api.get('account/broken').json()).rejects.toThrow()
     expect(context.fetchMock).toHaveBeenCalledTimes(1)
-  })
-
-  it<Context>('should report a timeout the application answered, with its request id', async (context) => {
-    const { api } = client(503, { 'x-request-id': 'request-2' })
-
-    await expect(api.get('account/slow').json()).rejects.toThrow()
-
-    expect(posted(context.fetchMock)[0].body.request).toEqual({
-      method: 'GET',
-      path: '/account/slow',
-      status: 503,
-      request_id: 'request-2',
-    })
   })
 
   it<Context>('should never report the reporting routes themselves, or a 4xx', async (context) => {

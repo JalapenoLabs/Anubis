@@ -19,9 +19,9 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_METHOD, CONTENT_ENCODING,
-    CONTENT_SECURITY_POLICY, ORIGIN, REFERRER_POLICY, STRICT_TRANSPORT_SECURITY, VARY,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
+    CONTENT_ENCODING, CONTENT_SECURITY_POLICY, ORIGIN, REFERRER_POLICY, STRICT_TRANSPORT_SECURITY,
+    VARY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::routing::get;
@@ -385,6 +385,12 @@ async fn a_configured_origin_is_allowed_and_every_other_one_is_not() {
     assert_eq!(
         allowed.header(ACCESS_CONTROL_ALLOW_CREDENTIALS.as_str()),
         None
+    );
+    // A cross-origin caller can read the request id, which is how its error
+    // reporter tells a 5xx the application answered from a proxy's.
+    assert_eq!(
+        allowed.header(ACCESS_CONTROL_EXPOSE_HEADERS.as_str()),
+        Some("x-request-id"),
     );
 
     let refused = send(

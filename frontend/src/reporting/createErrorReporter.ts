@@ -14,8 +14,6 @@ export type FailedRequest = {
   /** Its path, never its query. */
   path: string
   status: number
-  /** The `x-request-id` the answer carried, when it did. */
-  requestId?: string
 }
 
 /** One fault, as the reporter sends it to `POST /reporting/errors`. */
@@ -61,6 +59,15 @@ export type ErrorReporterOptions = {
 export const MAX_REPORTS_PER_PAGE_LOAD = 10
 
 /**
+ * Longest message sent, in characters.
+ *
+ * The server keeps 500 of it as the summary and 2,000 in the signature, so
+ * anything longer only risks the report outgrowing a `keepalive` request (a
+ * rejected object serialized whole can be any size).
+ */
+const MESSAGE_LIMIT = 2_000
+
+/**
  * Longest stack sent, in characters.
  *
  * The server reads no more than this, and a `keepalive` request carries at
@@ -80,6 +87,13 @@ const REPORTING_PREFIX = 'reporting/'
 const EXTENSION_SCHEMES = /^\s*(?:at\s+(?:.*?\()?|[^@\s]*@)?(?:chrome|moz|safari|safari-web)-extension:\/\//
 
 /**
+ * A URL's query or fragment, up to a stack frame's `:line:column` or the URL's
+ * end. ky names a request's whole URL in its errors, query included, and a
+ * query can carry anything a page put in it.
+ */
+const URL_QUERY = /(https?:\/\/[^\s?#'"()]+)[?#][^\s'"()]*?((?::\d+:\d+)?(?:[\s'"()]|$))/g
+
+/**
  * Builds the reporter that sends the browser's faults to the server.
  *
  * Four kinds are captured: an error nothing caught, a rejected promise nothing
@@ -94,11 +108,15 @@ const EXTENSION_SCHEMES = /^\s*(?:at\s+(?:.*?\()?|[^@\s]*@)?(?:chrome|moz|safari
  * - A cross-origin `Script error.`, which the browser strips of everything.
  * - `ResizeObserver loop` notices, which are the browser's, not faults.
  * - An error whose first frame is a browser extension's.
- * - A `500` that carries `x-request-id`: the application answered it, and its
- *   server reported the cause itself. Every other `5xx` (a proxy's `502`, a
- *   timeout's `503`) is something only the browser saw.
- * - A rejected `HTTPError` for a `5xx`, which the request hook already sent.
+ * - A `5xx` that carries `x-request-id`: the application answered it, so its
+ *   server either reported the cause itself or answered on purpose (billing
+ *   switched off, load shed). A `5xx` without one (a proxy's `502`, a
+ *   gateway's `504`) is something only the browser saw.
+ * - A rejected `HTTPError` for a `5xx`, which the request hook decided on.
  * - Anything to the reporting routes themselves.
+ *
+ * Every URL's query and fragment is dropped from the message and the stack
+ * before a report leaves, as the page is sent as its path alone.
  */
 export function createErrorReporter(options: ErrorReporterOptions) {
   const prefix = (options.prefix ?? '/').replace(/\/?$/, '/')
@@ -132,16 +150,15 @@ export function createErrorReporter(options: ErrorReporterOptions) {
 
     const body = {
       kind: report.kind,
-      message: report.message,
-      stack: report.stack?.slice(0, STACK_LIMIT),
-      component_stack: report.componentStack?.slice(0, STACK_LIMIT),
+      message: withoutQueries(report.message).slice(0, MESSAGE_LIMIT),
+      stack: report.stack && withoutQueries(report.stack).slice(0, STACK_LIMIT),
+      component_stack: report.componentStack && withoutQueries(report.componentStack).slice(0, STACK_LIMIT),
       page: report.page,
       version: report.version,
       request: report.request && {
         method: report.request.method,
         path: report.request.path,
         status: report.request.status,
-        request_id: report.request.requestId,
       },
     }
 
@@ -164,7 +181,7 @@ export function createErrorReporter(options: ErrorReporterOptions) {
   /** Reports `error`, thrown or rejected somewhere the application did not catch. */
   function reportError(error: unknown, kind: 'error' | 'rejection' | 'render', componentStack?: string) {
     if (kind === 'rejection' && isHTTPError(error) && error.response.status >= 500) {
-      // The request hook sent this one, with its route.
+      // The request hook decided on this one, by its route.
       return
     }
 
@@ -184,7 +201,8 @@ export function createErrorReporter(options: ErrorReporterOptions) {
     if (response.status < 500) {
       return
     }
-    if (response.status === 500 && response.headers.has('x-request-id')) {
+    if (response.headers.has('x-request-id')) {
+      // The application answered it; its server is the one to say why.
       return
     }
 
@@ -202,7 +220,6 @@ export function createErrorReporter(options: ErrorReporterOptions) {
         method: request.method,
         path: url.pathname,
         status: response.status,
-        requestId: response.headers.get('x-request-id') ?? undefined,
       },
     })
   }
@@ -264,6 +281,11 @@ export function describeThrown(value: unknown): { message: string, stack?: strin
   catch {
     return { message: `A non-error was thrown: ${String(value)}` }
   }
+}
+
+/** `text` with every URL's query and fragment dropped. */
+function withoutQueries(text: string) {
+  return text.replace(URL_QUERY, '$1$2')
 }
 
 /** Whether `report` is the browser talking, rather than the application failing. */

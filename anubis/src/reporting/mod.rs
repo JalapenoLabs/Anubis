@@ -286,7 +286,7 @@ impl Report {
     /// fingerprint. The signature defaults to the summary.
     #[must_use]
     pub fn new(source: Source, kind: &'static str, summary: impl AsRef<str>) -> Self {
-        let summary = clip(&redact(summary.as_ref()), SUMMARY_LIMIT);
+        let summary = kept(summary.as_ref(), SUMMARY_LIMIT);
         Self {
             source,
             kind,
@@ -306,7 +306,7 @@ impl Report {
     /// normalized before hashing, so ids and numbers in it do no harm.
     #[must_use]
     pub fn signature(mut self, signature: impl AsRef<str>) -> Self {
-        self.signature = clip(&redact(signature.as_ref()), SIGNATURE_LIMIT);
+        self.signature = kept(signature.as_ref(), SIGNATURE_LIMIT);
         self
     }
 
@@ -319,7 +319,7 @@ impl Report {
     /// apart. Most faults have no subject.
     #[must_use]
     pub fn about(mut self, subject: impl AsRef<str>) -> Self {
-        self.subject = clip(&redact(subject.as_ref()), FACT_LIMIT);
+        self.subject = kept(subject.as_ref(), FACT_LIMIT);
         self
     }
 
@@ -331,7 +331,7 @@ impl Report {
         if self.facts.len() < MAX_FACTS {
             self.facts.push(Fact {
                 label: label.into(),
-                value: clip(&redact(value.as_ref()), FACT_LIMIT),
+                value: kept(value.as_ref(), FACT_LIMIT),
             });
         }
         self
@@ -340,7 +340,7 @@ impl Report {
     /// Sets the text quoted verbatim in the issue, such as a stack.
     #[must_use]
     pub fn detail(mut self, detail: impl AsRef<str>) -> Self {
-        self.detail = clip(&redact(detail.as_ref()), DETAIL_LIMIT);
+        self.detail = kept(detail.as_ref(), DETAIL_LIMIT);
         self
     }
 
@@ -388,6 +388,15 @@ impl Report {
             detail: self.detail.clone(),
         }
     }
+}
+
+/// `text` as a report keeps it: redacted, clipped to `limit`, and storable.
+///
+/// Postgres refuses U+0000 in both `TEXT` and `JSONB`, so a NUL a failure
+/// carried (a binary body parsed as JSON quotes one) would fail the insert
+/// and lose the report. It becomes U+FFFD, which says something was there.
+fn kept(text: &str, limit: usize) -> String {
+    clip(&redact(text), limit).replace('\0', "\u{FFFD}")
 }
 
 /// Hands reports to the database without ever making the caller wait.

@@ -211,7 +211,7 @@ CORS_ALLOWED_ORIGINS=https://app.example.com,https://admin.example.com
 
 Each entry must be a bare `scheme://host[:port]`: no path, no query, no credentials, and no wildcard. Entries are validated and normalized at startup, so a typo fails the boot rather than the first cross-origin call. `https://*.example.com` is rejected rather than stored, because CORS has no notion of subdomain matching and a rule that can never match is worse than an error.
 
-Allowed requests may carry `Authorization`, `Content-Type` and `X-Reported-Location` (see [client origin](#client-origin)), and use the standard methods. Preflights are cached for ten minutes.
+Allowed requests may carry `Authorization`, `Content-Type` and `X-Reported-Location` (see [client origin](#client-origin)), use the standard methods, and may read `x-request-id`, which ties a failure to the server's log line and tells the browser's error reporter which `5xx` the application answered itself. Preflights are cached for ten minutes.
 
 **Credentials are never allowed.** The cross-origin consumer this exists for is the public `/api/v1` surface, which authenticates with a bearer token the caller attaches deliberately. Session cookies stay same-origin, where `SameSite=Lax` already keeps them. That also removes the classic footgun in one stroke: there is no combination of settings here that pairs credentials with a permissive origin, because there are neither credentials nor a wildcard.
 

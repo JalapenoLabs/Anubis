@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{FACT_LIMIT, clip, filing};
+use super::{FACT_LIMIT, clip};
 use crate::jobs::{self, Job};
 use crate::schema::user_reports;
 use crate::staff_channels;
@@ -46,6 +46,14 @@ use crate::staff_channels;
 /// characters is past any of them, and keeps one report from being a page of
 /// an issue nobody scrolls.
 pub const USER_REPORT_LIMIT: usize = 5_000;
+
+/// The queue filing a person's report runs on.
+///
+/// Its own rather than the faults', because a worker draws every job on a
+/// queue it serves and dead-letters one it has no handler for: an application
+/// that registered only the fault filer would otherwise throw every person's
+/// report away. On a queue nobody serves, a report waits for the handler.
+pub const QUEUE: &str = "user_reports";
 
 /// How much of a report the staff channels show.
 ///
@@ -132,6 +140,7 @@ impl NewUserReport {
     /// [`InvalidUserReport`] when the message is empty, or longer than
     /// [`USER_REPORT_LIMIT`] characters.
     pub fn new(kind: UserReportKind, message: &str) -> Result<Self, InvalidUserReport> {
+        let message = storable(message);
         let message = message.trim();
         if message.is_empty() {
             return Err(InvalidUserReport::Empty);
@@ -201,8 +210,16 @@ impl NewUserReport {
 
 /// Keeps a short value, trimmed and clipped, or nothing when it is blank.
 fn bounded(value: &str) -> Option<String> {
+    let value = storable(value);
     let value = value.trim();
     (!value.is_empty()).then(|| clip(value, FACT_LIMIT))
+}
+
+/// `value` with every U+0000 made U+FFFD, which Postgres stores and a NUL it
+/// refuses: a person who pasted one would otherwise be told to try again, and
+/// fail again, forever.
+fn storable(value: &str) -> String {
+    value.replace('\0', "\u{FFFD}")
 }
 
 /// Why a report could not be built.
@@ -294,7 +311,7 @@ impl Job for FileUserReport {
     /// Also how [`super::ErrorLayer`] recognizes the job worker's lines about
     /// this job, which it must not report.
     const KIND: &'static str = "anubis_file_user_report";
-    const QUEUE: &'static str = filing::QUEUE;
+    const QUEUE: &'static str = QUEUE;
     /// Twenty, which the queue's backoff makes about seven hours of trying.
     ///
     /// A fault is filed again by its next occurrence; a person's report has
@@ -492,6 +509,16 @@ mod tests {
                 .as_deref()
                 .is_some_and(|browser| browser.chars().count() <= FACT_LIMIT + 3)
         );
+    }
+
+    #[test]
+    fn a_nul_becomes_a_character_postgres_stores() {
+        let report = NewUserReport::new(UserReportKind::Bug, "pasted \u{0} bytes")
+            .expect("a report says something")
+            .page("/x\u{0}");
+
+        assert_eq!(report.message(), "pasted \u{FFFD} bytes");
+        assert_eq!(report.page.as_deref(), Some("/x\u{FFFD}"));
     }
 
     #[test]

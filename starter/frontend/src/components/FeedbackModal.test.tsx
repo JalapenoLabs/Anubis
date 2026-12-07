@@ -68,6 +68,19 @@ describe('FeedbackModal', () => {
     expect(window.sessionStorage.getItem('anubis-starter:feedback-draft')).toBeNull()
   })
 
+  it('should send someone whose session ended to sign in again, keeping the draft', async () => {
+    stubReports(400, { message: 'Complete the check that you are a person.', code: 'turnstile_required' })
+    renderWithProviders(<FeedbackModal isOpen onClose={vi.fn()} />, '/settings/profile')
+
+    await userEvent.type(screen.getByLabelText('What\'s on your mind?'), 'Dark mode, please.')
+    await userEvent.click(screen.getByRole('button', { name: 'Send' }))
+
+    const signIn = await screen.findByRole('link', { name: 'Sign in again' })
+    expect(signIn.getAttribute('href')).toBe('/sign-in?next=%2Fsettings%2Fprofile')
+    expect(screen.queryByText('Complete the check that you are a person.')).toBeNull()
+    expect(window.sessionStorage.getItem('anubis-starter:feedback-draft')).toContain('Dark mode, please.')
+  })
+
   it('should keep a draft that was not sent, and show why it was refused', async () => {
     stubReports(429, { message: 'Too many requests. Try again in 6 minutes.' })
     renderWithProviders(<FeedbackModal isOpen onClose={vi.fn()} />)

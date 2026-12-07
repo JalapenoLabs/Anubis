@@ -6,8 +6,14 @@ import type { KeyboardEvent } from 'react'
 // Core
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useLocation } from 'react-router'
-import { getApiErrorMessage, useAnubisApi } from '@jalapenolabs/anubis'
+import { Link, useLocation } from 'react-router'
+import {
+  TURNSTILE_REQUIRED,
+  TURNSTILE_UNCONFIGURED,
+  getApiErrorCode,
+  getApiErrorMessage,
+  useAnubisApi,
+} from '@jalapenolabs/anubis'
 
 // UI
 import {
@@ -24,6 +30,7 @@ import {
 
 // Misc
 import { APP_VERSION } from '../reporting'
+import { UrlTree, getUrlWithDestination } from '../urls'
 
 type Props = {
   isOpen: boolean
@@ -40,6 +47,12 @@ const DRAFT_KEY = 'anubis-starter:feedback-draft'
 
 /** The server's limit on a report, in characters (`anubis::reporting::USER_REPORT_LIMIT`). */
 const MESSAGE_LIMIT = 5_000
+
+/**
+ * The refusals a report from someone not signed in meets. The form is only
+ * reached signed in, so either one means the session ended while it was open.
+ */
+const SIGNED_OUT_REFUSALS = new Set<string | null>([ TURNSTILE_REQUIRED, TURNSTILE_UNCONFIGURED ])
 
 /** The draft left from before, or a fresh one. */
 function readDraft(): Draft {
@@ -78,6 +91,7 @@ export function FeedbackModal(props: Props) {
   const [ draft, setDraft ] = useState(readDraft)
   const [ isSubmitting, setIsSubmitting ] = useState(false)
   const [ errorMessage, setErrorMessage ] = useState<string | null>(null)
+  const [ isSignedOut, setIsSignedOut ] = useState(false)
   const [ sentKind, setSentKind ] = useState<UserReportKind | null>(null)
 
   // Saved as it is typed, but never as a blank that would wipe a draft the
@@ -109,6 +123,7 @@ export function FeedbackModal(props: Props) {
 
     setIsSubmitting(true)
     setErrorMessage(null)
+    setIsSignedOut(false)
     try {
       await api.sendUserReport({
         kind: draft.kind,
@@ -126,6 +141,11 @@ export function FeedbackModal(props: Props) {
       setDraft({ kind: draft.kind, message: '' })
     }
     catch (error) {
+      if (SIGNED_OUT_REFUSALS.has(getApiErrorCode(error))) {
+        // The draft is kept, so signing in again brings it back.
+        setIsSignedOut(true)
+        return
+      }
       setErrorMessage(getApiErrorMessage(error) ?? t('common.somethingWentWrong'))
     }
     finally {
@@ -136,6 +156,7 @@ export function FeedbackModal(props: Props) {
   function onClose() {
     setSentKind(null)
     setErrorMessage(null)
+    setIsSignedOut(false)
     props.onClose()
   }
 
@@ -211,6 +232,21 @@ export function FeedbackModal(props: Props) {
                 ? <p className='text-danger'>{
                     errorMessage
                   }</p>
+                : null
+              }
+              { isSignedOut
+                ? <p className='text-danger'>
+                    <span>{
+                      t('feedback.signedOut')
+                    }</span>
+                    {' '}
+                    <Link
+                      className='underline'
+                      to={getUrlWithDestination(UrlTree.signIn, location.pathname)}
+                    >{
+                        t('feedback.signIn')
+                      }</Link>
+                  </p>
                 : null
               }
             </ModalBody>

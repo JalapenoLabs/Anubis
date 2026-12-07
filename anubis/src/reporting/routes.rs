@@ -287,6 +287,20 @@ impl Intake {
             return Ok(true);
         }
 
+        // The window's cap first, so a report it drops never spends its
+        // client's share: that visitor's next new fault is still heard.
+        let introduced =
+            new_since(connection, Source::Browser, Utc::now() - NEW_FAULT_WINDOW).await?;
+        if introduced >= MAX_NEW_BROWSER_FAULTS {
+            tracing::warn!(
+                report.fingerprint = %fingerprint,
+                report.introduced = introduced,
+                "a new browser fault was dropped: browsers introduced {{report.introduced}} \
+                 faults this hour, the most the window takes",
+            );
+            return Ok(false);
+        }
+
         if self
             .inner
             .rate_limit
@@ -296,18 +310,6 @@ impl Intake {
             tracing::debug!(
                 report.fingerprint = %fingerprint,
                 "a new browser fault was dropped: its client has introduced its share this hour",
-            );
-            return Ok(false);
-        }
-
-        let introduced =
-            new_since(connection, Source::Browser, Utc::now() - NEW_FAULT_WINDOW).await?;
-        if introduced >= MAX_NEW_BROWSER_FAULTS {
-            tracing::warn!(
-                report.fingerprint = %fingerprint,
-                report.introduced = introduced,
-                "a new browser fault was dropped: browsers introduced {{report.introduced}} \
-                 faults this hour, the most the window takes",
             );
             return Ok(false);
         }
@@ -365,7 +367,7 @@ async fn send_user_report(
         report = report.browser(browser);
     }
 
-    if let Some(user) = reporter(signed_in)? {
+    if let Some(user) = account_of(signed_in)? {
         report = report.account(user.id);
     } else {
         let email = body
@@ -427,7 +429,7 @@ async fn send_user_report(
 /// An account still on an operator's temporary password is treated as not
 /// signed in rather than refused: the form is how such a person says they are
 /// stuck, and Turnstile still stands in front of it.
-fn reporter(signed_in: Result<CurrentUser, ApiError>) -> Result<Option<User>, ApiError> {
+fn account_of(signed_in: Result<CurrentUser, ApiError>) -> Result<Option<User>, ApiError> {
     match signed_in {
         Ok(CurrentUser(user)) => Ok(Some(user)),
         Err(error)
