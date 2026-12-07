@@ -533,7 +533,7 @@ mod tests {
             ("STRIPE_SECRET_KEY", "pk_live_publishable"),
             ("STRIPE_WEBHOOK_SECRET", "sk_live_pasted_by_mistake"),
             ("SMTP_URL", "https://user:hunter2@smtp.example.com"),
-            ("MAIL_FROM", "no-reply"),
+            ("MAIL_FROM", "someone at acme"),
             ("DKIM_PRIVATE_KEY", "-----BEGIN RSA PRIVATE KEY-----\nnope"),
             ("DKIM_SELECTOR", "mail selector"),
             (

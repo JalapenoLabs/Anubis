@@ -28,6 +28,8 @@ A `Definition` declares each one, in one of three kinds:
 | `Kind::Setting` | As written | By operators, on the settings screen. A sender address, an OAuth client id |
 | `Kind::PublicSetting` | As written | By anyone: `GET /platform/public-settings` serves it to browsers. An analytics id, a Turnstile site key. Never a secret |
 
+The kind is the declaration's, read every time, never a column: a setting is served to browsers only while its declaration says public, a value is shown to operators only while its declaration says setting, and a name an application declares a secret after it was stored in the clear is sealed by the next boot. A stored flag could outlive the declaration that set it and serve what has since become a secret.
+
 Beside the value a row keeps an optional expiry (typed in by an operator, or stated by the provider, which wins), when it was last checked and last accepted, when the provider first refused it and its words then, and when and by whom the value was last set.
 
 Clearing a credential keeps its row, holding no value. That is what stops a variable left in the environment from bringing a deleted secret back on the next boot.

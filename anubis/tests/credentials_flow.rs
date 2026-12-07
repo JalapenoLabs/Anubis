@@ -1070,6 +1070,66 @@ async fn the_operator_surface_admits_operators_and_never_hands_back_a_secret() {
 }
 
 #[tokio::test]
+async fn a_setting_declared_a_secret_later_is_sealed_and_never_served() {
+    let Some(database) = TestDatabase::create("credentials_redeclared").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+    let (stripe_base, _stripe_log) = fake_stripe().await;
+    let github_base = fake_github().await;
+    let config = config(&stripe_base, &SecretKey::generate());
+    let relayed = Relayed::default();
+
+    // Declared public, and served to browsers.
+    let seeds = [("ANALYTICS_ID", "G-REDECLARED1")];
+    let public = open(&harness.pool, &config, &github_base, &seeds, &relayed).await;
+    assert_eq!(public.public_settings().len(), 1);
+    drop(public);
+
+    // The application then declares the same name a secret.
+    let roles = RoleSet::from_yaml(ROLES_YML).expect("roles must parse");
+    let secret = Credentials::builder(harness.pool.clone(), &config, &roles)
+        .catalog(Catalog::framework().define(Definition::secret(
+            "ANALYTICS_ID",
+            "Analytics",
+            "Measurement ID",
+        )))
+        .seed_from(|_name| None)
+        .start()
+        .await
+        .expect("the store must open");
+
+    assert!(
+        secret.public_settings().is_empty(),
+        "a secret is never public"
+    );
+    let at_rest = sealed(&harness.pool, "ANALYTICS_ID")
+        .await
+        .expect("the boot that meets the new declaration seals the value");
+    assert!(!at_rest.contains("G-REDECLARED1"), "{at_rest}");
+    assert_eq!(
+        secret
+            .get("ANALYTICS_ID")
+            .map(|value| value.expose().to_owned()),
+        Some("G-REDECLARED1".to_owned()),
+        "sealing changes how it is kept, not what it is"
+    );
+
+    let routes = operator_routes(&harness.pool, &config, &secret);
+    let (operator, _operator_id) = platform_account(&harness, "operator").await;
+    let (status, _headers, body) = send(
+        &routes,
+        "GET",
+        "/platform/credentials",
+        None,
+        Some(&operator),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(!body.to_string().contains("G-REDECLARED1"), "body: {body}");
+}
+
+#[tokio::test]
 async fn rotating_the_key_reseals_every_stored_secret() {
     let Some(database) = TestDatabase::create("credentials_rotation").await else {
         return;

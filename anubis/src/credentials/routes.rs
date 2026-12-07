@@ -235,6 +235,9 @@ async fn verify(
     operator.require(Action::Update, SUBJECT)?;
     declared(&credentials, &name)?;
 
+    // The value another instance stored a moment ago is the one to check,
+    // and the one the answer is recorded against.
+    credentials.refresh().await?;
     let verdict = credentials.verify(&name).await?;
     answer(&credentials, &name, Some(verdict)).await
 }
@@ -324,7 +327,11 @@ fn view(
         kind: definition.kind().as_str(),
         checkable: definition.is_checkable(),
         status,
-        value: row.and_then(|row| row.plain_value.clone()),
+        // Only what the declaration calls a setting: a value stored before
+        // the name was declared a secret is still never handed back.
+        value: row
+            .filter(|_row| !definition.kind().is_secret())
+            .and_then(|row| row.plain_value.clone()),
         expires_at: row.and_then(|row| row.expires_at),
         expiry_source: row.and_then(|row| row.expiry_source.clone()),
         checked_at: row.and_then(|row| row.checked_at),

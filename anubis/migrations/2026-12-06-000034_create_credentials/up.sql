@@ -10,8 +10,11 @@
 --
 -- A secret is sealed with `anubis::auth::secret_box` under ANUBIS_SECRET_KEY
 -- and is never handed back once stored: it is replaced, not read. A setting
--- that is not secret (a sender address, a client id) is stored as written,
--- and a public one is served to browsers too.
+-- that is not secret (a sender address, a client id) is stored as written.
+-- Which a name is, and whether a setting is served to browsers, is its
+-- declaration's to say, in the application's code, never a column here: a
+-- stored flag could outlive a declaration that changed, and serve a value
+-- that has since become a secret.
 CREATE TABLE credentials (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     name TEXT NOT NULL UNIQUE CHECK (name ~ '^[A-Z][A-Z0-9_]{0,127}$'),
@@ -20,7 +23,6 @@ CREATE TABLE credentials (
     -- a credential an operator deleted back to life on the next boot.
     sealed_value TEXT,
     plain_value TEXT,
-    public BOOLEAN NOT NULL DEFAULT false,
     -- When the provider stops accepting it, typed in by an operator or read
     -- from the provider itself (GitHub says so on every response).
     expires_at TIMESTAMPTZ,
@@ -45,7 +47,6 @@ CREATE TABLE credentials (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT credentials_one_value CHECK (sealed_value IS NULL OR plain_value IS NULL),
-    CONSTRAINT credentials_public_is_not_secret CHECK (NOT public OR sealed_value IS NULL),
     CONSTRAINT credentials_expiry_has_source CHECK ((expires_at IS NULL) = (expiry_source IS NULL)),
     CONSTRAINT credentials_refusal_has_words CHECK ((refused_at IS NULL) = (refusal IS NULL))
 );
@@ -67,7 +68,7 @@ END;
 $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER notify_credentials_changed
-    AFTER INSERT OR DELETE OR UPDATE OF name, sealed_value, plain_value, public ON credentials
+    AFTER INSERT OR DELETE OR UPDATE OF name, sealed_value, plain_value ON credentials
     FOR EACH ROW EXECUTE FUNCTION notify_credentials_changed();
 
 -- The daily check's expiry sweep reads only the rows that expire.

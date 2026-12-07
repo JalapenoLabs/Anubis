@@ -344,13 +344,15 @@ impl Credentials {
         for row in rows {
             match opened(&backing.key, &row) {
                 Ok(value) => {
-                    values.insert(
-                        row.name,
-                        Held {
-                            value,
-                            public: row.public,
-                        },
-                    );
+                    // Public because the declaration says so today, which is
+                    // what keeps a setting since declared a secret off the
+                    // public endpoint whatever its row still holds.
+                    let public = self
+                        .inner
+                        .catalog
+                        .get(&row.name)
+                        .is_some_and(|definition| definition.kind() == Kind::PublicSetting);
+                    values.insert(row.name, Held { value, public });
                 }
                 Err(error) => {
                     // The value is lost to this key: a rotation that dropped

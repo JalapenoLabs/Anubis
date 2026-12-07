@@ -16,6 +16,7 @@ use super::event::{Change, Event};
 use super::store::{self, EXPIRY_PROVIDER, EXPIRY_TYPED, Row, Write};
 use super::{Backing, Catalog, Credentials, Definition, Error, SUBJECT, Verdict};
 use crate::audit;
+use crate::auth::secret_box;
 use crate::jobs::{self, BoxError, Job};
 use crate::notifications::{self, NewNotification};
 use crate::roles::Action;
@@ -193,6 +194,56 @@ pub(super) async fn seed(
                  the store is what is read from now on",
             );
         }
+    }
+
+    seal_declared_secrets(&mut connection, backing, catalog).await?;
+    Ok(())
+}
+
+/// Seals every value stored in the clear under a name now declared a secret.
+///
+/// A setting an application later declares a secret keeps the plain row it
+/// was stored as, so the boot that first meets the new declaration seals it.
+/// Each value is rewritten only while it is still what was read, so a value
+/// an operator replaces meanwhile is never overwritten. Nothing about it
+/// changes but how it is kept, so nothing is audited.
+async fn seal_declared_secrets(
+    connection: &mut AsyncPgConnection,
+    backing: &Backing,
+    catalog: &Catalog,
+) -> QueryResult<()> {
+    let secrets: Vec<&str> = catalog
+        .iter()
+        .filter(|definition| definition.kind().is_secret())
+        .map(Definition::name)
+        .collect();
+    let in_the_clear: Vec<(Uuid, String, String)> = credentials::table
+        .filter(credentials::name.eq_any(&secrets))
+        .filter(credentials::plain_value.is_not_null())
+        .select((
+            credentials::id,
+            credentials::name,
+            credentials::plain_value.assume_not_null(),
+        ))
+        .load(connection)
+        .await?;
+
+    for (id, name, plain) in in_the_clear {
+        diesel::update(
+            credentials::table
+                .find(id)
+                .filter(credentials::plain_value.eq(&plain)),
+        )
+        .set((
+            credentials::sealed_value.eq(secret_box::encrypt(&backing.key, &plain)),
+            credentials::plain_value.eq(None::<String>),
+        ))
+        .execute(connection)
+        .await?;
+        tracing::info!(
+            credential.name = %name,
+            "sealed {{credential.name}}, stored in the clear before it was declared a secret",
+        );
     }
     Ok(())
 }

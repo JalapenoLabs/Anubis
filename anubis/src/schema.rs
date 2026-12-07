@@ -789,7 +789,6 @@ diesel::table! {
         name -> Text,
         sealed_value -> Nullable<Text>,
         plain_value -> Nullable<Text>,
-        public -> Bool,
         expires_at -> Nullable<Timestamptz>,
         expiry_source -> Nullable<Text>,
         warned_days_before_expiry -> Nullable<Int4>,
