@@ -1,6 +1,6 @@
 // Copyright © 2026 Jalapeno Labs
 
-import type { WebhookDeliveryStatus } from './api/routes/webhookRoutes'
+import type { WebhookDeliveryStatus, WebhookFormat } from './api/routes/webhookRoutes'
 
 /**
  * The lifecycle actions a scaffolded model publishes.
@@ -10,19 +10,25 @@ import type { WebhookDeliveryStatus } from './api/routes/webhookRoutes'
  */
 export const LIFECYCLE_ACTIONS = [ 'created', 'updated', 'destroyed' ] as const
 
+/** The formats an endpoint may take; mirrors `anubis::webhooks::Format`. */
+export const WEBHOOK_FORMATS = [ 'json', 'discord', 'slack' ] as const satisfies readonly WebhookFormat[]
+
 /**
- * An event type is `<model>.<action>`: a snake-case model, a dot, an action.
+ * A lifecycle event is `<model>.<action>`: a snake-case model, a dot, an action.
  *
  * The model half is the application's own, so nothing here validates it
  * against a list. What this catches is the half the framework defines, so a
  * subscription to `project.create` is refused where it was typed rather than
  * sitting there receiving nothing forever.
  */
-const EVENT_TYPE = new RegExp(`^[a-z0-9]+(_[a-z0-9]+)*\\.(${LIFECYCLE_ACTIONS.join('|')})$`)
+const LIFECYCLE_EVENT = new RegExp(`^[a-z0-9]+(_[a-z0-9]+)*\\.(${LIFECYCLE_ACTIONS.join('|')})$`)
 
-/** Returns true when `candidate` is shaped like an event type. */
-export function isEventType(candidate: string): boolean {
-  return EVENT_TYPE.test(candidate)
+/**
+ * Returns true when an endpoint may subscribe to `candidate`: a lifecycle
+ * event of any model, or one of the events this application `declared`.
+ */
+export function isEventType(candidate: string, declared: readonly string[] = []): boolean {
+  return LIFECYCLE_EVENT.test(candidate) || declared.includes(candidate)
 }
 
 /**

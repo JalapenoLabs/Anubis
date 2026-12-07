@@ -204,11 +204,25 @@ export function WebhookDeliveriesModal(props: Props) {
             />
           : <span />
         }
-        <Button variant='flat' onPress={props.onClose}>
-          <span>{
-              t('developers.webhooks.deliveries.close')
-            }</span>
-        </Button>
+        <div className='flex gap-2'>
+          {/* A delivery in flight settles on the worker's schedule, not the
+              screen's, so the person asks for the latest when they want it
+              rather than the modal polling on their behalf. */}
+          <Button
+            variant='flat'
+            isLoading={deliveries.isValidating}
+            onPress={() => deliveries.mutate()}
+          >
+            <span>{
+                t('developers.webhooks.deliveries.refresh')
+              }</span>
+          </Button>
+          <Button variant='flat' onPress={props.onClose}>
+            <span>{
+                t('developers.webhooks.deliveries.close')
+              }</span>
+          </Button>
+        </div>
       </ModalFooter>
     </ModalContent>
   </Modal>

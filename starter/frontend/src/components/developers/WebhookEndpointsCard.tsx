@@ -1,6 +1,6 @@
 // Copyright © 2026 Jalapeno Labs
 
-import type { WebhookEndpoint } from '../../api/routes/webhookRoutes'
+import type { WebhookEndpoint, WebhookFormat } from '../../api/routes/webhookRoutes'
 
 // Core
 import { useState } from 'react'
@@ -22,7 +22,7 @@ import {
   TableHeader,
   TableRow,
 } from '@heroui/react'
-import { TextAreaField, TextField } from '@jalapenolabs/anubis'
+import { ButtonsField, TextAreaField, TextField } from '@jalapenolabs/anubis'
 import { WebhookDeliveriesModal } from './WebhookDeliveriesModal'
 import { WebhookSecretModal } from './WebhookSecretModal'
 
@@ -35,26 +35,35 @@ import {
   createWebhookEndpoint,
   deleteWebhookEndpoint,
   listWebhookEndpoints,
+  listWebhookEvents,
+  sendWebhookTest,
   updateWebhookEndpoint,
 } from '../../api/routes/webhookRoutes'
-import { isEventType, parseEventTypes } from '../../webhooks'
+import { WEBHOOK_FORMATS, isEventType, parseEventTypes } from '../../webhooks'
 
 const subscribeSchema = z.object({
   // Deliberately not a full URL parser: the server owns the rule (https, and
   // no credentials) and answers with the reason. This only stops the obvious.
   url: z.string().trim().regex(/^https?:\/\/\S+$/),
   description: z.string().trim(),
+  // Which event types exist depends on what the application declares, which
+  // arrives over the network, so membership is checked in the component.
   eventTypes: z
     .string()
     .trim()
-    .refine((value) => {
-      const parsed = parseEventTypes(value)
-      return parsed.length > 0 && parsed.every(isEventType)
-    }),
+    .refine((value) => parseEventTypes(value).length > 0),
+  format: z.enum(WEBHOOK_FORMATS),
 })
 
 type SubscribeFormValues = z.infer<typeof subscribeSchema>
 const resolver = zodResolver(subscribeSchema)
+
+/** What each format's address looks like, shown before anything is typed. */
+const urlPlaceholders = {
+  json: 'https://example.com/webhooks/anubis',
+  discord: 'https://discord.com/api/webhooks/…',
+  slack: 'https://hooks.slack.com/services/…',
+} as const satisfies Record<WebhookFormat, string>
 
 type Props = {
   teamId: string
@@ -63,7 +72,7 @@ type Props = {
 }
 
 /**
- * A team's outgoing webhook subscriptions: subscribe, pause, inspect, remove.
+ * A team's outgoing webhook subscriptions: subscribe, pause, test, inspect, remove.
  *
  * Deliveries live one click away rather than on this card, because the list a
  * team reads day to day is "where do my events go", and the log is what they
@@ -76,6 +85,10 @@ export function WebhookEndpointsCard(props: Props) {
     [ 'webhook-endpoints', props.teamId ],
     () => listWebhookEndpoints(props.teamId),
   )
+  const events = useSWR(
+    [ 'webhook-events', props.teamId ],
+    () => listWebhookEvents(props.teamId),
+  )
   const [ freshSecret, setFreshSecret ] = useState<string | null>(null)
   const [ inspecting, setInspecting ] = useState<WebhookEndpoint | null>(null)
   const [ busyId, setBusyId ] = useState<string | null>(null)
@@ -87,8 +100,18 @@ export function WebhookEndpointsCard(props: Props) {
       url: '',
       description: '',
       eventTypes: '',
+      format: 'json',
     },
   })
+
+  const declaredEvents = events.data?.webhook_events.map((event) => event.event_type) ?? []
+  const unknownEvents = parseEventTypes(form.watch('eventTypes'))
+    .filter((candidate) => !isEventType(candidate, declaredEvents))
+  const formatLabels = {
+    json: t('developers.webhooks.formats.json'),
+    discord: t('developers.webhooks.formats.discord'),
+    slack: t('developers.webhooks.formats.slack'),
+  } as const satisfies Record<WebhookFormat, string>
 
   const onSubscribe = form.handleSubmit(async (data) => {
     form.clearErrors('root')
@@ -97,8 +120,9 @@ export function WebhookEndpointsCard(props: Props) {
         url: data.url.trim(),
         description: data.description.trim() || undefined,
         event_types: parseEventTypes(data.eventTypes),
+        format: data.format,
       })
-      form.reset({ url: '', description: '', eventTypes: '' })
+      form.reset({ url: '', description: '', eventTypes: '', format: data.format })
       setFreshSecret(created.secret)
       await endpoints.mutate()
     }
@@ -119,6 +143,26 @@ export function WebhookEndpointsCard(props: Props) {
     }
     catch (error) {
       console.debug('pausing or resuming a webhook endpoint failed', error)
+      form.setError('root', {
+        message: getApiErrorMessage(error) ?? t('common.somethingWentWrong'),
+      })
+    }
+    finally {
+      setBusyId(null)
+    }
+  }
+
+  async function onSendTest(endpoint: WebhookEndpoint) {
+    setBusyId(endpoint.id)
+    form.clearErrors('root')
+    try {
+      await sendWebhookTest(props.teamId, endpoint.id)
+      // The test reads in the delivery log like any other event, so that is
+      // where the person goes to see whether it arrived.
+      setInspecting(endpoint)
+    }
+    catch (error) {
+      console.debug('sending a webhook test failed', error)
       form.setError('root', {
         message: getApiErrorMessage(error) ?? t('common.somethingWentWrong'),
       })
@@ -164,6 +208,9 @@ export function WebhookEndpointsCard(props: Props) {
                 t('developers.webhooks.url')
               }</TableColumn>
             <TableColumn>{
+                t('developers.webhooks.format')
+              }</TableColumn>
+            <TableColumn>{
                 t('developers.webhooks.events')
               }</TableColumn>
             <TableColumn>{
@@ -192,6 +239,9 @@ export function WebhookEndpointsCard(props: Props) {
                       : null
                     }
                   </TableCell>
+                  <TableCell>{
+                      formatLabels[endpoint.format]
+                    }</TableCell>
                   <TableCell className='opacity-80'>{
                       endpoint.event_types.join(', ')
                     }</TableCell>
@@ -220,6 +270,16 @@ export function WebhookEndpointsCard(props: Props) {
                       </Button>
                       <Button
                         size='sm'
+                        variant='flat'
+                        isDisabled={!props.canManage || Boolean(busyId)}
+                        onPress={() => onSendTest(endpoint)}
+                      >
+                        <span>{
+                            t('developers.webhooks.sendTest')
+                          }</span>
+                      </Button>
+                      <Button
+                        size='sm'
                         variant='light'
                         color='danger'
                         isDisabled={!props.canManage || Boolean(busyId)}
@@ -241,12 +301,25 @@ export function WebhookEndpointsCard(props: Props) {
       { props.canManage
         ? <form onSubmit={onSubscribe}>
             <div className='compact'>
+              <ButtonsField
+                control={form.control}
+                name='format'
+                label={t('developers.webhooks.formatLabel')}
+                help={t(`developers.webhooks.formatHelp.${form.watch('format')}`)}
+                options={WEBHOOK_FORMATS.map((format) => ({
+                  value: format,
+                  label: formatLabels[format],
+                }))}
+                isRequired
+              />
+            </div>
+            <div className='compact'>
               <TextField
                 control={form.control}
                 name='url'
                 label={t('developers.webhooks.urlLabel')}
                 help={t('developers.webhooks.urlHelp')}
-                placeholder='https://example.com/webhooks/anubis'
+                placeholder={urlPlaceholders[form.watch('format')]}
                 isRequired
                 className='w-full'
               />
@@ -264,17 +337,36 @@ export function WebhookEndpointsCard(props: Props) {
                 control={form.control}
                 name='eventTypes'
                 label={t('developers.webhooks.eventsLabel')}
-                help={t('developers.webhooks.eventsHelp')}
+                help={
+                  declaredEvents.length
+                    ? t('developers.webhooks.eventsHelpDeclared', {
+                        declared: declaredEvents.join(', '),
+                      })
+                    : t('developers.webhooks.eventsHelp')
+                }
                 placeholder='project.created, project.updated'
                 isRequired
                 className='w-full'
               />
+              { unknownEvents.length
+                ? <p className='mt-1 text-small text-danger'>{
+                    t('developers.webhooks.unknownEvents', {
+                      count: unknownEvents.length,
+                      events: unknownEvents.join(', '),
+                    })
+                  }</p>
+                : null
+              }
             </div>
             <div className='level-right'>
               <Button
                 type='submit'
                 color='primary'
-                isDisabled={!form.formState.isValid || form.formState.isSubmitting}
+                isDisabled={
+                  !form.formState.isValid
+                  || Boolean(unknownEvents.length)
+                  || form.formState.isSubmitting
+                }
                 isLoading={form.formState.isSubmitting}
               >
                 <span>{

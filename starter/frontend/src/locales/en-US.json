@@ -347,18 +347,34 @@
     "subtitle": "Integrations for {{team}}: where this team’s events are sent.",
     "webhooks": {
       "title": "Outgoing webhooks",
-      "subtitle": "Subscribe an HTTPS endpoint to event types and we will POST every matching event to it, signed with your endpoint’s secret.",
+      "subtitle": "Send this team’s events to an endpoint as signed JSON, or as messages in a Discord or Slack channel.",
       "url": "Endpoint",
+      "format": "Format",
       "events": "Events",
       "active": "Active",
       "empty": "No endpoints yet. Subscribe one below.",
       "viewDeliveries": "Deliveries",
+      "sendTest": "Send test",
       "adminOnly": "Only a team admin can subscribe or remove endpoints.",
+      "formatLabel": "Format",
+      "formatHelp": {
+        "json": "Signed with a secret you verify on your server.",
+        "discord": "Paste a Discord channel’s webhook URL.",
+        "slack": "Paste a Slack incoming webhook URL."
+      },
+      "formats": {
+        "json": "Signed JSON",
+        "discord": "Discord",
+        "slack": "Slack"
+      },
       "urlLabel": "Endpoint URL",
       "urlHelp": "Must be https outside development.",
       "descriptionLabel": "Description",
       "eventsLabel": "Event types",
       "eventsHelp": "One per line, or separated by commas. Each is <model>.created, <model>.updated, or <model>.destroyed.",
+      "eventsHelpDeclared": "One per line, or separated by commas: <model>.created, <model>.updated, <model>.destroyed, or one of {{declared}}.",
+      "unknownEvents_one": "Not an event: {{events}}",
+      "unknownEvents_other": "Not events: {{events}}",
       "subscribeAction": "Subscribe endpoint",
       "secret": {
         "title": "Your signing secret",
@@ -376,6 +392,7 @@
         "lastError": "Last error",
         "sentAt": "Queued",
         "redeliver": "Redeliver",
+        "refresh": "Refresh",
         "close": "Close",
         "empty": "Nothing has been delivered to this endpoint yet.",
         "statuses": {
