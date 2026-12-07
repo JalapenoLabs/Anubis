@@ -106,10 +106,17 @@ pub type GateFuture<'a> = Pin<Box<dyn Future<Output = Result<Admission, GateErro
 /// The framework asks once per new endpoint, after the request is validated
 /// and before anything is written, on every surface that creates one: the
 /// Developers routes and an application's own routes through
-/// [`super::Endpoints`]. Later changes to an endpoint (its address, its
-/// events, its description, pausing it) do not ask again, and its format and
-/// its resource filter cannot change, so nothing the gate admitted becomes
-/// something it did not.
+/// [`super::Endpoints`]. It asks again when an endpoint's event types change,
+/// with the endpoint's own team, record, and format. Its format and its
+/// resource filter cannot change, and its address, description, and whether
+/// it is live do not ask, so nothing the gate decided on changes without it.
+///
+/// A gate decides entitlement (has this record bought webhooks, may this
+/// format be used), not counts: it is asked outside the transaction that
+/// writes the endpoint, so two requests at once can both be admitted. A limit
+/// on how many endpoints a record may have belongs in the application's own
+/// route, under a lock it holds across its count and its call to
+/// [`super::Endpoints::create`].
 ///
 /// Boxed rather than an `async fn`, because a trait with one is not
 /// dyn-compatible and this is only useful behind `dyn`.

@@ -62,10 +62,15 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// The refusal the gate gives, which the person reads with the `402`.
 const ADD_ON_REFUSAL: &str = "Webhooks on this server need the webhooks add-on.";
 
+/// The refusal for player events on a server with the basic add-on only.
+const PLAYER_EVENTS_REFUSAL: &str = "Player events need the full webhooks add-on.";
+
 /// One request a receiver took, kept exactly as it arrived.
 #[derive(Debug, Clone)]
 struct Received {
     receiver: String,
+    /// The rest of the path after the receiver's name.
+    path: String,
     headers: HeaderMap,
     body: String,
 }
@@ -98,11 +103,12 @@ async fn start_receivers() -> (String, Log) {
             "/{receiver}/{*rest}",
             post(
                 async |State(log): State<Log>,
-                       Path((receiver, _rest)): Path<(String, String)>,
+                       Path((receiver, path)): Path<(String, String)>,
                        headers: HeaderMap,
                        body: String| {
                     unlock(&log).push(Received {
                         receiver,
+                        path,
                         headers,
                         body,
                     });
@@ -134,20 +140,30 @@ fn taken_by(log: &Log, receiver: &str) -> Vec<Received> {
         .collect()
 }
 
-/// Admits every endpoint except one for a server that has not bought webhooks.
+/// Admits every endpoint except one for a server that has not bought webhooks,
+/// and player events for a server that bought only the basic add-on.
 #[derive(Debug)]
 struct WebhooksAddOn {
     unpaid: HashSet<Uuid>,
+    basic: HashSet<Uuid>,
 }
 
 impl EndpointGate for WebhooksAddOn {
     fn admit<'a>(&'a self, candidate: Candidate<'a>) -> GateFuture<'a> {
         Box::pin(async move {
-            let unpaid = candidate.resource.is_some_and(|resource| {
-                resource.kind == "server" && self.unpaid.contains(&resource.id)
-            });
-            if unpaid {
+            let server = candidate
+                .resource
+                .filter(|resource| resource.kind == "server")
+                .map(|resource| resource.id);
+            if server.is_some_and(|id| self.unpaid.contains(&id)) {
                 return Ok(Admission::Refuse(ADD_ON_REFUSAL.to_owned()));
+            }
+            let wants_players = candidate
+                .event_types
+                .iter()
+                .any(|event| event.starts_with("player."));
+            if wants_players && server.is_some_and(|id| self.basic.contains(&id)) {
+                return Ok(Admission::Refuse(PLAYER_EVENTS_REFUSAL.to_owned()));
             }
             Ok(Admission::Admit)
         })
@@ -243,6 +259,7 @@ async fn filtered_endpoints_hear_only_their_records_events_in_every_format() {
     let unpaid_server = Uuid::new_v4();
     let options = Options::new().events(server_events()).gate(WebhooksAddOn {
         unpaid: HashSet::from([unpaid_server]),
+        basic: HashSet::from([other_server]),
     });
 
     let router = Router::new()
@@ -701,27 +718,71 @@ async fn filtered_endpoints_hear_only_their_records_events_in_every_format() {
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
     // ------------------------------------------------------------------
-    // A form that sends the shown address back changes nothing.
+    // New events pass the gate again: a create-then-PATCH cannot get round it.
     // ------------------------------------------------------------------
-    let (status, _headers, patched) = send(
+    let other_id = endpoint_id(&other);
+    let (status, _headers, refused) = send(
         &router,
         "PATCH",
-        &format!("{endpoints_path}/{discord_id}"),
-        Some(&json!({ "url": shown, "description": "Server channel" })),
+        &format!("{endpoints_path}/{other_id}"),
+        Some(&json!({ "event_types": ["server.started", "player.joined"] })),
         Some(&admin),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{patched}");
-    assert_eq!(patched["webhook_endpoint"]["url"], shown);
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{refused}");
+    assert_eq!(refused["message"], PLAYER_EVENTS_REFUSAL);
+    let (status, _headers, unchanged) = send(
+        &router,
+        "PATCH",
+        &format!("{endpoints_path}/{other_id}"),
+        Some(&json!({ "event_types": ["server.started"], "active": true })),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the events it was admitted with stand: {unchanged}"
+    );
+
+    // ------------------------------------------------------------------
+    // A form that sends the shown address back changes nothing, however a
+    // browser spells it, and a placeholder never replaces the real address.
+    // ------------------------------------------------------------------
+    let encoded = shown.replace('…', "%E2%80%A6");
+    for resubmitted in [shown.to_owned(), format!(" {shown} "), encoded] {
+        let (status, _headers, patched) = send(
+            &router,
+            "PATCH",
+            &format!("{endpoints_path}/{discord_id}"),
+            Some(&json!({ "url": resubmitted, "description": "Server channel" })),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resubmitted:?}: {patched}");
+        assert_eq!(patched["webhook_endpoint"]["url"], shown);
+    }
+    let (status, _headers, refused) = send(
+        &router,
+        "PATCH",
+        &format!("{endpoints_path}/{discord_id}"),
+        Some(&json!({ "url": format!("{receivers}/discord/api/webhooks/43/…") })),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     endpoints
         .send_test(&Scope::team(team_id), discord_id)
         .await
         .expect("the test is queued");
     settle(&mut connection).await;
-    assert_eq!(
-        taken_by(&log, "discord").len(),
-        4,
-        "the endpoint still delivers to the address it was given",
+    let discord_requests = taken_by(&log, "discord");
+    assert_eq!(discord_requests.len(), 4);
+    assert!(
+        discord_requests
+            .iter()
+            .all(|received| received.path == "api/webhooks/42/discord-token"),
+        "the endpoint still delivers to the address it was given: {discord_requests:?}",
     );
 
     // ------------------------------------------------------------------

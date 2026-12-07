@@ -31,7 +31,7 @@ An endpoint belongs to a team, exactly as a platform application does, and the d
 
 Discord and Slack verify no signature, so a chat delivery carries no signing headers. A chat message is **rendered at send time** from the payload the delivery row keeps, so a redelivery and a test take the same path as the first attempt, and the row always shows the event as it happened rather than one service's rendering of it. The message itself is `anubis::chat::ChatMessage`, a neutral title, body, fields, link, and tone with one renderer per service, which anything else that posts to a chat channel uses too.
 
-Text in a chat message is untrusted: a player's name or a line of chat is somebody else's words. Discord receives it in an embed with every markdown and link character backslash-escaped and `allowed_mentions` empty, which Discord documents as suppressing every mention. Slack receives it with `&`, `<`, and `>` as entities, the escaping Slack documents for its control characters, in `mrkdwn` objects marked `verbatim` so bare URLs and channel names stay text. Each piece is cut to fit after escaping, inside both services' limits (Discord refuses a message past 6,000 characters of embed text rather than trimming it).
+Text in a chat message is untrusted: a player's name or a line of chat is somebody else's words. Discord receives it in an embed with every markdown and link character backslash-escaped and `allowed_mentions` empty, which Discord documents as suppressing every mention. Slack receives it with `&`, `<`, and `>` as entities, the escaping Slack documents for its control characters, in `mrkdwn` objects marked `verbatim` so bare URLs and channel names stay text. Each piece is cut to fit after escaping, inside both services' limits (Discord refuses a message past 6,000 characters of embed text rather than trimming it), a link past 2,000 characters is left out, and a field with a blank name or value is dropped, because Discord refuses the whole message over one.
 
 The format is fixed when the endpoint is created: a different format is a different receiver, and a JSON endpoint's secret is minted once, at creation.
 
@@ -106,7 +106,9 @@ impl EndpointGate for WebhooksAddOn {
 }
 ```
 
-The gate sees the team, the record the endpoint would be filtered to (or `None` for a team-wide endpoint, which hears every record's events and so is worth refusing too when webhooks are sold per record), the format, and the validated event types. It is asked once per new endpoint, after the request is validated and before anything is written, on every surface that creates one. `Admission::Refuse(reason)` answers `402` with the reason as the message and the code `webhook_endpoint_refused`; a `GateError` (a database the gate could not reach) answers `503` with `webhook_endpoint_gate_unavailable` and logs the gate's message. Later changes to an endpoint do not ask again, and its format and filter cannot change, so nothing the gate admitted becomes something it did not.
+The gate sees the team, the record the endpoint would be filtered to (or `None` for a team-wide endpoint, which hears every record's events and so is worth refusing too when webhooks are sold per record), the format, and the validated event types. It is asked once per new endpoint, after the request is validated and before anything is written, on every surface that creates one, and again whenever an endpoint's event types change. `Admission::Refuse(reason)` answers `402` with the reason as the message and the code `webhook_endpoint_refused`; a `GateError` (a database the gate could not reach) answers `503` with `webhook_endpoint_gate_unavailable` and logs the gate's message. An endpoint's format and filter cannot change, and its address, description, and pausing do not ask, so nothing the gate decided on changes without it.
+
+A gate decides entitlement, not counts. It is asked outside the transaction that writes the endpoint, so two requests at once can both be admitted; a limit on how many endpoints a record may have belongs in the application's own route, under a lock held across its count and its call to `Endpoints::create`.
 
 ### The application's own routes
 
@@ -242,7 +244,7 @@ let accepted = signature::verify(
 
 **Transport.** An endpoint must be `https` in production. Plain `http` is accepted outside production only, because a developer testing against `localhost` has no certificate and no attacker; the rule is the environment's, so an endpoint subscribed in development does not become a plaintext request when the same database is promoted. The destination is re-checked at send time, not only at subscribe time.
 
-**Chat destinations.** In production a Discord endpoint must be a Discord webhook (`discord.com`, `discordapp.com`, or their `ptb` and `canary` hosts, under `/api/.../webhooks/`) and a Slack endpoint a Slack incoming webhook (`hooks.slack.com/services/`): an unsigned message to any other host is a webhook nobody can verify, and hiding the last segment only hides a token where the token is the last segment. Outside production any host is accepted, as plain `http` is, so a developer and the test suite point chat endpoints at local receivers and never call either service. A request error is recorded without its URL, because for a chat endpoint the URL is the credential and the error lands on the row, in the job's error, and in the log.
+**Chat destinations.** In production a Discord endpoint must be exactly a Discord webhook (`https://discord.com/api[/v<n>]/webhooks/<id>/<token>`, or the `discordapp.com`, `ptb`, and `canary` hosts) and a Slack endpoint exactly a Slack incoming webhook (`https://hooks.slack.com/services/<team>/<bot>/<token>`): an unsigned message to any other host is a webhook nobody can verify, a suffix such as Discord's `/slack` or `/github` takes another service's body, and the exact shape is what keeps the token the last segment, the one the shown address hides. A chat address whose last segment is the hidden marker is refused everywhere, so the shown form can never be sealed as the credential. Outside production any host is accepted, as plain `http` is, so a developer and the test suite point chat endpoints at local receivers and never call either service. A request error is recorded without its URL, because for a chat endpoint the URL is the credential and the error lands on the row, in the job's error, and in the log.
 
 **Credentials in the URL** are refused, since they would be sent to whatever the host resolves to.
 
@@ -267,7 +269,7 @@ Team-scoped, under `/developers`, beside the platform applications described in 
 | GET | `/developers/teams/{team_id}/webhook-endpoints/{endpoint_id}/deliveries` | The delivery log, newest first, page/limit |
 | POST | `.../deliveries/{delivery_id}/redeliver` | Queue a fresh attempt of one delivery |
 
-A chat endpoint's `url` in a PATCH that is exactly the hidden address it shows changes nothing, so a form that sends the shown value back keeps the address it has.
+A chat endpoint's `url` in a PATCH that is the hidden address it shows (compared as a URL, so whitespace or a percent-encoded marker still match) changes nothing, so a form that sends the shown value back keeps the address it has. New `event_types` in a PATCH pass the gate again.
 
 ### The screen
 

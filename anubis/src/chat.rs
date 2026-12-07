@@ -44,9 +44,11 @@
 //! Both services refuse a message past their limits rather than trimming it,
 //! so every piece is cut to fit before it is escaped and measured after:
 //! a title of [`TITLE_LIMIT`] characters, a body of [`BODY_LIMIT`], at most
-//! [`MAX_FIELDS`] fields of [`FIELD_NAME_LIMIT`] and [`FIELD_VALUE_LIMIT`]. Ten
-//! fields is Slack's ceiling for a section, and the sum of every cap stays
-//! inside the 6,000 characters Discord allows one message's embeds.
+//! [`MAX_FIELDS`] fields of [`FIELD_NAME_LIMIT`] and [`FIELD_VALUE_LIMIT`], and
+//! a link of [`LINK_LIMIT`]. Ten fields is Slack's ceiling for a section, and
+//! the sum of every cap stays inside the 6,000 characters Discord allows one
+//! message's embeds. A field with a blank name or value is dropped, because
+//! Discord refuses the whole message over one.
 
 use serde_json::{Value as JsonValue, json};
 use url::Url;
@@ -68,6 +70,17 @@ pub const FIELD_NAME_LIMIT: usize = 100;
 
 /// The most characters a field's value keeps, once escaped.
 pub const FIELD_VALUE_LIMIT: usize = 300;
+
+/// The longest link a message keeps.
+///
+/// Slack holds a section's text to 3,000 characters, and the linked title is
+/// one section: a link of this length plus the longest escaped title and the
+/// link's own syntax stays inside it. Discord's embed URLs are shorter than
+/// that in practice anyway.
+pub const LINK_LIMIT: usize = 2_000;
+
+/// What a blank title reads as, since both services need some text to show.
+const UNTITLED: &str = "Notification";
 
 /// What a truncated piece of text ends with.
 const ELLIPSIS: char = '…';
@@ -124,9 +137,19 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     /// A message headed `title`, with nothing else yet.
+    ///
+    /// A blank title reads as "Notification": Slack refuses an empty section
+    /// and Discord an empty embed, and a renderer is fed from payloads that
+    /// may hold anything.
     pub fn new(title: impl Into<String>) -> Self {
+        let mut title = title.into();
+        if title.trim().is_empty() {
+            tracing::debug!("a chat message was given a blank title; it reads as {UNTITLED:?}");
+            UNTITLED.clone_into(&mut title);
+        }
+
         Self {
-            title: title.into(),
+            title,
             body: None,
             fields: Vec::new(),
             link: None,
@@ -145,9 +168,20 @@ impl ChatMessage {
         self
     }
 
-    /// Adds a named value. Past [`MAX_FIELDS`], further fields are dropped.
+    /// Adds a named value. A blank name or value, or a field past [`MAX_FIELDS`], is dropped.
+    ///
+    /// Discord requires both halves of a field and refuses the whole message
+    /// over one that is empty, so an empty `description` in a payload would
+    /// otherwise lose every event shaped like it.
     pub fn field(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         let (name, value) = (name.into(), value.into());
+        if name.trim().is_empty() || value.trim().is_empty() {
+            tracing::debug!(
+                chat.field.name = %name,
+                "a chat message field needs a name and a value; dropping {{chat.field.name}}",
+            );
+            return self;
+        }
         if self.fields.len() >= MAX_FIELDS {
             tracing::debug!(
                 chat.field.name = %name,
@@ -162,17 +196,22 @@ impl ChatMessage {
 
     /// Makes the title a link to `url`, which must be `http` or `https`.
     ///
-    /// Anything else is left out with a warning, because a renderer is fed
-    /// from event payloads and a bad link is no reason to lose the message.
+    /// Anything else, or a link past [`LINK_LIMIT`] characters, is left out
+    /// with a warning, because a renderer is fed from event payloads and a bad
+    /// link is no reason to lose the message.
     pub fn link(mut self, url: &str) -> Self {
         match Url::parse(url) {
-            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+            Ok(parsed)
+                if matches!(parsed.scheme(), "http" | "https")
+                    && slack_link_target(&parsed).chars().count() <= LINK_LIMIT =>
+            {
                 self.link = Some(parsed);
             }
             _ => {
                 tracing::warn!(
                     chat.link = %url,
-                    "a chat message link must be an http or https URL; leaving {{chat.link}} out",
+                    "a chat message link must be an http or https URL of at most \
+                     {LINK_LIMIT} characters; leaving {{chat.link}} out",
                 );
             }
         }
@@ -352,8 +391,8 @@ fn fit(text: &str, limit: usize, escape: fn(char, &mut String)) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BODY_LIMIT, ChatMessage, FIELD_VALUE_LIMIT, MAX_FIELDS, TITLE_LIMIT, Tone, escape_discord,
-        escape_slack, fit,
+        BODY_LIMIT, ChatMessage, FIELD_VALUE_LIMIT, LINK_LIMIT, MAX_FIELDS, TITLE_LIMIT, Tone,
+        escape_discord, escape_slack, fit,
     };
 
     #[test]
@@ -549,6 +588,59 @@ mod tests {
                 .map_or(0, |text| text.chars().count());
         }
         assert!(total <= 6_000, "Discord refuses more than 6,000: {total}");
+    }
+
+    #[test]
+    fn a_blank_field_never_reaches_discord() {
+        // Discord refuses a whole message over one empty field, which an empty
+        // optional text in a payload would otherwise produce on every event.
+        let rendered = ChatMessage::new("Updated")
+            .field("description", "")
+            .field("notes", "   ")
+            .field("", "orphan")
+            .field("name", "Survival")
+            .to_discord();
+
+        let fields = rendered["embeds"][0]["fields"]
+            .as_array()
+            .expect("the remaining field is rendered");
+        assert_eq!(fields.len(), 1, "{rendered}");
+        assert_eq!(fields[0]["name"], "name");
+    }
+
+    #[test]
+    fn a_blank_title_still_reads_as_something() {
+        let rendered = ChatMessage::new("  ").to_discord();
+        assert_eq!(rendered["embeds"][0]["title"], "Notification");
+    }
+
+    #[test]
+    fn a_link_too_long_for_a_slack_section_is_left_out() {
+        let long = format!("https://example.com/{}", "a".repeat(LINK_LIMIT));
+        let rendered = ChatMessage::new("t".repeat(TITLE_LIMIT))
+            .link(&long)
+            .to_slack();
+        let heading = rendered["blocks"][0]["text"]["text"]
+            .as_str()
+            .expect("the heading is text");
+        assert!(!heading.contains("example.com"), "{heading}");
+
+        let fits = format!("https://example.com/{}", "a".repeat(LINK_LIMIT - 40));
+        let rendered = ChatMessage::new("<&>".repeat(TITLE_LIMIT))
+            .link(&fits)
+            .to_slack();
+        let heading = rendered["blocks"][0]["text"]["text"]
+            .as_str()
+            .expect("the heading is text");
+        assert!(
+            heading.contains("example.com"),
+            "a link inside the limit is kept"
+        );
+        assert!(
+            heading.chars().count() <= 3_000,
+            "{}",
+            heading.chars().count()
+        );
     }
 
     #[test]

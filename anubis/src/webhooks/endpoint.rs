@@ -433,13 +433,22 @@ pub(super) fn validate_url(url: &str, allow_insecure: bool) -> Result<Url, &'sta
 
 /// Rejects a destination an endpoint of `format` may not deliver to.
 ///
-/// Everything [`validate_url`] checks, and in production a chat format must
-/// name its own service: a Discord webhook (`discord.com/api/.../webhooks/...`)
-/// or a Slack incoming webhook (`hooks.slack.com/services/...`). An unsigned
-/// message to any other host is a webhook nobody can verify, and the hidden
-/// address only hides a secret where the secret is the last segment. Outside
-/// production any host is accepted, as plain `http` is, so a developer can
-/// point a chat endpoint at a local receiver.
+/// Everything [`validate_url`] checks, and for a chat format two more rules:
+///
+/// - **Not a shown address.** A chat address whose last segment is the hidden
+///   marker is the form [`hidden_address`] shows, and sealing it would replace
+///   the endpoint's real credential with a placeholder.
+/// - **In production, the service's own shape.** A Discord endpoint must be
+///   `https://discord.com/api[/v<n>]/webhooks/<id>/<token>` (or the
+///   `discordapp.com`, `ptb`, or `canary` hosts) and a Slack endpoint
+///   `https://hooks.slack.com/services/<team>/<bot>/<token>`, exactly. An
+///   unsigned message to any other host is a webhook nobody can verify, a
+///   suffix such as Discord's `/slack` or `/github` takes another service's
+///   body, and an exact shape is what keeps the token the last segment, which
+///   is the one the shown address hides.
+///
+/// Outside production any host and path are accepted for a chat format, as
+/// plain `http` is, so a developer can point one at a local receiver.
 ///
 /// # Errors
 /// Returns a user-safe message naming the rule the URL broke.
@@ -449,34 +458,71 @@ pub(super) fn validate_destination(
     allow_insecure: bool,
 ) -> Result<Url, &'static str> {
     let parsed = validate_url(url, allow_insecure)?;
+    if format.is_signed() {
+        return Ok(parsed);
+    }
+    if ends_in_hidden_segment(&parsed) {
+        return Err("Paste the whole webhook URL, or leave the address as it is.");
+    }
     if allow_insecure {
         return Ok(parsed);
     }
 
     let host = parsed.host_str().unwrap_or_default();
-    let path = parsed.path();
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
+        .unwrap_or_default();
+    let is_number = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+
     match format {
         Format::Json => Ok(parsed),
         Format::Discord => {
-            let is_discord = matches!(
+            let is_discord_host = matches!(
                 host,
                 "discord.com" | "discordapp.com" | "canary.discord.com" | "ptb.discord.com"
-            ) && path.starts_with("/api/")
-                && path.contains("/webhooks/");
-            if is_discord {
+            );
+            let is_webhook = match segments.as_slice() {
+                ["api", "webhooks", id, _token] => is_number(id),
+                ["api", version, "webhooks", id, _token] => {
+                    version.strip_prefix('v').is_some_and(is_number) && is_number(id)
+                }
+                _ => false,
+            };
+            if is_discord_host && is_webhook {
                 Ok(parsed)
             } else {
-                Err("Discord endpoints must be a Discord webhook URL.")
+                Err("Discord endpoints must be a Discord webhook URL, as Discord copies it.")
             }
         }
         Format::Slack => {
-            if host == "hooks.slack.com" && path.starts_with("/services/") {
+            if host == "hooks.slack.com" && matches!(segments.as_slice(), ["services", _, _, _]) {
                 Ok(parsed)
             } else {
-                Err("Slack endpoints must be a Slack incoming webhook URL.")
+                Err("Slack endpoints must be a Slack incoming webhook URL, as Slack copies it.")
             }
         }
     }
+}
+
+/// Returns `true` when `submitted` is exactly the address a chat endpoint shows.
+///
+/// Compared as a URL rather than as text, so surrounding whitespace or the
+/// marker percent-encoded (as a browser's URL parser writes it) still counts as
+/// the shown address sent back unchanged.
+pub(super) fn is_shown_address(submitted: &str, shown: &str) -> bool {
+    Url::parse(submitted.trim())
+        .is_ok_and(|parsed| ends_in_hidden_segment(&parsed) && hidden_address(&parsed) == shown)
+}
+
+/// Returns `true` when the last segment of `destination`'s path is the hidden marker.
+fn ends_in_hidden_segment(destination: &Url) -> bool {
+    // The parser percent-encodes the marker, so both spellings are compared.
+    const ENCODED: &str = "%E2%80%A6";
+    destination
+        .path_segments()
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+        .is_some_and(|last| last == HIDDEN_SEGMENT || last.eq_ignore_ascii_case(ENCODED))
 }
 
 /// A chat endpoint's address as it is shown: its last path segment hidden.
@@ -504,7 +550,9 @@ mod tests {
     use url::Url;
     use uuid::Uuid;
 
-    use super::{Format, Resource, hidden_address, validate_destination, validate_url};
+    use super::{
+        Format, Resource, hidden_address, is_shown_address, validate_destination, validate_url,
+    };
 
     #[test]
     fn https_urls_are_accepted_and_normalized() {
@@ -566,6 +614,24 @@ mod tests {
             ("https://example.com/api/webhooks/1/x", Format::Discord),
             ("https://discord.com/channels/1/2", Format::Discord),
             ("https://hooks.slack.com/workflows/1", Format::Slack),
+            // Suffixed routes take another service's body, and would leave the
+            // token in the shown address.
+            (
+                "https://discord.com/api/webhooks/123/SECRETTOKEN/slack",
+                Format::Discord,
+            ),
+            (
+                "https://discord.com/api/webhooks/123/SECRETTOKEN/github",
+                Format::Discord,
+            ),
+            (
+                "https://discord.com/api/webhooks/not-a-number/token",
+                Format::Discord,
+            ),
+            (
+                "https://hooks.slack.com/services/T0/B0/SECRETTOKEN/extra",
+                Format::Slack,
+            ),
         ] {
             assert!(
                 validate_destination(url, format, false).is_err(),
@@ -575,6 +641,43 @@ mod tests {
 
         validate_destination("http://127.0.0.1:9/fake-discord", Format::Discord, true)
             .expect("development accepts a local receiver for any format");
+    }
+
+    #[test]
+    fn a_shown_address_is_never_sealed_as_a_credential() {
+        for (url, format) in [
+            ("https://discord.com/api/webhooks/123/…", Format::Discord),
+            (
+                "https://discord.com/api/webhooks/123/%E2%80%A6",
+                Format::Discord,
+            ),
+            ("https://hooks.slack.com/services/T0/B0/…", Format::Slack),
+            ("http://127.0.0.1:9/api/webhooks/42/…", Format::Discord),
+        ] {
+            for allow_insecure in [false, true] {
+                assert!(
+                    validate_destination(url, format, allow_insecure).is_err(),
+                    "{url} must be refused (insecure allowed: {allow_insecure})",
+                );
+            }
+        }
+
+        // Sent back as shown, however it is spelled, it is the same address.
+        let shown = "https://discord.com/api/webhooks/123/…";
+        assert!(is_shown_address(shown, shown));
+        assert!(is_shown_address(&format!("  {shown} "), shown));
+        assert!(is_shown_address(
+            "https://discord.com/api/webhooks/123/%E2%80%A6",
+            shown
+        ));
+        assert!(!is_shown_address(
+            "https://discord.com/api/webhooks/999/…",
+            shown
+        ));
+        assert!(!is_shown_address(
+            "https://discord.com/api/webhooks/123/new-token",
+            shown
+        ));
     }
 
     #[test]
@@ -595,6 +698,22 @@ mod tests {
         );
         assert_eq!(shown("http://127.0.0.1:4000/"), "http://127.0.0.1:4000/…");
         assert!(!shown("https://discord.com/api/webhooks/123/s3cr3t/").contains("s3cr3t"));
+
+        // Every address production accepts ends in its token, which is what
+        // the shown form hides.
+        for url in [
+            "https://discord.com/api/webhooks/123/s3cr3t",
+            "https://discord.com/api/v10/webhooks/123/s3cr3t?thread_id=9",
+            "https://hooks.slack.com/services/T0/B0/s3cr3t",
+        ] {
+            let format = if url.contains("slack") {
+                Format::Slack
+            } else {
+                Format::Discord
+            };
+            let destination = validate_destination(url, format, false).expect("a real address");
+            assert!(!hidden_address(&destination).contains("s3cr3t"), "{url}");
+        }
     }
 
     #[test]

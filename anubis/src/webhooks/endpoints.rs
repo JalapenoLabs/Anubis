@@ -272,13 +272,15 @@ impl Endpoints {
 
     /// Changes an endpoint's destination, events, description, or whether it is live.
     ///
-    /// Its format and its resource filter are fixed at creation. A Discord or
-    /// Slack endpoint whose `url` comes back exactly as it is shown, its
-    /// secret segment hidden, keeps the address it has, so a form that
-    /// round-trips the shown value changes nothing.
+    /// Its format and its resource filter are fixed at creation. New event
+    /// types pass the application's gate again, as at creation. A Discord or
+    /// Slack endpoint whose `url` comes back as it is shown, its secret segment
+    /// hidden, keeps the address it has, so a form that round-trips the shown
+    /// value changes nothing.
     ///
     /// # Errors
-    /// `400` naming the rule a URL or an event type broke, `404` as
+    /// `400` naming the rule a URL or an event type broke, `402` or `503` as
+    /// [`Endpoints::create`] when new event types meet the gate, `404` as
     /// [`Endpoints::find`], and `500` when the database fails.
     pub async fn update(
         &self,
@@ -289,10 +291,13 @@ impl Endpoints {
         let mut connection = self.pool.get().await.map_err(log_internal)?;
         let existing = find(&mut connection, scope, endpoint_id).await?;
 
-        let resubmitted_hidden =
-            !existing.format.is_signed() && update.url.as_deref() == Some(existing.url.as_str());
+        let resubmitted_shown = !existing.format.is_signed()
+            && update
+                .url
+                .as_deref()
+                .is_some_and(|url| endpoint::is_shown_address(url, &existing.url));
         let (url, secret) = match update.url {
-            Some(url) if !resubmitted_hidden => {
+            Some(url) if !resubmitted_shown => {
                 let destination =
                     endpoint::validate_destination(&url, existing.format, self.allow_insecure)
                         .map_err(ApiError::validation)?;
@@ -306,6 +311,21 @@ impl Endpoints {
             None => None,
             Some(requested) => Some(self.accepted_event_types(requested)?),
         };
+        // The gate decided on the events as well as the record and the format,
+        // so a change of events asks it again; the other two never change.
+        if let Some(changed) = event_types
+            .as_ref()
+            .filter(|changed| **changed != existing.event_types)
+        {
+            let resource = existing.resource();
+            self.admit(Candidate {
+                team_id: existing.team_id,
+                resource: resource.as_ref(),
+                format: existing.format,
+                event_types: changed,
+            })
+            .await?;
+        }
         let description = update.description.map(|value| {
             let trimmed = value.trim();
             if trimmed.is_empty() {

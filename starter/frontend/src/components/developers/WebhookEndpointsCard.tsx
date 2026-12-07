@@ -88,6 +88,9 @@ export function WebhookEndpointsCard(props: Props) {
   const events = useSWR(
     [ 'webhook-events', props.teamId ],
     () => listWebhookEvents(props.teamId),
+    // A failed read is shown with a retry the person presses, never retried
+    // behind their back.
+    { shouldRetryOnError: false },
   )
   const [ freshSecret, setFreshSecret ] = useState<string | null>(null)
   const [ inspecting, setInspecting ] = useState<WebhookEndpoint | null>(null)
@@ -105,8 +108,12 @@ export function WebhookEndpointsCard(props: Props) {
   })
 
   const declaredEvents = events.data?.webhook_events.map((event) => event.event_type) ?? []
-  const unknownEvents = parseEventTypes(form.watch('eventTypes'))
-    .filter((candidate) => !isEventType(candidate, declaredEvents))
+  // Until the application's events have loaded, nothing typed can be called
+  // unknown: the server stays the authority, and answers with the reason.
+  const unknownEvents = events.data
+    ? parseEventTypes(form.watch('eventTypes'))
+      .filter((candidate) => !isEventType(candidate, declaredEvents))
+    : []
   const formatLabels = {
     json: t('developers.webhooks.formats.json'),
     discord: t('developers.webhooks.formats.discord'),
@@ -348,6 +355,24 @@ export function WebhookEndpointsCard(props: Props) {
                 isRequired
                 className='w-full'
               />
+              { events.error
+                ? <div className='mt-1 level-left gap-2'>
+                    <span className='text-small text-danger'>{
+                        t('developers.webhooks.eventsUnavailable')
+                      }</span>
+                    <Button
+                      size='sm'
+                      variant='light'
+                      isLoading={events.isValidating}
+                      onPress={() => events.mutate()}
+                    >
+                      <span>{
+                          t('developers.webhooks.eventsRetry')
+                        }</span>
+                    </Button>
+                  </div>
+                : null
+              }
               { unknownEvents.length
                 ? <p className='mt-1 text-small text-danger'>{
                     t('developers.webhooks.unknownEvents', {

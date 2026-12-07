@@ -366,6 +366,20 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_value_in_the_payload_is_no_field() {
+        let message = Events::new().render(
+            "project.updated",
+            &json!({ "name": "Survival", "description": "", "notes": "  " }),
+        );
+        let rendered = message.to_discord();
+        let fields = rendered["embeds"][0]["fields"]
+            .as_array()
+            .expect("the name is a field");
+        assert_eq!(fields.len(), 1, "{rendered}");
+        assert_eq!(fields[0]["name"], "name");
+    }
+
+    #[test]
     fn a_lifecycle_event_reads_as_its_name() {
         let message = Events::new().render("applied_tag.destroyed", &json!({ "id": "1" }));
         assert_eq!(

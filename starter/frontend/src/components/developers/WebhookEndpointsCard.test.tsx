@@ -189,6 +189,37 @@ describe('WebhookEndpointsCard', () => {
     ).toBe(true)
   })
 
+  it<Context>('should not refuse a declared event while the list is missing, and offer a retry', async (context) => {
+    let catalogReads = 0
+    const answer = globalThis.fetch
+    vi.stubGlobal('fetch', async (input: Request | string | URL, init?: RequestInit) => {
+      const request = input instanceof Request
+        ? input
+        : new Request(new URL(String(input), 'http://localhost'), init)
+      if (new URL(request.url).pathname === `${DEVELOPERS}/webhook-events`) {
+        catalogReads += 1
+        if (catalogReads === 1) {
+          return jsonResponse(500, { message: 'Something went wrong.' })
+        }
+      }
+      return answer(input, init)
+    })
+
+    renderWithProviders(<WebhookEndpointsCard teamId={TEAM_ID} canManage />)
+    fireEvent.change(await screen.findByLabelText(/Event types/), {
+      target: { value: 'server.started' },
+    })
+
+    // The failed read is said, not mistaken for "server.started is not an event".
+    expect(await screen.findByText('This application’s own events didn’t load.')).toBeTruthy()
+    expect(screen.queryByText(/Not an event/)).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tap to reload' }))
+    expect(await screen.findByText(/one of server\.started/)).toBeTruthy()
+    expect(screen.queryByText('This application’s own events didn’t load.')).toBeNull()
+    expect(context.sent.length).toBeGreaterThan(0)
+  })
+
   it<Context>('should send a test and open the delivery log it reads in', async (context) => {
     context.endpoints = [ DISCORD_ENDPOINT ]
     renderWithProviders(<WebhookEndpointsCard teamId={TEAM_ID} canManage />)
