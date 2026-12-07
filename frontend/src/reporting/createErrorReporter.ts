@@ -4,7 +4,7 @@ import type { AfterResponseState, BeforeErrorState, Hooks, Options } from 'ky'
 import type { SentAt, UnansweredRequest } from './connectionWatch'
 
 // Utility
-import { isHTTPError, isNetworkError, isTimeoutError } from 'ky'
+import { isNetworkError, isTimeoutError } from 'ky'
 import { createConnectionWatch } from './connectionWatch'
 import { createLazyWithReload } from './lazyWithReload'
 import { maskQuery, routeOf } from './locations'
@@ -117,10 +117,15 @@ const SENT_AT = 'anubisReporterSentAt'
 
 /**
  * A URL's query or fragment, up to a stack frame's `:line:column` or the URL's
- * end. ky names a request's whole URL in its errors, query included, and a
- * query can carry anything a page put in it.
+ * end: an absolute URL's, or a path's (`/api/invitations?claim=..`). ky names
+ * a request's whole URL in its errors, query included, an application's own
+ * message can name a path with its query as easily, and a query can carry
+ * anything a page put in it. The server drops the same.
  */
-const URL_QUERY = /(https?:\/\/[^\s?#'"()]+)[?#][^\s'"()]*?((?::\d+:\d+)?(?:[\s'"()]|$))/g
+const URL_QUERY = /((?:https?:\/\/[^\s?#'"()/]+)?\/[^\s?#'"()]*)[?#][^\s'"()]*?((?::[0-9]+:[0-9]+)?(?:[\s'"()]|$))/g
+
+/** A UTF-16 surrogate without its other half, which no JSON parser takes back. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
 
 /**
  * Builds the reporter that sends the browser's faults to the server.
@@ -185,9 +190,9 @@ export function createErrorReporter(options: ErrorReporterOptions) {
 
     const body = {
       kind: report.kind,
-      message: withoutQueries(report.message).slice(0, MESSAGE_LIMIT),
-      stack: report.stack && withoutQueries(report.stack).slice(0, STACK_LIMIT),
-      component_stack: report.componentStack && withoutQueries(report.componentStack).slice(0, STACK_LIMIT),
+      message: clipped(withoutQueries(report.message), MESSAGE_LIMIT),
+      stack: report.stack && clipped(withoutQueries(report.stack), STACK_LIMIT),
+      component_stack: report.componentStack && clipped(withoutQueries(report.componentStack), STACK_LIMIT),
       page: report.page,
       build: report.build,
       request: report.request,
@@ -215,18 +220,35 @@ export function createErrorReporter(options: ErrorReporterOptions) {
     return url.pathname.startsWith(`${new URL(prefix, window.location.href).pathname}${REPORTING_PREFIX}`)
   }
 
+  /**
+   * Runs `reporting`, and never lets it throw: the reporter runs inside the
+   * application's own requests, events, and timers, and a throw there (from
+   * the application's `page` or `ignore`, say) would fail what it was
+   * watching.
+   */
+  function guarded(reporting: () => void) {
+    try {
+      reporting()
+    }
+    catch (error) {
+      console.debug('Anubis error reporter failed while reporting', error)
+    }
+  }
+
   const watch = createConnectionWatch({
     send(unanswered) {
-      const [ first ] = unanswered
-      const message = unanswered.length === 1
-        ? `${first.method} ${first.path} got no answer`
-        : `${unanswered.length} requests got no answer together`
-      send({
-        kind: 'connection',
-        message,
-        page: currentPage(),
-        build: options.build,
-        unanswered,
+      guarded(() => {
+        const [ first ] = unanswered
+        const message = unanswered.length === 1
+          ? `${first.method} ${first.path} got no answer`
+          : `${unanswered.length} requests got no answer together`
+        send({
+          kind: 'connection',
+          message,
+          page: currentPage(),
+          build: options.build,
+          unanswered,
+        })
       })
     },
   })
@@ -234,51 +256,51 @@ export function createErrorReporter(options: ErrorReporterOptions) {
   /** Reports `error`, thrown or rejected somewhere the application did not catch. */
   function reportError(error: unknown, kind: 'error' | 'rejection' | 'render', componentStack?: string) {
     if (typeof error === 'object' && error !== null && unreportable.has(error)) {
-      return
-    }
-    if (kind === 'rejection' && (isHTTPError(error) || isNetworkError(error) || isTimeoutError(error))) {
-      // A refusal the page forgot to catch, or a failure the request hooks
-      // already decided on, by its route.
+      console.debug('Anubis error reporter left out a failure it was told is no fault', error)
       return
     }
 
-    const { message, stack } = describeThrown(error)
-    send({
-      kind,
-      message,
-      stack,
-      componentStack,
-      page: currentPage(),
-      build: options.build,
+    guarded(() => {
+      const { message, stack } = describeThrown(error)
+      send({
+        kind,
+        message,
+        stack,
+        componentStack,
+        page: currentPage(),
+        build: options.build,
+      })
     })
   }
 
   /** Reports `response` to `request`, when it is a `5xx` only the browser saw. */
   function reportResponse(request: Request, response: Response) {
-    if (response.status < 500) {
-      return
-    }
-    if (response.headers.has('x-request-id')) {
-      // The application answered it; its server is the one to say why.
-      return
-    }
+    guarded(() => {
+      if (response.status < 500) {
+        return
+      }
+      if (response.headers.has('x-request-id')) {
+        // The application answered it; its server is the one to say why.
+        return
+      }
 
-    const url = new URL(request.url, window.location.href)
-    if (isReportingRoute(url)) {
-      return
-    }
+      const url = new URL(request.url, window.location.href)
+      if (isReportingRoute(url)) {
+        return
+      }
 
-    send({
-      kind: 'request',
-      message: `${request.method} ${url.pathname} answered ${response.status}`,
-      page: currentPage(),
-      build: options.build,
-      request: {
-        method: request.method,
-        path: maskQuery(`${url.pathname}${url.search}`, kept),
-        route: routeOf(url.pathname, routes),
-        status: response.status,
-      },
+      send({
+        kind: 'request',
+        message: `${request.method} ${url.pathname} answered ${response.status}`,
+        page: currentPage(),
+        build: options.build,
+        request: {
+          method: request.method,
+          path: maskQuery(`${url.pathname}${url.search}`, kept),
+          route: routeOf(url.pathname, routes),
+          status: response.status,
+        },
+      })
     })
   }
 
@@ -352,7 +374,7 @@ export function createErrorReporter(options: ErrorReporterOptions) {
     ],
     beforeError: [
       (state: BeforeErrorState) => {
-        noteUnanswered(state)
+        guarded(() => noteUnanswered(state))
         return state.error
       },
     ],
@@ -392,6 +414,17 @@ export function describeThrown(value: unknown): { message: string, stack?: strin
 /** `text` with every URL's query and fragment dropped. */
 function withoutQueries(text: string) {
   return text.replace(URL_QUERY, '$1$2')
+}
+
+/**
+ * `text` cut to `limit` UTF-16 units, with no surrogate left without its other
+ * half: a cut through an emoji, or one the page itself held, would make the
+ * whole report a body the server cannot parse.
+ */
+function clipped(text: string, limit: number) {
+  return text
+    .slice(0, limit)
+    .replace(LONE_SURROGATE, '\uFFFD')
 }
 
 /**

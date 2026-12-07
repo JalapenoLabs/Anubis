@@ -32,6 +32,7 @@ use std::convert::Infallible;
 use std::fmt::{self, Debug, Formatter};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
 use axum::http::header::USER_AGENT;
@@ -435,20 +436,33 @@ impl Intake {
             return record(connection, report).await.map(|_outcome| ());
         }
 
-        connection
+        // Whether this report spent its client's share, which a failure to
+        // record it gives back: the share is for faults recorded.
+        let charged = AtomicBool::new(false);
+        let recorded = connection
             .transaction::<(), diesel::result::Error, _>(async |transaction| {
                 diesel::sql_query(format!("SELECT pg_advisory_xact_lock({ADMISSION_LOCK})"))
                     .execute(transaction)
                     .await?;
                 // Another report may have introduced it while this one waited.
-                if !seen(transaction, &fingerprint).await?
-                    && !self.admits(transaction, client).await?
-                {
-                    return Ok(());
+                if !seen(transaction, &fingerprint).await? {
+                    if !self.admits(transaction, client).await? {
+                        return Ok(());
+                    }
+                    charged.store(true, Ordering::Relaxed);
                 }
                 record(transaction, report).await.map(|_outcome| ())
             })
-            .await
+            .await;
+
+        if recorded.is_err() && charged.into_inner() {
+            self.inner.rate_limit.refund_client_quota(
+                Budget::NewErrorReports,
+                self.inner.new_faults_per_client,
+                client,
+            );
+        }
+        recorded
     }
 
     /// Whether a new fault from `client` fits the window's cap and then the
@@ -528,7 +542,8 @@ async fn send_user_report(
     let mut report = NewUserReport::new(body.kind, &body.message)
         .map_err(|invalid| ApiError::validation(invalid.to_string()))?;
     if let Some(page) = &body.page {
-        report = report.page(page);
+        // Masked as a browser's fault report is: the route is as public.
+        report = report.page(&intake.inner.deployment.mask(page));
     }
     if let Some(build) = &body.build {
         report = report.build(build);

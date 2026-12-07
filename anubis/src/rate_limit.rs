@@ -132,9 +132,10 @@ const ERROR_REPORT_PERIOD: Duration = Duration::from_hours(1);
 /// Charged only for a report whose fingerprint has no row yet, so a client
 /// repeating a known fault never spends it. It sits under the cap on what every
 /// browser together may introduce in the hour
-/// ([`crate::reporting::MAX_NEW_BROWSER_FAULTS`], five), so one address can
+/// ([`crate::reporting::DEFAULT_NEW_BROWSER_FAULTS`], five), so one address can
 /// never take the whole window: a broken release that shows one visitor more
-/// faults than this is heard through the next visitor.
+/// faults than this is heard through the next visitor. An application's intake
+/// may charge it at a quota of its own.
 const NEW_ERROR_REPORTS: u32 = 3;
 
 /// The window [`NEW_ERROR_REPORTS`] is spent over.
@@ -465,6 +466,31 @@ impl RateLimiter {
         self.check_quota(budget, quota, &address.to_string(), Instant::now())
     }
 
+    /// Gives back one request [`RateLimiter::check_client_quota`] charged
+    /// `client`, for work that was charged and then never done, such as a
+    /// new fault whose insert failed.
+    pub(crate) fn refund_client_quota(&self, budget: Budget, quota: u32, client: Option<IpAddr>) {
+        let (true, Some(address), false) = (self.inner.enabled, client, quota == 0) else {
+            return;
+        };
+
+        let key = format!("{}:{address}", budget.prefix());
+        let mut balances = self
+            .inner
+            .balances
+            .lock()
+            .expect("the rate limit map is poisoned");
+        let now = Instant::now();
+        if let Some(arrival) = balances.get_mut(&key) {
+            // One emission interval back, the charge undone; never before now,
+            // which is a full balance already.
+            *arrival = arrival
+                .checked_sub(budget.period() / quota)
+                .unwrap_or(now)
+                .max(now);
+        }
+    }
+
     /// Resolves the address a request is charged to.
     ///
     /// A configured proxy header wins when it carries a usable address, and
@@ -507,6 +533,10 @@ impl RateLimiter {
         if !self.inner.enabled {
             return Ok(());
         }
+        if quota == 0 {
+            // A quota of nothing admits nothing, rather than one a period.
+            return Err(ApiError::too_many_requests(budget.period()));
+        }
 
         let key = format!("{}:{principal}", budget.prefix());
         let mut balances = self
@@ -520,7 +550,7 @@ impl RateLimiter {
         // admitted while that stays within one period of now, which is a
         // burst of `quota` followed by one request per emission interval.
         let arrival = balances.get(&key).copied().unwrap_or(now).max(now);
-        let spent = arrival + budget.period() / quota.max(1);
+        let spent = arrival + budget.period() / quota;
         let ahead = spent.saturating_duration_since(now);
         if ahead > budget.period() {
             return Err(ApiError::too_many_requests(
@@ -661,6 +691,46 @@ mod tests {
 
     fn limiter() -> RateLimiter {
         RateLimiter::new(&RateLimitConfig::default())
+    }
+
+    #[test]
+    fn a_quota_of_nothing_admits_nothing() {
+        let limiter = limiter();
+        let client = Some("198.51.100.7".parse().expect("an address"));
+
+        assert!(
+            limiter
+                .check_client_quota(Budget::NewErrorReports, 0, client)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_refund_gives_back_the_one_charge() {
+        let limiter = limiter();
+        let client = Some("198.51.100.7".parse().expect("an address"));
+        for _ in 0..2 {
+            limiter
+                .check_client_quota(Budget::NewErrorReports, 2, client)
+                .expect("within the quota");
+        }
+        assert!(
+            limiter
+                .check_client_quota(Budget::NewErrorReports, 2, client)
+                .is_err()
+        );
+
+        limiter.refund_client_quota(Budget::NewErrorReports, 2, client);
+
+        limiter
+            .check_client_quota(Budget::NewErrorReports, 2, client)
+            .expect("the refunded charge can be spent again");
+        assert!(
+            limiter
+                .check_client_quota(Budget::NewErrorReports, 2, client)
+                .is_err(),
+            "and only it"
+        );
     }
 
     /// A request carrying a peer address, and optionally a forwarding header.

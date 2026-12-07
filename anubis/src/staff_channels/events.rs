@@ -482,7 +482,7 @@ mod tests {
                 "kind": "bug",
                 "message": "The save button does nothing",
                 "page": "/settings",
-                "version": "1.4.0",
+                "build": "1.4.0",
                 "account_id": "7f0c2b9e-0000-4000-8000-000000000000",
             }),
         );
@@ -491,6 +491,29 @@ mod tests {
         assert_eq!(
             discord["embeds"][0]["description"],
             "The save button does nothing"
+        );
+        let fields: Vec<(&str, &str)> = discord["embeds"][0]["fields"]
+            .as_array()
+            .expect("the fields are a list")
+            .iter()
+            .map(|field| {
+                (
+                    field["name"].as_str().unwrap_or_default(),
+                    field["value"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert!(fields.contains(&("Build", "1.4.0")), "{fields:?}");
+
+        let unquoted = Events::framework().render(
+            USER_REPORT_SUBMITTED,
+            &json!({ "kind": "bug", "message": null, "page": "/settings" }),
+        );
+        assert!(
+            unquoted.to_discord()["embeds"][0]
+                .get("description")
+                .is_none(),
+            "a report announced without its message says nothing of it"
         );
 
         let anonymous = Events::framework().render(

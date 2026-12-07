@@ -1,10 +1,12 @@
 // Copyright © 2026 Jalapeno Labs
 
+import type { Options } from 'ky'
+
 // Utility
 import ky from 'ky'
 
 // Misc
-import { createAnubisApi, createAnubisPlatformApi } from '@jalapenolabs/anubis'
+import { CLIENT_TIMEOUT, createAnubisApi, createAnubisPlatformApi, untimedUploads } from '@jalapenolabs/anubis'
 import { errorReporter } from '../reporting'
 
 // The vite dev server proxies the backend routes; in production the backend
@@ -23,6 +25,24 @@ export const api = createAnubisApi({ hooks: errorReporter.hooks })
 export const platformApi = createAnubisPlatformApi({ hooks: errorReporter.hooks })
 
 /**
+ * What the application's own clients share with the framework's: its wait for
+ * an answer, under the server's own and past the holds a healthy request
+ * meets, an upload left to take as long as its bytes do, and the error
+ * reporter's hooks. ky's own ten seconds would report requests the server was
+ * about to answer as faults.
+ */
+const clientDefaults = {
+  // Application outcomes (403, 404, 400) are modeled responses, not retryable
+  // transport failures.
+  retry: 0,
+  timeout: CLIENT_TIMEOUT,
+  hooks: {
+    ...errorReporter.hooks,
+    init: [ untimedUploads, ...errorReporter.hooks.init ],
+  },
+} satisfies Options
+
+/**
  * The client for the application's own endpoints, mounted under `/account`.
  *
  * Sessions ride on the HttpOnly cookie the framework sets, so no token is
@@ -30,11 +50,8 @@ export const platformApi = createAnubisPlatformApi({ hooks: errorReporter.hooks 
  * and `anubis scaffold model` writes a new one per model it generates.
  */
 export const appClient = ky.create({
+  ...clientDefaults,
   prefix: '/account/',
-  // Application outcomes (403, 404, 400) are modeled responses, not retryable
-  // transport failures.
-  retry: 0,
-  hooks: errorReporter.hooks,
 })
 
 /**
@@ -47,9 +64,8 @@ export const appClient = ky.create({
  * application's own models.
  */
 export const developersClient = ky.create({
+  ...clientDefaults,
   prefix: '/developers/',
-  retry: 0,
-  hooks: errorReporter.hooks,
 })
 
 /** The pagination object every list endpoint returns beside its records. */

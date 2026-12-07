@@ -7,10 +7,18 @@ const MASKED = '[redacted]'
  * `target` (a path, its query, its fragment) as its path and its query with
  * every value masked but those of `kept`. The fragment is dropped.
  *
+ * - A kept parameter keeps its value as sent, unless the value is itself a
+ *   URL with a query or a fragment: `next=/claim-invitation?token=..` keeps
+ *   `/claim-invitation` alone, because the query it nests is no parameter the
+ *   application navigates with.
+ * - Every other value reads `[redacted]`, and so does a part with no `=` at
+ *   all, which can be a token passed as the whole query.
+ *
  * The kept parameters are the ones an application navigates with (a tab, a
  * filter), which reproduce a fault; every other value can be anything a link
  * carried, a reset token included. Names are compared decoded. The server
- * masks the same again with its own list, which is the one that counts.
+ * masks the same again with its own list, which is the one that counts;
+ * `anubis/tests/fixtures/reporting/masking.json` holds the cases both run.
  */
 export function maskQuery(target: string, kept: readonly string[]): string {
   const [ withoutFragment ] = target.split('#')
@@ -25,17 +33,32 @@ export function maskQuery(target: string, kept: readonly string[]): string {
     if (!pair) {
       continue
     }
+
     const equals = pair.indexOf('=')
+    const name = equals < 0
+      ? pair
+      : pair.slice(0, equals)
+    if (!kept.includes(decoded(name) ?? name)) {
+      pairs.push(equals < 0
+        ? MASKED
+        : `${name}=${MASKED}`)
+      continue
+    }
     if (equals < 0) {
-      pairs.push(pair)
+      pairs.push(name)
       continue
     }
 
-    const name = pair.slice(0, equals)
-    const value = kept.includes(decoded(name))
-      ? pair.slice(equals + 1)
-      : MASKED
-    pairs.push(`${name}=${value}`)
+    const value = pair.slice(equals + 1)
+    const decodedValue = decoded(value)
+    if (decodedValue === undefined) {
+      pairs.push(`${name}=${MASKED}`)
+      continue
+    }
+    const [ nestedPath ] = decodedValue.split(/[?#]/)
+    pairs.push(nestedPath === decodedValue
+      ? `${name}=${value}`
+      : `${name}=${encodeURIComponent(nestedPath)}`)
   }
 
   if (!pairs.length) {
@@ -44,13 +67,13 @@ export function maskQuery(target: string, kept: readonly string[]): string {
   return `${path}?${pairs.join('&')}`
 }
 
-/** A query name as it was meant, or as written when it does not decode. */
-function decoded(name: string) {
+/** A query name or value as it was meant, or nothing when it does not decode. */
+function decoded(text: string) {
   try {
-    return decodeURIComponent(name.replace(/\+/g, ' '))
+    return decodeURIComponent(text.replace(/\+/g, ' '))
   }
   catch {
-    return name
+    return undefined
   }
 }
 

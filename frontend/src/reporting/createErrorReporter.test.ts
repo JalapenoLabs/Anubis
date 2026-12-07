@@ -185,6 +185,53 @@ describe('createErrorReporter', () => {
     expect(thrownReport.stack).toContain('https://app.example.com/assets/index-1a2b3c4d.js:4:34')
   })
 
+  it<Context>('should still file a timeout a plain fetch met, which no request hook saw', (context) => {
+    const reporter = createErrorReporter({ build: '1.4.0' })
+
+    reporter.reportError(new DOMException('signal timed out', 'TimeoutError'), 'rejection')
+
+    expect(posted(context.fetchMock)[0].body.message).toBe('TimeoutError: signal timed out')
+  })
+
+  it<Context>('should drop the query of a path an application names itself', (context) => {
+    const reporter = createErrorReporter({ build: '1.4.0' })
+
+    reporter.reportError(new Error('GET /api/invitations/lookup?claim=abc failed'), 'error')
+
+    expect(posted(context.fetchMock)[0].body.message).toBe('Error: GET /api/invitations/lookup failed')
+  })
+
+  it<Context>('should never cut a character in half, which would make the report unreadable', (context) => {
+    const reporter = createErrorReporter({ build: '1.4.0' })
+    // 'Error: ' and 1,992 more units put an emoji's two halves either side of the cut.
+    reporter.reportError(new Error(`${'x'.repeat(1_992)}${'\u{1F600}'.repeat(5)}`), 'error')
+
+    const { message } = posted(context.fetchMock)[0].body
+    expect(message).toHaveLength(2_000)
+    expect(message.endsWith('\uFFFD')).toBe(true)
+  })
+
+  it<Context>('should keep a failing page callback out of the application\'s requests', async (context) => {
+    const reporter = createErrorReporter({
+      build: '1.4.0',
+      page: () => {
+        throw new TypeError('the router is not ready')
+      },
+    })
+    const api = ky.create({
+      prefix: 'http://localhost/',
+      retry: 0,
+      hooks: reporter.hooks,
+      fetch: async () => new Response('{}', { status: 502 }),
+    })
+
+    const error = await api.get('account/teams').json().catch((failure: unknown) => failure)
+
+    expect(error).toBeInstanceOf(HTTPError)
+    expect(() => reporter.reportError(new Error('boom'), 'error')).not.toThrow()
+    expect(context.fetchMock).not.toHaveBeenCalled()
+  })
+
   it<Context>('should keep a huge thrown value small enough to leave the page', (context) => {
     const reporter = createErrorReporter({ build: '1.4.0' })
 
@@ -343,7 +390,7 @@ describe('requests that never got an answer', () => {
 
     expect(posted(context.fetchMock).map((report) => report.body)).toEqual([{
       kind: 'connection',
-      message: 'GET /contests/spring-open?tab=[redacted] got no answer',
+      message: 'GET /contests/spring-open got no answer',
       page: '/dashboard',
       build: '1.4.0',
       unanswered: [{

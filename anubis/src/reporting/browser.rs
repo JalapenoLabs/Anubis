@@ -23,7 +23,7 @@
 //! | Frames from a browser extension (any `*-extension://` scheme) and none of the application's | Code something else put in the page. One beside the application's frames is still filed, as injected code can break the application's |
 //! | Frames at the page's own path and none of the application's, where [`Deployment::inline_script_forbidden`] | The same: script injected inline, by an autoclicker, an automation tool, or the browser |
 //! | A rejection that is exactly `CefSharp`'s `Object Not Found Matching Id:<n>, MethodName:<name>, ParamCount:<n>`, with no stack | An embedded browser (an email scanner opening a link) rejecting a call to an object its host tore down |
-//! | A rejection that is ky's `HTTPError` | A `4xx` is the caller's refusal surfacing where a page forgot to catch it, and a `5xx` is the request report's to decide |
+//! | A rejection that is ky's `HTTPError`, `NetworkError`, or `TimeoutError`, by ky's own words | A `4xx` is the caller's refusal surfacing where a page forgot to catch it; a `5xx` and a request with no answer are the request reports' to decide |
 //! | A chunk that failed to load, from a build other than the deployed one | A tab or a crawler replaying an older bundle. Filed whenever either build is unknown |
 //!
 //! A report with no frames at all is filed: nothing places it outside the
@@ -47,8 +47,8 @@
 //! dropped connection fails every request in flight.
 //!
 //! **A URL's query is never part of a fault.** A message or a stack can name a
-//! request's whole URL (ky's errors do), so every `?` or `#` part of one is
-//! dropped before anything else reads the report.
+//! request's whole URL (ky's errors do) or a path with its query, so every `?`
+//! or `#` part of one is dropped before anything else reads the report.
 //!
 //! # Its facts
 //!
@@ -81,10 +81,14 @@ static BUNDLE_HASH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"-[A-Za-z0-9_-]{8}(\.m?js|\.css)\b").expect("the bundle hash pattern is valid")
 });
 
-/// A URL's query or fragment, up to a frame's `:line:column` or the URL's end.
+/// A URL's query or fragment, up to a frame's `:line:column` or the URL's end:
+/// an absolute URL's, or a path's (`/api/invitations?claim=..`), which an
+/// application's own message can name as easily.
 static URL_QUERY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(https?://[^\s?#'"()]+)[?#][^\s'"()]*?((?::\d+:\d+)?(?:[\s'"()]|$))"#)
-        .expect("the URL query pattern is valid")
+    Regex::new(
+        r#"((?:https?://[^\s?#'"()/]+)?/[^\s?#'"()]*)[?#][^\s'"()]*?((?::[0-9]+:[0-9]+)?(?:[\s'"()]|$))"#,
+    )
+    .expect("the URL query pattern is valid")
 });
 
 /// Where a frame ran: an optional scheme and host, a path, then
@@ -95,7 +99,7 @@ static URL_QUERY: LazyLock<Regex> = LazyLock::new(|| {
 /// script injected inline is located at the page itself, `/` included.
 static FRAME_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:(?P<scheme>[a-zA-Z][a-zA-Z0-9+.\-]*)://[^\s/()@]*)?(?P<path>/[^\s()@?#]*?)(?:[?#][^\s()@]*?)?:\d+:\d+",
+        r"(?:(?P<scheme>[a-zA-Z][a-zA-Z0-9+.\-]*)://[^\s/()@]*)?(?P<path>/[^\s()@?#]*?)(?:[?#][^\s()@]*?)?:[0-9]+:[0-9]+",
     )
     .expect("the frame location pattern is valid")
 });
@@ -119,13 +123,21 @@ static CHUNK_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
 /// `Error` or nothing. Anything else carrying these words is a fault.
 static EMBEDDED_BRIDGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:Error: )?Object Not Found Matching Id:\d+, MethodName:[A-Za-z_$][\w$]*, ParamCount:\d+$",
+        r"^(?:Error: )?Object Not Found Matching Id:[0-9]+, MethodName:[A-Za-z_$][A-Za-z0-9_$]*, ParamCount:[0-9]+$",
     )
     .expect("the embedded browser pattern is valid")
 });
 
-/// How ky's `HTTPError` begins, which is how a rejected one reads once sent.
-const CALLER_REFUSAL: &str = "HTTPError: Request failed with ";
+/// How ky's errors begin, which is how a rejected one reads once sent: an
+/// `HTTPError` (a `4xx` is the caller's refusal surfacing where a page forgot
+/// to catch it, and a `5xx` the request report's to decide), and a
+/// `NetworkError` or `TimeoutError` (the connection report's). Matched by
+/// ky's own words, so a `TimeoutError` a plain `fetch` met is still a fault.
+const KY_REJECTIONS: [&str; 3] = [
+    "HTTPError: Request failed with ",
+    "NetworkError: Request failed due to a network error: ",
+    "TimeoutError: Request timed out: ",
+];
 
 /// What a query value outside the kept parameters reads as.
 const MASKED: &str = "[redacted]";
@@ -297,7 +309,7 @@ pub(crate) enum Dropped {
     BrowserNoise,
     Injected,
     EmbeddedBrowser,
-    CallerRefusal,
+    KyRejection,
     AnotherBuild,
 }
 
@@ -307,7 +319,7 @@ impl Dropped {
             Self::BrowserNoise => "browser noise",
             Self::Injected => "code injected into the page",
             Self::EmbeddedBrowser => "an embedded browser's bridge",
-            Self::CallerRefusal => "a refusal the page did not catch",
+            Self::KyRejection => "a request failure the request reports decide on",
             Self::AnotherBuild => "a chunk from another build",
         }
     }
@@ -344,6 +356,17 @@ pub(crate) struct Arrival<'a> {
     pub received: DateTime<Utc>,
 }
 
+impl Deployment {
+    /// `target` (a path, its query, its fragment) with every query value
+    /// masked but the kept parameters'; see [`masked`].
+    pub(crate) fn mask(&self, target: &str) -> String {
+        match masked(target, &self.kept_query_parameters) {
+            (path, Some(query)) => format!("{path}?{query}"),
+            (path, None) => path.to_owned(),
+        }
+    }
+}
+
 impl BrowserReport {
     /// Why this report is no fault of the application's, if it is not; see
     /// the module docs. Cheap, and asked before anything else is done.
@@ -364,8 +387,11 @@ impl BrowserReport {
             return Some(Dropped::BrowserNoise);
         }
         if self.kind == BrowserFault::Rejection {
-            if message.starts_with(CALLER_REFUSAL) {
-                return Some(Dropped::CallerRefusal);
+            if KY_REJECTIONS
+                .iter()
+                .any(|rejection| message.starts_with(rejection))
+            {
+                return Some(Dropped::KyRejection);
             }
             if stackless && EMBEDDED_BRIDGE.is_match(message) {
                 return Some(Dropped::EmbeddedBrowser);
@@ -489,10 +515,7 @@ impl BrowserReport {
             }
         };
 
-        let page = self.page.as_deref().map(|page| match masked(page, kept) {
-            (path, Some(query)) => format!("{path}?{query}"),
-            (path, None) => path.to_owned(),
-        });
+        let page = self.page.as_deref().map(|page| deployment.mask(page));
         let received = arrival.received.format("%Y-%m-%d %H:%M:%S UTC").to_string();
         let started = deployment
             .instance_started
@@ -603,8 +626,17 @@ fn with_request_facts(report: Report, route: Option<&str>, query: Option<&str>) 
 /// `target`'s path, and its query with every value but `kept`'s masked. Its
 /// fragment is dropped.
 ///
-/// Names are compared decoded, so `tab` keeps `t%61b`'s value too. A value is
-/// kept as sent: a fact passes through redaction like any other text.
+/// - A kept parameter keeps its value as sent (a fact passes through
+///   redaction like any other text), unless the value is itself a URL with a
+///   query or a fragment: `next=/claim-invitation?token=..` keeps
+///   `/claim-invitation` alone, because the query it nests is no parameter the
+///   application navigates with.
+/// - Every other value reads `[redacted]`, and so does a part with no `=` at
+///   all, which can be a token passed as the whole query.
+///
+/// Names are compared decoded, so `tab` keeps `t%61b`'s value too.
+/// `tests/fixtures/reporting/masking.json` holds the cases the browser's copy
+/// runs as well.
 fn masked<'a>(target: &'a str, kept: &[String]) -> (&'a str, Option<String>) {
     let target = target.split('#').next().unwrap_or_default();
     let Some((path, query)) = target.split_once('?') else {
@@ -613,26 +645,43 @@ fn masked<'a>(target: &'a str, kept: &[String]) -> (&'a str, Option<String>) {
 
     let mut masked = String::with_capacity(query.len());
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        if !masked.is_empty() {
+            masked.push('&');
+        }
+
         let (name, value) = match pair.split_once('=') {
             Some((name, value)) => (name, Some(value)),
             None => (pair, None),
         };
-        let decoded = url::form_urlencoded::parse(name.as_bytes())
+        let decoded_name = url::form_urlencoded::parse(name.as_bytes())
             .next()
             .map(|(decoded, _value)| decoded.into_owned())
             .unwrap_or_default();
-
-        if !masked.is_empty() {
-            masked.push('&');
-        }
-        masked.push_str(name);
-        if let Some(value) = value {
-            masked.push('=');
-            if kept.contains(&decoded) {
-                masked.push_str(value);
-            } else {
-                masked.push_str(MASKED);
+        if !kept.contains(&decoded_name) {
+            if value.is_some() {
+                masked.push_str(name);
+                masked.push('=');
             }
+            masked.push_str(MASKED);
+            continue;
+        }
+
+        masked.push_str(name);
+        let Some(value) = value else {
+            continue;
+        };
+        masked.push('=');
+        // Decoded as the value of an unnamed pair, since a nested URL's own
+        // `=` is part of the value.
+        let decoded_value = url::form_urlencoded::parse(format!("={value}").as_bytes())
+            .next()
+            .map(|(_name, decoded)| decoded.into_owned())
+            .unwrap_or_default();
+        match decoded_value.split_once(['?', '#']) {
+            Some((nested_path, _nested)) => {
+                masked.extend(url::form_urlencoded::byte_serialize(nested_path.as_bytes()));
+            }
+            None => masked.push_str(value),
         }
     }
     (path, (!masked.is_empty()).then_some(masked))
@@ -663,7 +712,7 @@ mod tests {
 
     use super::{
         Arrival, BrowserFault, BrowserReport, Deployment, Dropped, FailedRequest,
-        InvalidBrowserReport, NoAnswer, UnansweredRequest,
+        InvalidBrowserReport, NoAnswer, UnansweredRequest, masked,
     };
     use crate::reporting::SourceMaps;
 
@@ -787,6 +836,34 @@ mod tests {
         }
     }
 
+    #[derive(Deserialize)]
+    struct Masking {
+        kept: Vec<String>,
+        cases: Vec<MaskingCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct MaskingCase {
+        name: String,
+        target: String,
+        masked: String,
+    }
+
+    #[test]
+    fn every_shared_masking_case_holds_on_the_server() {
+        let masking: Masking =
+            serde_json::from_str(include_str!("../../tests/fixtures/reporting/masking.json"))
+                .expect("the masking cases parse");
+
+        for case in &masking.cases {
+            let joined = match masked(&case.target, &masking.kept) {
+                (path, Some(query)) => format!("{path}?{query}"),
+                (path, None) => path.to_owned(),
+            };
+            assert_eq!(joined, case.masked, "{}", case.name);
+        }
+    }
+
     #[test]
     fn an_inline_frame_is_the_pages_own_unless_the_deployment_forbids_inline_script() {
         let report = thrown(
@@ -870,7 +947,7 @@ mod tests {
 
         assert_eq!(
             fact(&report, "Page"),
-            Some("/settings?tab=security&reset_token=[redacted]&t%61b=x&flag")
+            Some("/settings?tab=security&reset_token=[redacted]&t%61b=x&[redacted]")
         );
     }
 
@@ -1055,6 +1132,19 @@ mod tests {
                 .contains("https://app.example.com/assets/index-Dosbp4Bq.js:4:34"),
             "a frame keeps its line and column: {}",
             report.detail_text()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_path_an_application_names_loses_its_query_too() {
+        let report = thrown("Error: GET /api/invitations/lookup?claim=abc failed", "")
+            .into_report(&deployment(), &arrival())
+            .await
+            .expect("a thrown error is a report");
+
+        assert_eq!(
+            report.summary(),
+            "Error: GET /api/invitations/lookup failed"
         );
     }
 

@@ -138,8 +138,9 @@ struct Inner {
     index: HashMap<String, PathBuf>,
     /// Parsed maps by script name, least recently used first out.
     parsed: Mutex<Parsed>,
-    /// The one permit to parse a map; see the module docs.
-    parsing: Semaphore,
+    /// The one permit to parse a map; see the module docs. Shared, so a parse
+    /// on the blocking pool holds it until the parse ends.
+    parsing: Arc<Semaphore>,
     /// The build the maps describe, from [`BUILD_FILE`].
     build: Option<String>,
 }
@@ -262,7 +263,7 @@ impl SourceMaps {
             inner: Some(Arc::new(Inner {
                 index,
                 parsed: Mutex::new(Parsed::default()),
-                parsing: Semaphore::new(1),
+                parsing: Arc::new(Semaphore::new(1)),
                 build,
             })),
         })
@@ -275,7 +276,7 @@ impl SourceMaps {
             inner: Some(Arc::new(Inner {
                 index: HashMap::new(),
                 parsed: Mutex::new(Parsed::default()),
-                parsing: Semaphore::new(1),
+                parsing: Arc::new(Semaphore::new(1)),
                 build: Some(build.to_owned()),
             })),
         }
@@ -325,8 +326,8 @@ impl SourceMaps {
             return cached.into_map();
         }
 
-        let Ok(Ok(_permit)) = tokio::time::timeout(PARSE_WAIT, inner.parsing.acquire()).await
-        else {
+        let turn = Arc::clone(&inner.parsing).acquire_owned();
+        let Ok(Ok(permit)) = tokio::time::timeout(PARSE_WAIT, turn).await else {
             tracing::debug!(
                 source_maps.script = %script,
                 "no turn to parse the map for {{source_maps.script}} came in time, so its frames \
@@ -339,14 +340,24 @@ impl SourceMaps {
             return cached.into_map();
         }
 
+        // The parse owns the turn and caches what it finds, so a report
+        // abandoned mid-parse (its client gone, its request timed out) neither
+        // frees the turn while the parse still runs nor throws the work away.
+        let owner = Arc::clone(inner);
         let reading = path.clone();
-        let parsed = tokio::task::spawn_blocking(move || parse(&reading)).await;
-        let loaded = settle(parsed, path);
-        inner
-            .parsed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(script, loaded.clone());
+        let name = script.to_owned();
+        let parsing = tokio::task::spawn_blocking(move || {
+            let _turn = permit;
+            let loaded = parse(&reading);
+            owner.remember(&name, loaded.clone());
+            loaded
+        });
+
+        let loaded = settle(parsing.await, path);
+        if matches!(loaded, Loaded::Unreadable) {
+            // A parser that panicked remembered nothing.
+            inner.remember(script, Loaded::Unreadable);
+        }
         loaded.into_map()
     }
 }
@@ -358,6 +369,14 @@ impl Inner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(script)
+    }
+
+    /// Caches what reading `script`'s map came to.
+    fn remember(&self, script: &str, loaded: Loaded) {
+        self.parsed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(script, loaded);
     }
 }
 
@@ -725,6 +744,33 @@ mod tests {
         assert!(
             inner.cached("index-1a2b3c4d.js").is_none(),
             "a turn that did not come is no verdict on the map"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_abandoned_mid_parse_leaves_the_parse_its_turn_and_its_result() {
+        use futures_util::FutureExt as _;
+
+        let (_scratch, maps) = maps();
+        let inner = maps.inner.as_ref().expect("the maps are indexed");
+
+        // Polled once, as far as the parse, then dropped: its client hung up.
+        let abandoned = maps
+            .mapping()
+            .resolve("    at a (https://app.example.com/assets/index-1a2b3c4d.js:1:20)")
+            .boxed()
+            .now_or_never();
+        drop(abandoned);
+
+        // The turn comes back only once the parse is over, which cached its map.
+        let _turn = inner
+            .parsing
+            .acquire()
+            .await
+            .expect("the permit comes back");
+        assert!(
+            matches!(inner.cached("index-1a2b3c4d.js"), Some(Loaded::Map(_))),
+            "the parse finished and was kept for the next report"
         );
     }
 

@@ -16,11 +16,13 @@ import { dirname, join, relative, resolve } from 'node:path'
 
 export type AnubisBuildOptions = {
   /**
-   * The build's name: whatever changes with each release, such as the
-   * package's version or the commit. The bundle reads it as
-   * `import.meta.env.ANUBIS_BUILD`, and the server reads it beside the maps,
-   * so a report names the build it came from and the server knows the build
-   * it serves from the one place.
+   * The release this build belongs to, such as the package's version. The
+   * build's name is it and when it was built (`0.1.0+lx3k9a2b`), so two
+   * deploys of one release are still two builds: a tab running the first is
+   * told apart from the second however rarely the version is bumped. The
+   * bundle reads the name as `import.meta.env.ANUBIS_BUILD`, and the server
+   * reads it beside the maps, so a report names the build it came from and
+   * the server knows the build it serves from the one place.
    */
   build: string
   /**
@@ -39,9 +41,10 @@ export const BUILD_FILE = 'build.txt'
 /**
  * Names the build, and keeps its source maps out of what is served.
  *
- * - **The build's name** is defined as `import.meta.env.ANUBIS_BUILD`, for the
- *   error reporter's `build`, and written to `build.txt` beside the maps,
- *   where the server reads the build it serves (`SOURCE_MAPS_DIR`).
+ * - **The build's name**, the release and when it was built, is defined as
+ *   `import.meta.env.ANUBIS_BUILD`, for the error reporter's `build`, and
+ *   written to `build.txt` beside the maps, where the server reads the build
+ *   it serves (`SOURCE_MAPS_DIR`).
  * - **Source maps** are built hidden (`build.sourcemap: 'hidden'`), so the
  *   bundle names no map and a browser never asks for one, then every `.map`
  *   the build wrote is moved from the output directory into `directory`,
@@ -61,6 +64,7 @@ export const BUILD_FILE = 'build.txt'
  */
 export function anubisBuild(options: AnubisBuildOptions): Plugin {
   let config: ResolvedConfig | undefined
+  const build = `${options.build}+${Date.now().toString(36)}`
 
   function target() {
     const root = config?.root ?? process.cwd()
@@ -77,7 +81,7 @@ export function anubisBuild(options: AnubisBuildOptions): Plugin {
     config() {
       return {
         build: { sourcemap: 'hidden' },
-        define: { 'import.meta.env.ANUBIS_BUILD': JSON.stringify(options.build) },
+        define: { 'import.meta.env.ANUBIS_BUILD': JSON.stringify(build) },
       }
     },
     configResolved(resolved) {
@@ -91,9 +95,9 @@ export function anubisBuild(options: AnubisBuildOptions): Plugin {
       const from = output.dir ?? outDirectory()
       const moved = await moveSourceMaps(from, target())
       await mkdir(target(), { recursive: true })
-      await writeFile(join(target(), BUILD_FILE), `${options.build}\n`)
+      await writeFile(join(target(), BUILD_FILE), `${build}\n`)
       const shown = relative(process.cwd(), from) || '.'
-      config?.logger.info(`anubis: moved ${moved} source maps of build ${options.build} out of ${shown}`)
+      config?.logger.info(`anubis: moved ${moved} source maps of build ${build} out of ${shown}`)
     },
     closeBundle: {
       order: 'post',

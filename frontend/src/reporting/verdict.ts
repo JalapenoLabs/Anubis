@@ -36,7 +36,7 @@ export type VerdictOptions = {
  * in Chrome's `at fn (url:1:2)` and Firefox's `fn@url:1:2` alike. A script
  * injected inline is located at the page itself, `/` included.
  */
-const FRAME_URL = /(?:([a-zA-Z][a-zA-Z0-9+.-]*):\/\/[^\s/()@]*)?(\/[^\s()@?#]*?)(?:[?#][^\s()@]*?)?:\d+:\d+/
+const FRAME_URL = /(?:([a-zA-Z][a-zA-Z0-9+.-]*):\/\/[^\s/()@]*)?(\/[^\s()@?#]*?)(?:[?#][^\s()@]*?)?:[0-9]+:[0-9]+/
 
 /** A browser extension's scheme, in every browser, `ms-browser-extension` included. */
 const EXTENSION_SCHEME = /^[a-z][a-z0-9+.-]*-extension$/i
@@ -46,10 +46,22 @@ const EXTENSION_SCHEME = /^[a-z][a-z0-9+.-]*-extension$/i
  * Chromium that .NET desktop applications embed, which email security
  * scanners open links in.
  */
-const EMBEDDED_BRIDGE = /^(?:Error: )?Object Not Found Matching Id:\d+, MethodName:[A-Za-z_$][\w$]*, ParamCount:\d+$/
+const EMBEDDED_BRIDGE = new RegExp(
+  '^(?:Error: )?Object Not Found Matching Id:[0-9]+, MethodName:[A-Za-z_$][A-Za-z0-9_$]*, ParamCount:[0-9]+$',
+)
 
-/** How ky's `HTTPError` begins, which is how a rejected one reads once described. */
-const CALLER_REFUSAL = 'HTTPError: Request failed with '
+/**
+ * How ky's errors begin, which is how a rejected one reads once described: an
+ * `HTTPError` (a `4xx` is the caller's refusal surfacing where a page forgot
+ * to catch it, and a `5xx` the request hook's to decide), and a `NetworkError`
+ * or `TimeoutError` (the connection watch's). Matched by ky's own words, so a
+ * `TimeoutError` a plain `fetch` met is still a fault.
+ */
+const KY_REJECTIONS = [
+  'HTTPError: Request failed with ',
+  'NetworkError: Request failed due to a network error: ',
+  'TimeoutError: Request timed out: ',
+]
 
 /**
  * Whether `report` is the application's fault, and so worth sending.
@@ -62,9 +74,9 @@ const CALLER_REFUSAL = 'HTTPError: Request failed with '
  *   forbidden, one at the page's own path. Injected code beside the
  *   application's is kept, because it can break the application's.
  * - A rejection that is exactly CefSharp's bridge refusal, with no stack.
- * - A rejection that is ky's `HTTPError`: a `4xx` is the caller's refusal
- *   surfacing where a page forgot to catch it, and a `5xx` is the request
- *   hook's to decide.
+ * - A rejection that is ky's `HTTPError`, `NetworkError`, or `TimeoutError`,
+ *   by ky's own words: a `4xx` is the caller's refusal surfacing where a page
+ *   forgot to catch it, and the rest are the request hooks' to decide.
  *
  * A report with no frames at all is kept: nothing places it outside the
  * application's code.
@@ -83,7 +95,7 @@ export function isApplicationFault(report: VerdictReport, options: VerdictOption
     return false
   }
   if (report.kind === 'rejection') {
-    if (message.startsWith(CALLER_REFUSAL)) {
+    if (KY_REJECTIONS.some((rejection) => message.startsWith(rejection))) {
       return false
     }
     if (stackless && EMBEDDED_BRIDGE.test(message)) {

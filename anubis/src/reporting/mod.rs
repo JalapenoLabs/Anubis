@@ -22,7 +22,7 @@
 //! | [`Filer`] | Runs [`FileErrorReport`] jobs against a [`Tracker`]. Register it on a [`crate::jobs::Worker`]. |
 //! | [`Tracker`] | The seam: where issues go. [`github::GitHub`] is one implementation. |
 //! | [`ErrorLayer`], [`install_panic_hook`], [`instrument`] | Capture: `ERROR` events, panics, and `500`s nobody logged. |
-//! | [`router`], [`Intake`] | `POST /reporting/errors` for a browser's faults and `POST /reporting/user-reports` for people's reports. |
+//! | [`errors_router`], [`user_reports_router`], [`Intake`] | `POST /reporting/errors` for a browser's faults and `POST /reporting/user-reports` for people's reports, mountable apart. |
 //! | [`SourceMaps`] | The frontend build's source maps, which map a browser's stack back to source before it is fingerprinted. |
 //! | [`turnstile::Turnstile`] | Verifies the Cloudflare Turnstile token a report from someone not signed in carries. |
 //! | [`submit_user_report`], [`FileUserReport`] | Stores a person's report and files it, through the same [`Tracker`]. |
@@ -42,7 +42,11 @@
 //! let intake = Intake::builder(pool.clone(), &credentials, &rate_limit)
 //!     .source_maps(SourceMaps::open(&source_maps_dir)?)
 //!     .build();
-//! let app = app.nest("/reporting", anubis::reporting::router(intake));
+//! let app = app.nest(
+//!     "/reporting",
+//!     anubis::reporting::errors_router(intake.clone())
+//!         .merge(anubis::reporting::user_reports_router(intake)),
+//! );
 //!
 //! // ...and on the job worker, in one process only:
 //! let filer = Filer::new(pool.clone(), Arc::new(GitHub::new(credentials)), "My product");

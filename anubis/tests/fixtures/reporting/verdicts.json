@@ -181,6 +181,33 @@
       }
     },
     {
+      "name": "a lost connection the page forgot to catch, which the connection report decides on",
+      "filed": false,
+      "report": {
+        "kind": "rejection",
+        "message": "NetworkError: Request failed due to a network error: GET https://app.example.com/account/teams",
+        "page": "/teams"
+      }
+    },
+    {
+      "name": "a ky timeout the page forgot to catch",
+      "filed": false,
+      "report": {
+        "kind": "rejection",
+        "message": "TimeoutError: Request timed out: GET https://app.example.com/account/slow",
+        "page": "/teams"
+      }
+    },
+    {
+      "name": "a timeout a plain fetch met, which no request report saw",
+      "filed": true,
+      "report": {
+        "kind": "rejection",
+        "message": "TimeoutError: signal timed out",
+        "page": "/teams"
+      }
+    },
+    {
       "name": "a chunk from the build before the deployed one",
       "filed": false,
       "server_only": true,

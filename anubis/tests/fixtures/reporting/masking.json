@@ -1,0 +1,18 @@
+{
+  "about": "How a page's or a failed request's query is masked before it is filed. The server (anubis::reporting::browser) and the browser's reporter (@jalapenolabs/anubis, maskQuery) both run every case, so the two copies cannot drift.",
+  "kept": ["tab", "next"],
+  "cases": [
+    { "name": "a kept parameter keeps its value", "target": "/settings?tab=security", "masked": "/settings?tab=security" },
+    { "name": "every other value is masked", "target": "/settings?tab=security&reset_token=abc", "masked": "/settings?tab=security&reset_token=[redacted]" },
+    { "name": "names are compared decoded", "target": "/x?t%61b=x", "masked": "/x?t%61b=x" },
+    { "name": "a part with no = can be a token itself", "target": "/s/abc?3f9a0c1e7b2d4f6a8c0e2b4d6f8a0c1e", "masked": "/s/abc?[redacted]" },
+    { "name": "a kept name alone stays", "target": "/x?tab", "masked": "/x?tab" },
+    { "name": "a kept URL keeps its path, not the query it nests", "target": "/sign-in?next=%2Fclaim-invitation%3Ftoken%3D9f2c4e6a8b0d", "masked": "/sign-in?next=%2Fclaim-invitation" },
+    { "name": "a kept URL written with a literal ?", "target": "/sign-in?next=/device?user_code=ABCD-EFGH", "masked": "/sign-in?next=%2Fdevice" },
+    { "name": "a kept URL's fragment goes too", "target": "/sign-in?next=%2Fdocs%23token%3Dabc", "masked": "/sign-in?next=%2Fdocs" },
+    { "name": "the fragment is dropped", "target": "/x?tab=a#token=1", "masked": "/x?tab=a" },
+    { "name": "an empty query is nothing", "target": "/settings?", "masked": "/settings" },
+    { "name": "a path without a query is as it was", "target": "/settings", "masked": "/settings" },
+    { "name": "a name that does not decode is masked", "target": "/x?%E0%A4%A=1", "masked": "/x?%E0%A4%A=[redacted]" }
+  ]
+}
