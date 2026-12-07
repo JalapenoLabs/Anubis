@@ -1,13 +1,16 @@
 // Copyright © 2026 Jalapeno Labs
 
 // Core
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 // Misc
-import { anubisSourceMaps, moveSourceMaps } from './vite'
+import type { Plugin } from 'vite'
+
+// Misc
+import { anubisBuild, moveSourceMaps } from './vite'
 
 type Context = {
   scratch: string
@@ -48,9 +51,33 @@ describe('moveSourceMaps', () => {
   })
 })
 
-describe('anubisSourceMaps', () => {
-  it('should build hidden maps, and only when building', () => {
-    const plugin = anubisSourceMaps()
+/** Calls one of `plugin`'s hooks the way Vite does, whatever shape it has. */
+async function call(plugin: Plugin, name: 'buildStart' | 'writeBundle' | 'closeBundle', ...args: unknown[]) {
+  const hook = plugin[name] as unknown
+  const handler = typeof hook === 'function'
+    ? hook
+    : (hook as { handler: (...args: unknown[]) => unknown }).handler
+  return handler.call({} as never, ...args)
+}
+
+/** `plugin`, resolved against a Vite root of `root`. */
+function resolved(plugin: Plugin, root: string) {
+  const hook = plugin.configResolved as (config: unknown) => void
+  hook.call({} as never, { root, build: { outDir: 'dist' }, logger: { info() {} }})
+  return plugin
+}
+
+describe('anubisBuild', () => {
+  beforeEach<Context>(async (context) => {
+    context.scratch = await mkdtemp(join(tmpdir(), 'anubis-build-'))
+  })
+
+  afterEach<Context>(async (context) => {
+    await rm(context.scratch, { recursive: true, force: true })
+  })
+
+  it('should build hidden maps and name the build, and only when building', () => {
+    const plugin = anubisBuild({ build: '1.4.0' })
 
     expect(plugin.apply).toBe('build')
     const config = plugin.config
@@ -58,7 +85,35 @@ describe('anubisSourceMaps', () => {
     if (typeof config === 'function') {
       expect(config.call({} as never, {}, { command: 'build', mode: 'production' })).toEqual({
         build: { sourcemap: 'hidden' },
+        define: { 'import.meta.env.ANUBIS_BUILD': '"1.4.0"' },
       })
     }
+  })
+
+  it<Context>('should write the build beside the maps, where the server reads it', async (context) => {
+    const dist = join(context.scratch, 'dist')
+    await mkdir(join(dist, 'assets'), { recursive: true })
+    await writeFile(join(dist, 'assets', 'index-1a2b.js'), 'throw 1')
+    await writeFile(join(dist, 'assets', 'index-1a2b.js.map'), '{}')
+    const plugin = resolved(anubisBuild({ build: '1.4.0' }), context.scratch)
+
+    await call(plugin, 'writeBundle', { dir: dist })
+    await call(plugin, 'closeBundle')
+
+    const maps = join(context.scratch, 'sourcemaps')
+    expect(await filesUnder(maps)).toEqual([ 'assets/index-1a2b.js.map', 'build.txt' ])
+    expect(await readFile(join(maps, 'build.txt'), 'utf8')).toBe('1.4.0\n')
+  })
+
+  it<Context>('should fail the build when something writes a map back where it is served', async (context) => {
+    const dist = join(context.scratch, 'dist')
+    await mkdir(join(dist, 'assets'), { recursive: true })
+    const plugin = resolved(anubisBuild({ build: '1.4.0' }), context.scratch)
+    await call(plugin, 'writeBundle', { dir: dist })
+
+    // A later plugin, after this one moved the maps.
+    await writeFile(join(dist, 'assets', 'vendor-5e6f.js.map'), '{}')
+
+    await expect(call(plugin, 'closeBundle')).rejects.toThrow('vendor-5e6f.js.map')
   })
 })

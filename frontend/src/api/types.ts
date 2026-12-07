@@ -942,8 +942,8 @@ export type UserReportRequest = {
   message: string
   /** The page it was written on; its path only, never its query. */
   page?: string
-  /** The application's version, as the build stamped it. */
-  version?: string
+  /** The build the bundle was stamped with (`import.meta.env.ANUBIS_BUILD`). */
+  build?: string
   /**
    * Where someone not signed in would like a reply. Ignored for a signed-in
    * report, whose reply goes to the account.

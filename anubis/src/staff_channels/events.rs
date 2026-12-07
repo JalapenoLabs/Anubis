@@ -338,8 +338,8 @@ fn user_report_submitted(payload: &JsonValue) -> ChatMessage {
     if let Some(page) = text(payload, "page") {
         message = message.field("Page", page);
     }
-    if let Some(version) = text(payload, "version") {
-        message = message.field("Version", version);
+    if let Some(build) = text(payload, "build") {
+        message = message.field("Build", build);
     }
     let from = text(payload, "account_id").unwrap_or("Not signed in");
     message.field("Account", from)

@@ -297,6 +297,7 @@ impl Budget {
     }
 
     /// Returns how long a spent key waits to regain one request.
+    #[cfg(test)]
     fn emission_interval(self) -> Duration {
         self.period() / self.quota()
     }
@@ -426,6 +427,21 @@ impl RateLimiter {
         budget: Budget,
         client: Option<IpAddr>,
     ) -> Result<(), ApiError> {
+        self.check_client_quota(budget, budget.quota(), client)
+    }
+
+    /// Charges one request from `client` against `budget`, at `quota` a
+    /// [`Budget::period`] rather than the budget's own: for a budget an
+    /// application tunes, such as the new faults one browser may introduce.
+    ///
+    /// # Errors
+    /// Returns a `429` [`ApiError`] carrying the wait once the budget is spent.
+    pub(crate) fn check_client_quota(
+        &self,
+        budget: Budget,
+        quota: u32,
+        client: Option<IpAddr>,
+    ) -> Result<(), ApiError> {
         if !self.inner.enabled {
             return Ok(());
         }
@@ -446,7 +462,7 @@ impl RateLimiter {
             return Ok(());
         };
 
-        self.check(budget, &address.to_string(), Instant::now())
+        self.check_quota(budget, quota, &address.to_string(), Instant::now())
     }
 
     /// Resolves the address a request is charged to.
@@ -477,6 +493,17 @@ impl RateLimiter {
     /// Taking the clock as an argument keeps the accounting testable without
     /// sleeping through a period.
     fn check(&self, budget: Budget, principal: &str, now: Instant) -> Result<(), ApiError> {
+        self.check_quota(budget, budget.quota(), principal, now)
+    }
+
+    /// [`RateLimiter::check`] at `quota` a period rather than the budget's own.
+    fn check_quota(
+        &self,
+        budget: Budget,
+        quota: u32,
+        principal: &str,
+        now: Instant,
+    ) -> Result<(), ApiError> {
         if !self.inner.enabled {
             return Ok(());
         }
@@ -493,7 +520,7 @@ impl RateLimiter {
         // admitted while that stays within one period of now, which is a
         // burst of `quota` followed by one request per emission interval.
         let arrival = balances.get(&key).copied().unwrap_or(now).max(now);
-        let spent = arrival + budget.emission_interval();
+        let spent = arrival + budget.period() / quota.max(1);
         let ahead = spent.saturating_duration_since(now);
         if ahead > budget.period() {
             return Err(ApiError::too_many_requests(

@@ -23,7 +23,8 @@ function recordingReporter() {
     install: () => () => undefined,
     reportError,
     reportResponse: vi.fn(),
-    hooks: {},
+    hooks: { init: [], afterResponse: [], beforeError: []},
+    lazyWithReload: vi.fn() as unknown as ErrorReporter['lazyWithReload'],
   }
   return { reporter, reportError }
 }

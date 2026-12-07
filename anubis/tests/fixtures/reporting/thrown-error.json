@@ -3,5 +3,5 @@
   "message": "TypeError: Cannot read properties of undefined (reading 'length')",
   "stack": "TypeError: Cannot read properties of undefined (reading 'length')\n    at N (https://app.example.com/assets/index-Dosbp4Bq.js:4:34)\n    at HTMLButtonElement.<anonymous> (https://app.example.com/assets/index-Dosbp4Bq.js:4:164)",
   "page": "/teams/7f0c2b9e-1d3a-4c5e-8f60-1a2b3c4d5e6f/dashboard",
-  "version": "1.4.0"
+  "build": "1.4.0"
 }

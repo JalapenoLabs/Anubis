@@ -3,7 +3,7 @@
 import type { Plugin, ResolvedConfig } from 'vite'
 
 // Core
-import { copyFile, mkdir, readdir, rename, rm } from 'node:fs/promises'
+import { copyFile, mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve } from 'node:path'
 
 /**
@@ -14,7 +14,15 @@ import { dirname, join, relative, resolve } from 'node:path'
  * build time, and the package's main entry runs in the browser.
  */
 
-export type AnubisSourceMapsOptions = {
+export type AnubisBuildOptions = {
+  /**
+   * The build's name: whatever changes with each release, such as the
+   * package's version or the commit. The bundle reads it as
+   * `import.meta.env.ANUBIS_BUILD`, and the server reads it beside the maps,
+   * so a report names the build it came from and the server knows the build
+   * it serves from the one place.
+   */
+  build: string
   /**
    * Where the maps go, relative to the Vite root. Defaults to `sourcemaps`,
    * beside `dist`; point the server's `SOURCE_MAPS_DIR` at the same place.
@@ -25,23 +33,33 @@ export type AnubisSourceMapsOptions = {
 /** Where the maps go when nothing else is said, relative to the Vite root. */
 export const DEFAULT_SOURCE_MAPS_DIRECTORY = 'sourcemaps'
 
+/** The file beside the maps naming the build, which the server reads. */
+export const BUILD_FILE = 'build.txt'
+
 /**
- * Builds source maps, and keeps them out of what is served.
+ * Names the build, and keeps its source maps out of what is served.
  *
- * Sets `build.sourcemap` to `'hidden'`, so the bundle names no map and a
- * browser never asks for one, then moves every `.map` the build wrote from
- * the output directory into `directory`, keeping its relative path. The
- * server reads them there (`SOURCE_MAPS_DIR`) to map a browser's stack back
- * to source before a fault is filed; nothing serves them, so the
- * application's source is never published with its bundle.
+ * - **The build's name** is defined as `import.meta.env.ANUBIS_BUILD`, for the
+ *   error reporter's `build`, and written to `build.txt` beside the maps,
+ *   where the server reads the build it serves (`SOURCE_MAPS_DIR`).
+ * - **Source maps** are built hidden (`build.sourcemap: 'hidden'`), so the
+ *   bundle names no map and a browser never asks for one, then every `.map`
+ *   the build wrote is moved from the output directory into `directory`,
+ *   keeping its relative path. The server maps a browser's stack back to
+ *   source through them before a fault is filed; nothing serves them, so the
+ *   application's source is never published with its bundle.
+ * - **A map left behind fails the build.** Once every plugin has written, the
+ *   output directory is searched again, so a later step that adds a map back
+ *   is caught here rather than in production.
  *
  * ```ts
- * import { anubisSourceMaps } from '@jalapenolabs/anubis/vite'
+ * import { anubisBuild } from '@jalapenolabs/anubis/vite'
+ * import { version } from './package.json'
  *
- * export default defineConfig({ plugins: [react(), anubisSourceMaps()] })
+ * export default defineConfig({ plugins: [react(), anubisBuild({ build: version })] })
  * ```
  */
-export function anubisSourceMaps(options: AnubisSourceMapsOptions = {}): Plugin {
+export function anubisBuild(options: AnubisBuildOptions): Plugin {
   let config: ResolvedConfig | undefined
 
   function target() {
@@ -49,11 +67,18 @@ export function anubisSourceMaps(options: AnubisSourceMapsOptions = {}): Plugin 
     return resolve(root, options.directory ?? DEFAULT_SOURCE_MAPS_DIRECTORY)
   }
 
+  function outDirectory() {
+    return resolve(config?.root ?? process.cwd(), config?.build.outDir ?? 'dist')
+  }
+
   return {
-    name: 'anubis-source-maps',
+    name: 'anubis-build',
     apply: 'build',
     config() {
-      return { build: { sourcemap: 'hidden' }}
+      return {
+        build: { sourcemap: 'hidden' },
+        define: { 'import.meta.env.ANUBIS_BUILD': JSON.stringify(options.build) },
+      }
     },
     configResolved(resolved) {
       config = resolved
@@ -63,9 +88,37 @@ export function anubisSourceMaps(options: AnubisSourceMapsOptions = {}): Plugin 
       await rm(target(), { recursive: true, force: true })
     },
     async writeBundle(output) {
-      const outDirectory = output.dir ?? resolve(config?.root ?? process.cwd(), config?.build.outDir ?? 'dist')
-      const moved = await moveSourceMaps(outDirectory, target())
-      config?.logger.info(`anubis: moved ${moved} source maps out of ${relative(process.cwd(), outDirectory) || '.'}`)
+      const from = output.dir ?? outDirectory()
+      const moved = await moveSourceMaps(from, target())
+      await mkdir(target(), { recursive: true })
+      await writeFile(join(target(), BUILD_FILE), `${options.build}\n`)
+      const shown = relative(process.cwd(), from) || '.'
+      config?.logger.info(`anubis: moved ${moved} source maps of build ${options.build} out of ${shown}`)
+    },
+    closeBundle: {
+      order: 'post',
+      sequential: true,
+      async handler() {
+        let left: string[]
+        try {
+          left = await mapsUnder(outDirectory())
+        }
+        catch (error) {
+          // A build that failed before writing has no output to search.
+          const isMissing = error instanceof Error && 'code' in error && error.code === 'ENOENT'
+          if (!isMissing) {
+            throw error
+          }
+          console.debug('anubis: no build output to search for source maps', outDirectory())
+          return
+        }
+        if (left.length) {
+          throw new Error(
+            `anubis: ${left.length} source maps would be served with the bundle (${left.join(', ')}). `
+            + 'Something after anubisBuild() wrote them; it must not.',
+          )
+        }
+      },
     },
   }
 }

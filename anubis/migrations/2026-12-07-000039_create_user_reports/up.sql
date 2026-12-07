@@ -12,9 +12,9 @@ CREATE TABLE user_reports (
     -- redacted copy; this is what a reply is written against.
     message TEXT NOT NULL CHECK (char_length(message) BETWEEN 1 AND 5000),
     -- Where it was sent from, as the browser said: the page's path, the
-    -- application's version, and the user agent.
+    -- build its bundle was stamped with, and the user agent.
     page TEXT,
-    app_version TEXT,
+    build TEXT,
     browser TEXT,
     -- The signed-in account that sent it, whose own address a reply goes to.
     -- A report outlives its account, as an audit row does.

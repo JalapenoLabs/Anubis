@@ -62,7 +62,7 @@ describe('FeedbackModal', () => {
         kind: 'bug',
         message: 'Saving does nothing.',
         page: '/settings/profile',
-        version: 'development',
+        build: 'development',
       },
     }])
     expect(window.sessionStorage.getItem('anubis-starter:feedback-draft')).toBeNull()

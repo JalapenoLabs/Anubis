@@ -777,13 +777,13 @@ plans:
                 "/webhooks",
                 crate::billing::webhook_router(pool.clone(), &credentials),
             )
-            .nest(
-                "/reporting",
-                crate::reporting::router(
+            .nest("/reporting", {
+                let intake =
                     crate::reporting::Intake::builder(pool.clone(), &credentials, &rate_limit)
-                        .build(),
-                ),
-            )
+                        .build();
+                crate::reporting::errors_router(intake.clone())
+                    .merge(crate::reporting::user_reports_router(intake))
+            })
             .nest("/platform", crate::credentials::router(credentials.clone()))
             .nest(
                 "/platform",

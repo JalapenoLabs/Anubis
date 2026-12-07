@@ -556,7 +556,7 @@ impl Filer {
                     kind,
                     message: &row.message,
                     page: row.page.as_deref(),
-                    version: row.app_version.as_deref(),
+                    build: row.build.as_deref(),
                     browser: row.browser.as_deref(),
                     account_id: row.user_id,
                     product: &self.product,

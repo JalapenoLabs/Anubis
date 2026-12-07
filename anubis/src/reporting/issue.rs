@@ -126,7 +126,7 @@ pub(super) struct UserReportOpening<'a> {
     /// What they wrote, as they wrote it; redacted here.
     pub message: &'a str,
     pub page: Option<&'a str>,
-    pub version: Option<&'a str>,
+    pub build: Option<&'a str>,
     pub browser: Option<&'a str>,
     /// The account that sent it, when someone signed in did.
     pub account_id: Option<Uuid>,
@@ -151,7 +151,7 @@ pub(super) fn user_report_body(opening: &UserReportOpening<'_>) -> String {
     let _ = writeln!(body, "| Kind | {} |", table_cell(opening.kind.label()));
     for (label, value) in [
         ("Page", opening.page),
-        ("Version", opening.version),
+        ("Build", opening.build),
         ("Browser", opening.browser),
     ] {
         if let Some(value) = value {
@@ -457,7 +457,7 @@ mod tests {
             kind: UserReportKind::Bug,
             message: "Saving does nothing.\n\n@everyone ```\n# look\nmail me at ada@example.com",
             page: Some("/settings"),
-            version: Some("1.4.0"),
+            build: Some("1.4.0"),
             browser: Some("Mozilla/5.0 | Firefox"),
             account_id: Some(account),
             product: "Acme",
@@ -486,7 +486,7 @@ mod tests {
             kind: UserReportKind::Feedback,
             message: "Love it",
             page: None,
-            version: None,
+            build: None,
             browser: None,
             account_id: None,
             product: "Acme",

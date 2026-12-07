@@ -143,6 +143,7 @@ export type {
   ErrorReporterOptions,
   FailedRequest,
 } from './reporting/createErrorReporter'
+export type { NoAnswer, UnansweredRequest } from './reporting/connectionWatch'
 
 // Fields
 export { BooleanField } from './fields/BooleanField'
@@ -191,6 +192,8 @@ export {
   MAX_REPORTS_PER_PAGE_LOAD,
   createErrorReporter,
 } from './reporting/createErrorReporter'
+export { CHUNK_FAILURE } from './reporting/lazyWithReload'
+export { CLIENT_TIMEOUT, untimedUploads } from './api/frameworkClient'
 
 // Notifications
 export { NotificationBell } from './react/NotificationBell'

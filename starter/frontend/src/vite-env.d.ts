@@ -1,6 +1,9 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
-  /** This build's version, stamped from `package.json` by `vite.config.ts`. */
-  readonly VITE_APP_VERSION?: string
+  /**
+   * This build's name, which `anubisBuild()` in `vite.config.ts` stamps from
+   * `package.json`'s version. Absent under the development server.
+   */
+  readonly ANUBIS_BUILD?: string
 }

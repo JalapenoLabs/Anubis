@@ -40,6 +40,12 @@ static GLOBAL: MiMalloc = MiMalloc;
 /// without a database.
 const EXPORT_OPENAPI: &str = "openapi";
 
+/// The query parameters whose values a browser's error report keeps: the ones
+/// the frontend navigates with (`urls.ts`), which reproduce a fault. Every
+/// other value, a reset token or a device's code among them, is masked. The
+/// frontend's reporter keeps the same; this copy is the one that counts.
+const KEPT_QUERY_PARAMETERS: [&str; 3] = ["next", "error", "result"];
+
 #[tokio::main]
 #[expect(
     clippy::too_many_lines,
@@ -120,7 +126,16 @@ async fn main() {
     // the credentials store holds. See docs/reporting.md.
     let intake = reporting::Intake::builder(pool.clone(), &credentials, &rate_limit)
         .source_maps(source_maps(&config))
-        .build();
+        .server_build(env!("CARGO_PKG_VERSION"))
+        .kept_query_parameters(KEPT_QUERY_PARAMETERS);
+    // The framework's policy (`script-src 'self'`) governs the page only when
+    // this process serves it; behind Vite's development server, which runs
+    // inline script of its own, a frame at the page's path is the page's.
+    let intake = if config.spa_dir.is_some() {
+        intake.inline_script_forbidden().build()
+    } else {
+        intake.build()
+    };
 
     // The application's own webhook events and its say over new endpoints,
     // shared by the Developers routes and the worker's deliverer so an event
@@ -225,8 +240,12 @@ async fn main() {
         )
         .merge(connected_clients(&pool, &config, &rate_limit))
         // A browser's faults at /reporting/errors, and feedback and bug
-        // reports at /reporting/user-reports.
-        .nest("/reporting", reporting::router(intake))
+        // reports at /reporting/user-reports. An application with a feedback
+        // system of its own mounts the first alone.
+        .nest(
+            "/reporting",
+            reporting::errors_router(intake.clone()).merge(reporting::user_reports_router(intake)),
+        )
         // Incoming webhooks from third parties. Unauthenticated on purpose,
         // and mounted outside /account so no guard ever asks a provider for a
         // session it does not have.

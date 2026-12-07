@@ -29,7 +29,7 @@ import {
 } from '@heroui/react'
 
 // Misc
-import { APP_VERSION } from '../reporting'
+import { BUILD } from '../reporting'
 import { UrlTree, getUrlWithDestination } from '../urls'
 
 type Props = {
@@ -80,7 +80,7 @@ function readDraft(): Draft {
  * Sends feedback or a bug report from wherever the person is.
  *
  * The report is filed as an issue of its own, naming the account and never
- * its address, with the page it was written on and this build's version. A
+ * its address, with the page it was written on and this build's name. A
  * draft survives a reload until it is sent.
  */
 export function FeedbackModal(props: Props) {
@@ -129,7 +129,7 @@ export function FeedbackModal(props: Props) {
         kind: draft.kind,
         message: draft.message.trim(),
         page: location.pathname,
-        version: APP_VERSION,
+        build: BUILD,
       })
       try {
         window.sessionStorage.removeItem(DRAFT_KEY)

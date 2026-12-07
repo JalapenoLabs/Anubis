@@ -31,8 +31,8 @@ use anubis::rate_limit::{RateLimitConfig, RateLimiter};
 use anubis::reporting::github::{Credentials, CredentialsFuture, GitHub, Target, Usage};
 use anubis::reporting::turnstile::Turnstile;
 use anubis::reporting::{
-    FileErrorReport, FileUserReport, FiledIssue, Filer, Intake, MAX_ISSUES_PER_WINDOW,
-    MAX_NEW_BROWSER_FAULTS, NewIssue, Outcome, Report, Reporter, Source, SourceMaps, Tracker,
+    DEFAULT_NEW_BROWSER_FAULTS, FileErrorReport, FileUserReport, FiledIssue, Filer, Intake,
+    MAX_ISSUES_PER_WINDOW, NewIssue, Outcome, Report, Reporter, Source, SourceMaps, Tracker,
     TrackerError, TrackerFuture, record,
 };
 use anubis::roles::RoleSet;
@@ -853,7 +853,11 @@ fn reporting_routes(
         .source_maps(maps)
         .turnstile(Turnstile::with_url(siteverify))
         .build();
-    Router::new().nest("/reporting", anubis::reporting::router(intake))
+    Router::new().nest(
+        "/reporting",
+        anubis::reporting::errors_router(intake.clone())
+            .merge(anubis::reporting::user_reports_router(intake)),
+    )
 }
 
 /// Posts `body` to `path` from the client at `address`, signed in as `session` or not.
@@ -923,7 +927,7 @@ fn invented_fault(index: usize) -> JsonValue {
         // Words rather than digits, which normalization would merge.
         "message": format!("Error: invented {}", "x".repeat(index + 1)),
         "page": "/dashboard",
-        "version": "1.4.0",
+        "build": "1.4.0",
     })
 }
 
@@ -990,7 +994,7 @@ async fn a_thrown_error_in_the_browser_becomes_one_issue_with_its_repeats_counte
         body.contains("src/boom.ts:3:"),
         "the stack is filed against source, through the build's map: {body}"
     );
-    assert!(body.contains("| Version | `1.4.0` |"), "{body}");
+    assert!(body.contains("| Build | `1.4.0` |"), "{body}");
     assert!(
         body.contains("Chrome/141.0"),
         "the browser comes from the request: {body}"
@@ -1062,7 +1066,7 @@ async fn invented_browser_faults_never_take_the_issue_slots_server_faults_need()
     }
     assert_eq!(
         count(&mut connection).await,
-        MAX_NEW_BROWSER_FAULTS,
+        i64::from(DEFAULT_NEW_BROWSER_FAULTS),
         "the window's cap across every browser"
     );
 
@@ -1087,7 +1091,7 @@ async fn invented_browser_faults_never_take_the_issue_slots_server_faults_need()
 
     // The starvation case: with every browser filing queued, a server fault
     // still has issue slots left in the hour.
-    const { assert!(MAX_NEW_BROWSER_FAULTS < MAX_ISSUES_PER_WINDOW) };
+    const { assert!((DEFAULT_NEW_BROWSER_FAULTS as i64) < MAX_ISSUES_PER_WINDOW) };
     let outcome = record(
         &mut connection,
         &Report::new(
@@ -1199,7 +1203,7 @@ async fn a_bug_report_becomes_its_own_issue_and_names_only_the_account() {
             "kind": "bug",
             "message": "Saving the settings does nothing.\nI clicked Save twice.",
             "page": "/settings/profile",
-            "version": "1.4.0",
+            "build": "1.4.0",
             "email": "ignored-for-an-account@example.com",
         }),
         "198.51.100.20",
@@ -1465,7 +1469,10 @@ async fn a_report_the_window_drops_never_spends_its_clients_share() {
         )
         .await;
     }
-    assert_eq!(count(&mut connection).await, MAX_NEW_BROWSER_FAULTS);
+    assert_eq!(
+        count(&mut connection).await,
+        i64::from(DEFAULT_NEW_BROWSER_FAULTS)
+    );
 
     // A visitor whose new faults the full window turns away...
     for index in 100..103 {
@@ -1478,7 +1485,10 @@ async fn a_report_the_window_drops_never_spends_its_clients_share() {
         )
         .await;
     }
-    assert_eq!(count(&mut connection).await, MAX_NEW_BROWSER_FAULTS);
+    assert_eq!(
+        count(&mut connection).await,
+        i64::from(DEFAULT_NEW_BROWSER_FAULTS)
+    );
 
     // ...still has its whole share once the window moves on.
     diesel::sql_query("UPDATE error_reports SET first_seen_at = now() - interval '2 hours'")
@@ -1497,9 +1507,186 @@ async fn a_report_the_window_drops_never_spends_its_clients_share() {
     }
     assert_eq!(
         count(&mut connection).await,
-        MAX_NEW_BROWSER_FAULTS + 3,
+        i64::from(DEFAULT_NEW_BROWSER_FAULTS) + 3,
         "the visitor the window turned away kept its share"
     );
+}
+
+#[tokio::test]
+async fn the_window_holds_exactly_when_new_faults_arrive_together() {
+    let Some((_database, pool)) = database("reporting_flow admission lock").await else {
+        return;
+    };
+    let credentials = anubis::credentials::Credentials::from_config(&deployment_config());
+    let router = reporting_routes(
+        &pool,
+        &credentials,
+        &limiter(),
+        SourceMaps::none(),
+        "http://127.0.0.1:9/",
+    );
+
+    // Twenty strangers, each with a fault nobody has seen, all at once.
+    let sent: Vec<_> = (0..20)
+        .map(|index| {
+            let router = router.clone();
+            tokio::spawn(async move {
+                let address = format!("198.51.100.{}", 100 + index);
+                post_from(
+                    &router,
+                    "/reporting/errors",
+                    &invented_fault(index),
+                    &address,
+                    None,
+                )
+                .await
+            })
+        })
+        .collect();
+    for request in sent {
+        let (status, _body) = request.await.expect("the request ran");
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    let mut connection = pool.get().await.expect("a connection");
+    let recorded: i64 = error_reports::table
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("the reports are countable");
+    assert_eq!(
+        recorded,
+        i64::from(DEFAULT_NEW_BROWSER_FAULTS),
+        "decided under a lock, so none passed a count another was about to change"
+    );
+}
+
+#[tokio::test]
+async fn an_application_sets_its_own_caps_and_mounts_the_error_intake_alone() {
+    let Some((_database, pool)) = database("reporting_flow configured caps").await else {
+        return;
+    };
+    let credentials = anubis::credentials::Credentials::from_config(&deployment_config());
+    let intake = Intake::builder(pool.clone(), &credentials, &limiter())
+        .new_browser_faults_per_hour(8)
+        .new_faults_per_client_per_hour(1)
+        .build();
+    let router = Router::new().nest("/reporting", anubis::reporting::errors_router(intake));
+
+    for index in 0..3 {
+        post_from(
+            &router,
+            "/reporting/errors",
+            &invented_fault(index),
+            "203.0.113.9",
+            None,
+        )
+        .await;
+    }
+    for index in 10..20 {
+        let address = format!("203.0.113.{index}");
+        post_from(
+            &router,
+            "/reporting/errors",
+            &invented_fault(index),
+            &address,
+            None,
+        )
+        .await;
+    }
+
+    let mut connection = pool.get().await.expect("a connection");
+    let recorded: i64 = error_reports::table
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("the reports are countable");
+    assert_eq!(
+        recorded, 8,
+        "one from the first client, then the window's eight"
+    );
+
+    let (status, _body) = post_from(
+        &router,
+        "/reporting/user-reports",
+        &json!({ "kind": "bug", "message": "Is this here?" }),
+        "203.0.113.30",
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "an application with its own feedback form serves no second one"
+    );
+}
+
+#[tokio::test]
+#[should_panic(expected = "more than every browser together")]
+async fn a_client_share_above_the_window_is_a_composition_mistake() {
+    use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+    use diesel_async::pooled_connection::deadpool::Pool;
+
+    // Built, never connected: the mistake is refused before a query is sent.
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new("postgres://unused");
+    let pool = Pool::builder(manager)
+        .build()
+        .expect("a pool is built without connecting");
+    let credentials = anubis::credentials::Credentials::from_config(&deployment_config());
+
+    let _intake = Intake::builder(pool, &credentials, &limiter())
+        .new_browser_faults_per_hour(2)
+        .new_faults_per_client_per_hour(3)
+        .build();
+}
+
+#[tokio::test]
+async fn a_report_that_is_no_fault_of_the_applications_is_answered_and_never_counted() {
+    let Some((_database, pool)) = database("reporting_flow left out").await else {
+        return;
+    };
+    let credentials = anubis::credentials::Credentials::from_config(&deployment_config());
+    let router = reporting_routes(
+        &pool,
+        &credentials,
+        &limiter(),
+        SourceMaps::none(),
+        "http://127.0.0.1:9/",
+    );
+
+    for left_out in [
+        json!({
+            "kind": "error",
+            "message": "TypeError: x is null",
+            "stack": "TypeError: x is null\n    at c (chrome-extension://abc/content.js:1:2)",
+        }),
+        json!({
+            "kind": "rejection",
+            "message": "Object Not Found Matching Id:3, MethodName:update, ParamCount:4",
+        }),
+        json!({
+            "kind": "rejection",
+            "message": "HTTPError: Request failed with status code 403 Forbidden: GET https://x/y",
+        }),
+    ] {
+        let (status, _body) = post_from(
+            &router,
+            "/reporting/errors",
+            &left_out,
+            "198.51.100.60",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    let mut connection = pool.get().await.expect("a connection");
+    let recorded: i64 = error_reports::table
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("the reports are countable");
+    assert_eq!(recorded, 0);
 }
 
 #[tokio::test]

@@ -31,7 +31,7 @@ describe('sendUserReport', () => {
       kind: 'bug',
       message: 'Saving does nothing.',
       page: '/settings',
-      version: '1.4.0',
+      build: '1.4.0',
       email: 'ada@example.com',
       turnstileToken: 'token-from-the-widget',
     })
@@ -43,7 +43,7 @@ describe('sendUserReport', () => {
         kind: 'bug',
         message: 'Saving does nothing.',
         page: '/settings',
-        version: '1.4.0',
+        build: '1.4.0',
         email: 'ada@example.com',
         turnstile_token: 'token-from-the-widget',
       },

@@ -8,10 +8,12 @@
 //!
 //! The build writes source maps beside the bundle and then moves them out of
 //! what is served, so nobody can download the application's source from the
-//! deployment; `@jalapenolabs/anubis/vite`'s `anubisSourceMaps()` does both.
-//! [`SourceMaps`] is the server's half: it indexes that directory once at boot
-//! and maps each frame of a browser's stack back to the source file, line, and
-//! column before the report is fingerprinted.
+//! deployment; `@jalapenolabs/anubis/vite`'s `anubisBuild()` does both, and
+//! writes the build's name beside them as `build.txt`. [`SourceMaps`] is the
+//! server's half: it indexes that directory once at boot and maps each frame
+//! of a browser's stack back to the source file, line, and column before the
+//! report is fingerprinted. The build it reads is the deployed one, which
+//! [`super::browser`] compares a chunk that failed to load against.
 //!
 //! A mapped frame names no function. The name a map holds at a position is the
 //! identifier written there (`Error`, for a `throw new Error(..)`), not the
@@ -29,24 +31,37 @@
 //! # What a stranger can make it do
 //!
 //! Parsing a map is the one costly thing here, and the stack is the caller's.
-//! A stack may make it look up at most [`MAX_SCRIPTS_PER_STACK`] scripts; frames
-//! naming more are filed as sent. Parsed maps are kept least recently used
-//! first out, so a report cycling through more scripts than the cache holds
-//! evicts its own rather than everyone's.
+//! So every bound is on what one report may ask for, past which its frames
+//! are filed as sent:
+//!
+//! - **[`MAX_SCRIPTS_PER_REPORT`] scripts and [`MAX_FRAMES_PER_REPORT`] frames**,
+//!   its stack and its component stack together.
+//! - **One parse at a time**, for the whole process: a map is parsed on the
+//!   blocking pool, which password hashing shares, so concurrent reports must
+//!   never park it. A report waits at most [`PARSE_WAIT`] for its turn.
+//! - **[`MAX_PARSED_MAPS`] parsed maps** kept, least recently used first out,
+//!   so a report cycling through more scripts than the cache holds evicts its
+//!   own rather than everyone's.
 //!
 //! # What it never sends
 //!
 //! Only a source's path, a line, and a column leave a map. Its
 //! `sourcesContent`, the application's source itself, stays on the server.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Debug, Formatter};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use regex::Regex;
 use sourcemap::DecodedMap;
+use tokio::sync::Semaphore;
+use tokio::task::JoinError;
+
+/// The file `anubisBuild()` writes beside the maps, naming the build.
+const BUILD_FILE: &str = "build.txt";
 
 /// How many parsed maps a process keeps in memory.
 ///
@@ -54,7 +69,7 @@ use sourcemap::DecodedMap;
 /// into dozens of chunks, but a fault is almost always in the few that every
 /// page loads. Past the bound the cache starts over, which costs a parse, not
 /// a wrong answer.
-const MAX_PARSED_MAPS: usize = 32;
+pub const MAX_PARSED_MAPS: usize = 32;
 
 /// How deep the index walks into the maps directory.
 ///
@@ -62,13 +77,20 @@ const MAX_PARSED_MAPS: usize = 32;
 /// only matters for a directory nobody meant to point at.
 const MAX_DEPTH: usize = 8;
 
-/// Most scripts one stack may have looked up.
+/// Most scripts one report may have looked up.
 ///
 /// A real fault's stack crosses the entry chunk, a vendor chunk, and the lazy
-/// route it happened in; six is past every honest one. Without a bound, one
-/// report naming a different script per line could make the server parse a
-/// map per line.
-pub const MAX_SCRIPTS_PER_STACK: usize = 6;
+/// route it happened in. Without a bound, one report naming a different script
+/// per line could make the server parse a map per line.
+pub const MAX_SCRIPTS_PER_REPORT: usize = 3;
+
+/// Most frames one report may have mapped. The fingerprint reads three, and an
+/// issue is read for a few more.
+pub const MAX_FRAMES_PER_REPORT: usize = 30;
+
+/// Longest a report waits for its turn to parse a map, after which its frames
+/// in that script are filed as sent.
+pub const PARSE_WAIT: Duration = Duration::from_secs(2);
 
 /// Most lines of a stack that are read for frames.
 ///
@@ -116,6 +138,10 @@ struct Inner {
     index: HashMap<String, PathBuf>,
     /// Parsed maps by script name, least recently used first out.
     parsed: Mutex<Parsed>,
+    /// The one permit to parse a map; see the module docs.
+    parsing: Semaphore,
+    /// The build the maps describe, from [`BUILD_FILE`].
+    build: Option<String>,
 }
 
 /// Parsed maps, at most [`MAX_PARSED_MAPS`], the least recently used evicted first.
@@ -136,6 +162,15 @@ enum Loaded {
     /// The file would not read or parse. Kept, so a broken file is read once
     /// rather than on every report that names it.
     Unreadable,
+}
+
+impl Loaded {
+    fn into_map(self) -> Option<Arc<DecodedMap>> {
+        match self {
+            Self::Map(map) => Some(map),
+            Self::Unreadable => None,
+        }
+    }
 }
 
 impl Parsed {
@@ -176,7 +211,8 @@ impl SourceMaps {
         Self { inner: None }
     }
 
-    /// Indexes every map under `directory`, once.
+    /// Indexes every map under `directory`, once, and reads the build they
+    /// describe from its `build.txt`, when the build wrote one.
     ///
     /// A map is a file named `<script>.map`, such as `index-1a2b.js.map`, and
     /// describes the script of the same name. Nothing is parsed until a stack
@@ -209,17 +245,47 @@ impl SourceMaps {
             }
         }
 
+        let build = match std::fs::read_to_string(directory.join(BUILD_FILE)) {
+            Ok(build) => Some(build.trim().to_owned()).filter(|build| !build.is_empty()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+
         tracing::info!(
             source_maps.directory = %directory.display(),
             source_maps.count = index.len(),
-            "indexed {{source_maps.count}} source maps under {{source_maps.directory}}",
+            source_maps.build = build.as_deref().unwrap_or("unnamed"),
+            "indexed {{source_maps.count}} source maps of build {{source_maps.build}} under \
+             {{source_maps.directory}}",
         );
         Ok(Self {
             inner: Some(Arc::new(Inner {
                 index,
                 parsed: Mutex::new(Parsed::default()),
+                parsing: Semaphore::new(1),
+                build,
             })),
         })
+    }
+
+    /// Maps nothing, for a deployment whose build is `build`.
+    #[cfg(test)]
+    pub(crate) fn of_build(build: &str) -> Self {
+        Self {
+            inner: Some(Arc::new(Inner {
+                index: HashMap::new(),
+                parsed: Mutex::new(Parsed::default()),
+                parsing: Semaphore::new(1),
+                build: Some(build.to_owned()),
+            })),
+        }
+    }
+
+    /// The build the maps describe, which is the deployed frontend's, when the
+    /// build named itself.
+    #[must_use]
+    pub fn build(&self) -> Option<&str> {
+        self.inner.as_ref()?.build.as_deref()
     }
 
     /// How many scripts the index can map.
@@ -234,19 +300,80 @@ impl SourceMaps {
         self.len() == 0
     }
 
-    /// Maps `stack`, off the async runtime, since parsing a map is CPU work.
-    pub(crate) async fn resolve(&self, stack: String) -> ResolvedStack {
-        let maps = self.clone();
-        let sent = stack.clone();
-        let mapped = tokio::task::spawn_blocking(move || maps.resolve_now(&stack)).await;
-        settle(mapped, &sent)
+    /// One report's share of the mapping work; see the module docs.
+    pub(crate) fn mapping(&self) -> Mapping<'_> {
+        Mapping {
+            maps: self,
+            scripts: HashMap::new(),
+            frames_left: MAX_FRAMES_PER_REPORT,
+        }
     }
 
-    /// Maps `stack` on the calling thread.
-    fn resolve_now(&self, stack: &str) -> ResolvedStack {
+    /// Whether the index holds a map for `script`.
+    fn indexes(&self, script: &str) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.index.contains_key(script))
+    }
+
+    /// The parsed map for `script`, parsing it the first time it is asked for,
+    /// or `None` when it will not parse or its turn did not come in time.
+    async fn load(&self, script: &str) -> Option<Arc<DecodedMap>> {
+        let inner = self.inner.as_ref()?;
+        let path = inner.index.get(script)?;
+        if let Some(cached) = inner.cached(script) {
+            return cached.into_map();
+        }
+
+        let Ok(Ok(_permit)) = tokio::time::timeout(PARSE_WAIT, inner.parsing.acquire()).await
+        else {
+            tracing::debug!(
+                source_maps.script = %script,
+                "no turn to parse the map for {{source_maps.script}} came in time, so its frames \
+                 are filed unmapped",
+            );
+            return None;
+        };
+        // Another report may have parsed it while this one waited.
+        if let Some(cached) = inner.cached(script) {
+            return cached.into_map();
+        }
+
+        let reading = path.clone();
+        let parsed = tokio::task::spawn_blocking(move || parse(&reading)).await;
+        let loaded = settle(parsed, path);
+        inner
+            .parsed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(script, loaded.clone());
+        loaded.into_map()
+    }
+}
+
+impl Inner {
+    /// What the cache holds for `script`, marking it the most recently used.
+    fn cached(&self, script: &str) -> Option<Loaded> {
+        self.parsed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(script)
+    }
+}
+
+/// One report's share of the mapping work: the scripts it has looked up, and
+/// the frames it may still have mapped.
+pub(crate) struct Mapping<'a> {
+    maps: &'a SourceMaps,
+    scripts: HashMap<String, Option<Arc<DecodedMap>>>,
+    frames_left: usize,
+}
+
+impl Mapping<'_> {
+    /// Maps `stack`, spending from this report's share.
+    pub(crate) async fn resolve(&mut self, stack: &str) -> ResolvedStack {
         let mut text = String::with_capacity(stack.len());
         let mut frames = Vec::new();
-        let mut looked_up = HashSet::new();
 
         for line in stack.lines().take(MAX_LINES) {
             if !text.is_empty() {
@@ -258,7 +385,7 @@ impl SourceMaps {
                 continue;
             };
 
-            if let Some(mapped) = self.map_frame(&location, &mut looked_up) {
+            if let Some(mapped) = self.map_frame(&location).await {
                 // Indented as both Chrome and Firefox indent their frames, so a
                 // mapped stack reads like one the browser wrote.
                 text.push_str("    ");
@@ -278,15 +405,9 @@ impl SourceMaps {
         ResolvedStack { text, frames }
     }
 
-    /// The source location behind one frame, when a map knows it.
-    ///
-    /// `looked_up` is every script this stack has looked up so far, which
-    /// [`MAX_SCRIPTS_PER_STACK`] bounds.
-    fn map_frame(
-        &self,
-        location: &regex::Captures<'_>,
-        looked_up: &mut HashSet<String>,
-    ) -> Option<String> {
+    /// The source location behind one frame, when a map knows it and the
+    /// report's share allows it.
+    async fn map_frame(&mut self, location: &regex::Captures<'_>) -> Option<String> {
         // Only the application's own scripts are looked up. An extension's
         // script could share a file name with one of the bundle's.
         if location
@@ -295,19 +416,24 @@ impl SourceMaps {
         {
             return None;
         }
-
-        let script = &location["file"];
-        if !self.indexes(script) {
+        if self.frames_left == 0 {
             return None;
         }
-        if !looked_up.contains(script) {
-            if looked_up.len() >= MAX_SCRIPTS_PER_STACK {
+
+        let script = &location["file"];
+        if !self.maps.indexes(script) {
+            return None;
+        }
+        if !self.scripts.contains_key(script) {
+            if self.scripts.len() >= MAX_SCRIPTS_PER_REPORT {
                 return None;
             }
-            looked_up.insert(script.to_owned());
+            let loaded = self.maps.load(script).await;
+            self.scripts.insert(script.to_owned(), loaded);
         }
+        let map = self.scripts.get(script)?.as_ref()?;
+        self.frames_left -= 1;
 
-        let map = self.parsed(script)?;
         // Browsers count lines and columns from one; maps count from zero.
         let line = location["line"].parse::<u32>().ok()?.checked_sub(1)?;
         let column = location["column"].parse::<u32>().ok()?.checked_sub(1)?;
@@ -326,68 +452,40 @@ impl SourceMaps {
             token.get_src_col().saturating_add(1),
         ))
     }
+}
 
-    /// Whether the index holds a map for `script`.
-    fn indexes(&self, script: &str) -> bool {
-        self.inner
-            .as_ref()
-            .is_some_and(|inner| inner.index.contains_key(script))
-    }
-
-    /// The parsed map for `script`, parsing it the first time it is asked for.
-    fn parsed(&self, script: &str) -> Option<Arc<DecodedMap>> {
-        let inner = self.inner.as_ref()?;
-        let path = inner.index.get(script)?;
-
-        let cached = inner
-            .parsed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(script);
-        match cached {
-            Some(Loaded::Map(map)) => return Some(map),
-            Some(Loaded::Unreadable) => return None,
-            None => {}
-        }
-
-        // Parsed outside the lock, so two scripts parse at once. Two reports
-        // naming one new script may both parse it; the second insert wins and
-        // both answers are the same map.
-        let parsed = std::fs::read(path)
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| sourcemap::decode_slice(&bytes).map_err(|error| error.to_string()))
-            .map(Arc::new)
-            .inspect_err(|error| {
+/// Reads and parses the map at `path`.
+fn parse(path: &Path) -> Loaded {
+    std::fs::read(path)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| sourcemap::decode_slice(&bytes).map_err(|error| error.to_string()))
+        .map_or_else(
+            |error| {
                 tracing::warn!(
                     source_maps.path = %path.display(),
                     error.message = %error,
                     "the source map {{source_maps.path}} could not be read, so its frames are \
                      filed unmapped: {{error.message}}",
                 );
-            })
-            .ok();
-
-        let loaded = parsed.clone().map_or(Loaded::Unreadable, Loaded::Map);
-        inner
-            .parsed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(script, loaded);
-        parsed
-    }
+                Loaded::Unreadable
+            },
+            |map| Loaded::Map(Arc::new(map)),
+        )
 }
 
-/// The mapped stack, or, when mapping died, the stack as it was sent.
+/// What a parse came to, or, when the parser panicked, an unreadable map.
 ///
-/// A panic inside a map's parser must not take the stack with it: the report
-/// is still fingerprinted on its frames and quotes them, unmapped.
-fn settle(mapped: Result<ResolvedStack, tokio::task::JoinError>, sent: &str) -> ResolvedStack {
-    mapped.unwrap_or_else(|error| {
+/// A panic inside a map's parser must not take the report with it: the
+/// script's frames are filed as sent, and the map is not tried again.
+fn settle(parsed: Result<Loaded, JoinError>, path: &Path) -> Loaded {
+    parsed.unwrap_or_else(|error| {
         tracing::warn!(
+            source_maps.path = %path.display(),
             error.message = %error,
-            "a browser stack could not be mapped, so it is filed as sent: {{error.message}}",
+            "parsing the source map {{source_maps.path}} failed, so its frames are filed \
+             unmapped: {{error.message}}",
         );
-        SourceMaps::none().resolve_now(sent)
+        Loaded::Unreadable
     })
 }
 
@@ -456,9 +554,11 @@ fn readable_source(source: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{
-        Loaded, MAX_PARSED_MAPS, MAX_SCRIPTS_PER_STACK, Parsed, ResolvedStack, SourceMaps,
-        readable_source, settle,
+        Loaded, MAX_FRAMES_PER_REPORT, MAX_PARSED_MAPS, MAX_SCRIPTS_PER_REPORT, PARSE_WAIT, Parsed,
+        SourceMaps, readable_source, settle,
     };
 
     /// A map for a one-line bundle, `function a(){throw new Error("boom")}`,
@@ -475,15 +575,36 @@ mod tests {
         (scratch, maps)
     }
 
-    #[test]
-    fn a_chrome_frame_maps_back_to_its_source() {
+    /// Maps of the one-line bundle for each of `scripts`.
+    fn maps_for(scripts: &[String]) -> (tempdir::Scratch, SourceMaps) {
+        let scratch = tempdir::Scratch::new();
+        for script in scripts {
+            std::fs::write(scratch.path().join(format!("{script}.map")), MAP)
+                .expect("a map is written");
+        }
+        let maps = SourceMaps::open(scratch.path()).expect("the directory is readable");
+        (scratch, maps)
+    }
+
+    fn mapped(frames: &[String]) -> usize {
+        frames
+            .iter()
+            .filter(|frame| frame.starts_with("at src/"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_chrome_frame_maps_back_to_its_source() {
         let (_scratch, maps) = maps();
         assert_eq!(maps.len(), 1);
 
         // Where Chrome puts a `throw new Error(..)`: the column of `new`.
-        let resolved = maps.resolve_now(
-            "Error: boom\n    at a (https://app.example.com/assets/index-1a2b3c4d.js:1:20)",
-        );
+        let resolved = maps
+            .mapping()
+            .resolve(
+                "Error: boom\n    at a (https://app.example.com/assets/index-1a2b3c4d.js:1:20)",
+            )
+            .await;
 
         assert_eq!(resolved.frames, vec!["at src/boom.ts:3:9"]);
         assert_eq!(resolved.text, "Error: boom\n    at src/boom.ts:3:9");
@@ -493,26 +614,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_firefox_frame_maps_the_same_as_a_chrome_one() {
+    #[tokio::test]
+    async fn a_firefox_frame_maps_the_same_as_a_chrome_one() {
         let (_scratch, maps) = maps();
 
-        let chrome =
-            maps.resolve_now("    at a (https://app.example.com/assets/index-1a2b3c4d.js:1:14)");
-        let firefox = maps.resolve_now("a@https://app.example.com/assets/index-1a2b3c4d.js:1:14");
+        let chrome = maps
+            .mapping()
+            .resolve("    at a (https://app.example.com/assets/index-1a2b3c4d.js:1:14)")
+            .await;
+        let firefox = maps
+            .mapping()
+            .resolve("a@https://app.example.com/assets/index-1a2b3c4d.js:1:14")
+            .await;
 
         assert_eq!(chrome.frames, vec!["at src/boom.ts:3:3"]);
         assert_eq!(chrome.frames, firefox.frames);
     }
 
-    #[test]
-    fn a_frame_the_build_did_not_produce_is_left_as_sent() {
+    #[tokio::test]
+    async fn a_frame_the_build_did_not_produce_is_left_as_sent() {
         let (_scratch, maps) = maps();
 
-        let resolved = maps.resolve_now(
-            "Error: boom\n    at x (chrome-extension://abcdef/assets/index-1a2b3c4d.js:1:20)\n    \
-             at y (https://app.example.com/assets/index-0000.js?v=3:7:9)\n    at <anonymous>",
-        );
+        let resolved = maps
+            .mapping()
+            .resolve(
+                "Error: boom\n    at x (chrome-extension://abcdef/assets/index-1a2b3c4d.js:1:20)\n    \
+                 at y (https://app.example.com/assets/index-0000.js?v=3:7:9)\n    at <anonymous>",
+            )
+            .await;
 
         assert_eq!(
             resolved.frames,
@@ -525,14 +654,17 @@ mod tests {
         assert!(resolved.text.contains("    at <anonymous>"));
     }
 
-    #[test]
-    fn a_path_in_a_frame_never_reaches_the_filesystem() {
+    #[tokio::test]
+    async fn a_path_in_a_frame_never_reaches_the_filesystem() {
         let (_scratch, maps) = maps();
 
-        let resolved = maps.resolve_now(
-            "at a (https://app.example.com/../../../etc/passwd.js:1:1)\n\
-             at b (https://app.example.com/assets/..%2f..%2findex-1a2b3c4d.js:1:20)",
-        );
+        let resolved = maps
+            .mapping()
+            .resolve(
+                "at a (https://app.example.com/../../../etc/passwd.js:1:1)\n\
+                 at b (https://app.example.com/assets/..%2f..%2findex-1a2b3c4d.js:1:20)",
+            )
+            .await;
 
         assert!(
             resolved.frames.iter().all(|frame| !frame.contains("src/")),
@@ -541,31 +673,59 @@ mod tests {
         );
     }
 
-    #[test]
-    fn one_stack_looks_up_only_a_few_scripts() {
-        let scratch = tempdir::Scratch::new();
-        let scripts: Vec<String> = (0..MAX_SCRIPTS_PER_STACK + 3)
+    #[tokio::test]
+    async fn one_report_looks_up_only_a_few_scripts_across_both_its_stacks() {
+        let scripts: Vec<String> = (0..MAX_SCRIPTS_PER_REPORT + 2)
             .map(|index| format!("chunk-{index}.js"))
             .collect();
-        for script in &scripts {
-            std::fs::write(scratch.path().join(format!("{script}.map")), MAP)
-                .expect("a map is written");
-        }
-        let maps = SourceMaps::open(scratch.path()).expect("the directory is readable");
+        let (_scratch, maps) = maps_for(&scripts);
+        let frame = |script: &String| format!("    at a (https://app.example.com/{script}:1:20)");
 
-        let stack: Vec<String> = scripts
-            .iter()
-            .map(|script| format!("    at a (https://app.example.com/{script}:1:20)"))
-            .collect();
-        let resolved = maps.resolve_now(&stack.join("\n"));
+        let mut mapping = maps.mapping();
+        let stack = mapping.resolve(&frame(&scripts[0])).await;
+        let rest: Vec<String> = scripts[1..].iter().map(frame).collect();
+        let components = mapping.resolve(&rest.join("\n")).await;
 
-        let mapped = resolved
-            .frames
-            .iter()
-            .filter(|frame| frame.starts_with("at src/"))
-            .count();
-        assert_eq!(mapped, MAX_SCRIPTS_PER_STACK, "{:?}", resolved.frames);
-        assert!(resolved.frames[MAX_SCRIPTS_PER_STACK].contains("chunk-"));
+        assert_eq!(mapped(&stack.frames), 1);
+        assert_eq!(
+            mapped(&components.frames),
+            MAX_SCRIPTS_PER_REPORT - 1,
+            "the component stack spends from the same share: {:?}",
+            components.frames,
+        );
+    }
+
+    #[tokio::test]
+    async fn one_report_maps_only_so_many_frames() {
+        let (_scratch, maps) = maps();
+        let stack = vec!["    at a (https://app.example.com/assets/index-1a2b3c4d.js:1:20)"; 40];
+
+        let resolved = maps.mapping().resolve(&stack.join("\n")).await;
+
+        assert_eq!(mapped(&resolved.frames), MAX_FRAMES_PER_REPORT);
+        assert_eq!(resolved.frames.len(), 40, "the rest are filed as sent");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_report_waits_only_so_long_for_its_turn_to_parse() {
+        let (_scratch, maps) = maps();
+        let inner = maps.inner.as_ref().expect("the maps are indexed");
+        // Another report is parsing, and goes on parsing.
+        let _parsing = inner.parsing.acquire().await.expect("the permit is there");
+
+        let started = tokio::time::Instant::now();
+        let resolved = maps
+            .mapping()
+            .resolve("    at a (https://app.example.com/assets/index-1a2b3c4d.js:1:20)")
+            .await;
+
+        assert_eq!(mapped(&resolved.frames), 0, "filed as sent");
+        assert!(started.elapsed() >= PARSE_WAIT);
+        assert!(started.elapsed() < PARSE_WAIT + Duration::from_secs(1));
+        assert!(
+            inner.cached("index-1a2b3c4d.js").is_none(),
+            "a turn that did not come is no verdict on the map"
+        );
     }
 
     #[test]
@@ -588,36 +748,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mapping_that_panicked_files_the_stack_as_sent() {
-        let died = tokio::spawn(async { panic!("a parser fell over") })
-            .await
-            .map(|()| ResolvedStack::default());
+    async fn a_parser_that_panicked_leaves_its_frames_as_sent() {
+        let died = tokio::task::spawn_blocking(|| -> Loaded { panic!("a parser fell over") }).await;
 
-        let settled = settle(
-            died,
-            "Error: boom\n    at a (https://app.example.com/assets/index-Dosbp4Bq.js:1:20)",
-        );
+        let settled = settle(died, std::path::Path::new("assets/index-1a2b3c4d.js.map"));
 
-        assert!(
-            settled.text.contains("index-Dosbp4Bq.js:1:20"),
-            "{}",
-            settled.text
-        );
-        assert_eq!(
-            settled.frames,
-            vec!["at https://app.example.com/assets/index-Dosbp4Bq.js:1:20"]
-        );
+        assert!(matches!(settled, Loaded::Unreadable));
     }
 
-    #[test]
-    fn nothing_maps_without_a_directory() {
+    #[tokio::test]
+    async fn nothing_maps_without_a_directory() {
         let resolved = SourceMaps::none()
-            .resolve_now("at a (https://app.example.com/assets/index-1a2b3c4d.js:1:20)");
+            .mapping()
+            .resolve("at a (https://app.example.com/assets/index-1a2b3c4d.js:1:20)")
+            .await;
 
         assert_eq!(
             resolved.frames,
             vec!["at https://app.example.com/assets/index-1a2b3c4d.js:1:20"]
         );
+        assert_eq!(SourceMaps::none().build(), None);
+    }
+
+    #[test]
+    fn the_deployed_build_is_read_from_beside_the_maps() {
+        let (scratch, unnamed) = maps();
+        assert_eq!(unnamed.build(), None);
+
+        std::fs::write(scratch.path().join("build.txt"), "1.4.0\n").expect("written");
+        let named = SourceMaps::open(scratch.path()).expect("the directory is readable");
+
+        assert_eq!(named.build(), Some("1.4.0"));
     }
 
     #[test]

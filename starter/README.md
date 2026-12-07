@@ -51,7 +51,8 @@ docker run --rm -p 3000:3000 \
 
 The image bakes `SPA_DIR` and `SOURCE_MAPS_DIR` (the build's source maps,
 moved out of what is served so an error report's browser stack reads as
-source), binds `0.0.0.0:3000`, runs as a non-root user, and answers a
+source, and the build's name, which the server compares a stale tab's
+against), binds `0.0.0.0:3000`, runs as a non-root user, and answers a
 container healthcheck on `/healthz`. What it does not bake is
 configuration: `DATABASE_URL`, `APP_URL`, and `ANUBIS_SECRET_KEY` are the
 deployment's, and production refuses to boot without them. Both build stages

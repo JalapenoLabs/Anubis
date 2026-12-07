@@ -133,11 +133,14 @@ pub use redact::redact;
 pub(crate) use redact::is_secret_name;
 #[doc(inline)]
 pub use routes::{
-    Intake, IntakeBuilder, MAX_NEW_BROWSER_FAULTS, TURNSTILE_FAILED, TURNSTILE_REQUIRED,
-    TURNSTILE_UNAVAILABLE, TURNSTILE_UNCONFIGURED, router,
+    DEFAULT_NEW_BROWSER_FAULTS, DEFAULT_NEW_FAULTS_PER_CLIENT, Intake, IntakeBuilder,
+    TURNSTILE_FAILED, TURNSTILE_REQUIRED, TURNSTILE_UNAVAILABLE, TURNSTILE_UNCONFIGURED,
+    errors_router, user_reports_router,
 };
 #[doc(inline)]
-pub use source_maps::SourceMaps;
+pub use source_maps::{
+    MAX_FRAMES_PER_REPORT, MAX_PARSED_MAPS, MAX_SCRIPTS_PER_REPORT, PARSE_WAIT, SourceMaps,
+};
 #[doc(inline)]
 pub use store::{
     ErrorReport, MAX_ISSUES_PER_WINDOW, Outcome, State, new_since, recent, record, seen,

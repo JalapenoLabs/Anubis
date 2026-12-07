@@ -24,7 +24,7 @@ export function createReportingRoutes(client: KyInstance) {
           kind: report.kind,
           message: report.message,
           page: report.page,
-          version: report.version,
+          build: report.build,
           email: report.email,
           turnstile_token: report.turnstileToken,
         },

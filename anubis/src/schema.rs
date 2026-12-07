@@ -546,7 +546,7 @@ diesel::table! {
         kind -> Text,
         message -> Text,
         page -> Nullable<Text>,
-        app_version -> Nullable<Text>,
+        build -> Nullable<Text>,
         browser -> Nullable<Text>,
         user_id -> Nullable<Uuid>,
         reply_email -> Nullable<Text>,

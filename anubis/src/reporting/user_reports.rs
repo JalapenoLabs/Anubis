@@ -10,8 +10,8 @@
 //!
 //! | Where | What |
 //! |---|---|
-//! | `user_reports` | What they wrote, as they wrote it; the page, the version, and the browser; the account that sent it, or the address someone not signed in left for a reply |
-//! | The issue | What they wrote, redacted; the page, the version, and the browser; the account's id. **Never an address** |
+//! | `user_reports` | What they wrote, as they wrote it; the page, the build, and the browser; the account that sent it, or the address someone not signed in left for a reply |
+//! | The issue | What they wrote, redacted; the page, the build, and the browser; the account's id. **Never an address** |
 //! | The staff channels | `user_report.submitted`, redacted the way every message is |
 //!
 //! A signed-in reporter's reply goes to their account's address, which is
@@ -117,7 +117,7 @@ impl Display for UserReportKind {
 /// let report = NewUserReport::new(UserReportKind::Bug, "  Saving does nothing.  ")
 ///     .expect("a report says something")
 ///     .page("/settings")
-///     .version("1.4.0");
+///     .build("1.4.0");
 ///
 /// assert_eq!(report.message(), "Saving does nothing.");
 /// assert!(NewUserReport::new(UserReportKind::Feedback, "   ").is_err());
@@ -127,10 +127,11 @@ pub struct NewUserReport {
     kind: UserReportKind,
     message: String,
     page: Option<String>,
-    version: Option<String>,
+    build: Option<String>,
     browser: Option<String>,
     user_id: Option<Uuid>,
     reply_email: Option<String>,
+    announce_message: bool,
 }
 
 impl NewUserReport {
@@ -153,10 +154,11 @@ impl NewUserReport {
             kind,
             message: message.to_owned(),
             page: None,
-            version: None,
+            build: None,
             browser: None,
             user_id: None,
             reply_email: None,
+            announce_message: true,
         })
     }
 
@@ -167,10 +169,10 @@ impl NewUserReport {
         self
     }
 
-    /// The version of the application it was sent from.
+    /// The build of the frontend it was sent from.
     #[must_use]
-    pub fn version(mut self, version: &str) -> Self {
-        self.version = bounded(version);
+    pub fn build(mut self, build: &str) -> Self {
+        self.build = bounded(build);
         self
     }
 
@@ -192,6 +194,14 @@ impl NewUserReport {
     #[must_use]
     pub fn reply_to(mut self, email: &str) -> Self {
         self.reply_email = Some(email.to_owned());
+        self
+    }
+
+    /// Announces it to the staff channels without what the person wrote: the
+    /// kind, the page, the build, and the account. The issue still quotes it.
+    #[must_use]
+    pub fn announced_without_message(mut self) -> Self {
+        self.announce_message = false;
         self
     }
 
@@ -262,9 +272,11 @@ pub async fn submit_user_report(
 ) -> QueryResult<Uuid> {
     let announcement = json!({
         "kind": report.kind.as_str(),
-        "message": clip(&report.message, ANNOUNCEMENT_LIMIT),
+        "message": report
+            .announce_message
+            .then(|| clip(&report.message, ANNOUNCEMENT_LIMIT)),
         "page": report.page,
-        "version": report.version,
+        "build": report.build,
         "account_id": report.user_id,
     });
 
@@ -275,7 +287,7 @@ pub async fn submit_user_report(
                     user_reports::kind.eq(report.kind.as_str()),
                     user_reports::message.eq(&report.message),
                     user_reports::page.eq(&report.page),
-                    user_reports::app_version.eq(&report.version),
+                    user_reports::build.eq(&report.build),
                     user_reports::browser.eq(&report.browser),
                     user_reports::user_id.eq(report.user_id),
                     user_reports::reply_email.eq(&report.reply_email),
@@ -359,7 +371,7 @@ pub struct UserReport {
     pub kind: String,
     pub message: String,
     pub page: Option<String>,
-    pub app_version: Option<String>,
+    pub build: Option<String>,
     pub browser: Option<String>,
     pub user_id: Option<Uuid>,
     pub reply_email: Option<String>,
@@ -394,7 +406,7 @@ pub(super) struct FilingRow {
     pub kind: String,
     pub message: String,
     pub page: Option<String>,
-    pub app_version: Option<String>,
+    pub build: Option<String>,
     pub browser: Option<String>,
     pub user_id: Option<Uuid>,
     pub state: String,
@@ -498,11 +510,11 @@ mod tests {
         let report = NewUserReport::new(UserReportKind::Feedback, "hi")
             .expect("a report says something")
             .page("   ")
-            .version(" 1.4.0 ")
+            .build(" 1.4.0 ")
             .browser(&"b".repeat(FACT_LIMIT * 2));
 
         assert_eq!(report.page, None);
-        assert_eq!(report.version.as_deref(), Some("1.4.0"));
+        assert_eq!(report.build.as_deref(), Some("1.4.0"));
         assert!(
             report
                 .browser
