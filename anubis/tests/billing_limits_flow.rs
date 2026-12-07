@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anubis::billing::{Limits, PlanSet, Reconciler, SyncSeats};
 use anubis::config::AppConfig;
+use anubis::credentials::Credentials;
 use anubis::schema::{jobs, subscriptions};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -511,7 +512,7 @@ async fn seat_synchronization_tells_stripe_the_new_quantity_once() {
     let reconciler = Reconciler::new(
         harness.pool.clone(),
         plans(PER_SEAT_YML),
-        &config(&stripe_base),
+        &Credentials::from_config(&config(&stripe_base)),
     );
 
     let owner = register(
@@ -602,7 +603,7 @@ async fn a_seat_update_stripe_refused_is_sent_afresh_on_the_next_attempt() {
     let reconciler = Reconciler::new(
         harness.pool.clone(),
         plans(PER_SEAT_YML),
-        &config(&stripe_base),
+        &Credentials::from_config(&config(&stripe_base)),
     );
 
     let owner = register(
@@ -662,7 +663,7 @@ async fn a_seat_update_whose_answer_was_lost_is_not_sent_again() {
     let reconciler = Reconciler::new(
         harness.pool.clone(),
         plans(PER_SEAT_YML),
-        &config(&stripe_base),
+        &Credentials::from_config(&config(&stripe_base)),
     );
 
     let owner = register(
@@ -737,7 +738,7 @@ async fn a_seat_update_answered_by_a_stale_replay_is_retried_afresh() {
     let reconciler = Reconciler::new(
         harness.pool.clone(),
         plans(PER_SEAT_YML),
-        &config(&stripe_base),
+        &Credentials::from_config(&config(&stripe_base)),
     );
 
     let owner = register(

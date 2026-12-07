@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 // Misc
 import { createAnubisApi } from './createAnubisApi'
+import { createAnubisPlatformApi } from './createAnubisPlatformApi'
 
 const USER_ID = '3f1a2b3c-0000-4000-8000-0000000000ff'
 
@@ -72,5 +73,40 @@ describe('hooks', () => {
 
     const sent = fetchMock.mock.calls[0][0]
     expect(sent.headers.has('X-Reported-Location')).toBe(false)
+  })
+})
+
+describe('the platform client', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('should keep the operator routes out of the general client', () => {
+    const api = createAnubisApi()
+
+    // A customer-facing build carries what this client carries, and the
+    // operator routes have no business there; the public settings do.
+    expect('listPlatformCredentials' in api).toBe(false)
+    expect('setPlatformCredential' in api).toBe(false)
+    expect(typeof api.getPublicSettings).toBe('function')
+  })
+
+  it('should send the operator routes through the same prefix and hooks', async () => {
+    const fetchMock = vi.fn<(request: Request) => Promise<Response>>(async () => Response.json({
+      credentials: [],
+      problems: [],
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const beforeRequest = vi.fn()
+
+    const platformApi = createAnubisPlatformApi({
+      prefix: '/framework',
+      hooks: { beforeRequest: [ beforeRequest ]},
+    })
+    await platformApi.listPlatformCredentials()
+
+    const sent = fetchMock.mock.calls[0][0]
+    expect(new URL(sent.url).pathname).toBe('/framework/platform/credentials')
+    expect(beforeRequest).toHaveBeenCalledTimes(1)
   })
 })

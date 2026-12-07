@@ -11,8 +11,9 @@
 //! process. Because it is the first thing with both a live subscriber and the
 //! configuration in hand, [`init`] also announces configuration that is fine
 //! locally and costly in a live deployment: the built-in `ANUBIS_SECRET_KEY`
-//! fallback, and a production deployment with no frontend, no mail relay, or
-//! no Stripe account.
+//! fallback, a key rotation left half done, and a production deployment with
+//! no frontend. Whether Stripe and a mail relay are configured is
+//! [`crate::credentials`]'s to announce, once the store has loaded.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt::{self, Display, Formatter};
@@ -96,45 +97,19 @@ fn warn_about_risky_defaults(config: &AppConfig) {
         );
     }
 
-    // An application that does not charge for anything is a legitimate shape,
-    // so this is a warning too. It is still the likeliest reason a production
-    // deployment answers every checkout with a 503.
-    if config.stripe.is_none() && config.environment.is_production() {
+    // A rotation half done keeps the old key able to open everything it ever
+    // sealed, which is what a rotation exists to end.
+    if config.secret_key.has_previous() {
         tracing::warn!(
-            app.environment = %config.environment,
-            "STRIPE_SECRET_KEY is unset: billing is disabled, every organization is on the free \
-             plan, and checkout and the customer portal answer 503. (environment: \
-             {{app.environment}})",
+            "ANUBIS_PREVIOUS_SECRET_KEY is set: a key rotation is in progress. Run `anubis \
+             secret rotate` to seal every stored value under ANUBIS_SECRET_KEY, then remove \
+             ANUBIS_PREVIOUS_SECRET_KEY.",
         );
     }
 
-    // Billing that takes money without hearing what happened to it is worse
-    // than billing that is switched off: a customer pays, no event is believed,
-    // and the application keeps showing the free plan.
-    if config
-        .stripe
-        .as_ref()
-        .is_some_and(|stripe| stripe.webhook_secret().is_none())
-        && config.environment.is_production()
-    {
-        tracing::warn!(
-            app.environment = %config.environment,
-            "STRIPE_WEBHOOK_SECRET is unset while billing is enabled: the receiver refuses \
-             every event, so a completed checkout will charge the customer and leave this \
-             application on the free plan. (environment: {{app.environment}})",
-        );
-    }
-
-    // Deliberately a warning rather than a hard failure: a first deploy that
-    // sends no email should not be blocked on mail configuration.
-    if config.smtp.is_none() && config.environment.is_production() {
-        tracing::warn!(
-            app.environment = %config.environment,
-            "SMTP_URL is unset: email delivery is disabled and every message is written to the \
-             log instead. Verification, password reset, sign-in code, and invitation email will \
-             not reach anyone. (environment: {{app.environment}})",
-        );
-    }
+    // Stripe and the mail relay are credentials, which may be kept in the
+    // database rather than the environment, so whether they are configured is
+    // said by `anubis::credentials` once its values are in hand.
 }
 
 /// The global tracing subscriber could not be installed.

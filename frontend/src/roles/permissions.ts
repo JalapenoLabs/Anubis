@@ -17,6 +17,11 @@ export const SUBSCRIPTION_SUBJECT = 'Billing::Subscription'
  * server also asks the sharer to hold every permission on the kind shared.
  */
 export const RESOURCE_GRANT_SUBJECT = 'Tenancy::ResourceGrant'
+/**
+ * Reading and changing the deployment's credentials. Only a platform role
+ * names it, so it is never an organization's to grant.
+ */
+export const PLATFORM_CREDENTIAL_SUBJECT = 'Platform::Credential'
 
 export type PermissionAction = 'read' | 'create' | 'update' | 'destroy'
 

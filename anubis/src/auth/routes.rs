@@ -49,6 +49,7 @@ use crate::auth::session::{Sessions, SignInMethod};
 use crate::auth::user_token::TokenPurpose;
 use crate::auth::{password, policy, session, user_token};
 use crate::config::{AppConfig, AvatarConfig, Environment, SessionStore};
+use crate::credentials::Credentials;
 use crate::db::DbPool;
 use crate::http::ApiError;
 use crate::images::ImageScreen;
@@ -100,6 +101,7 @@ pub fn router(
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     image_screen: Option<Arc<dyn ImageScreen>>,
+    credentials: Option<Credentials>,
 }
 
 impl Options {
@@ -122,6 +124,18 @@ impl Options {
         self.image_screen = Some(Arc::new(screen));
         self
     }
+
+    /// Reads each sign-in provider's client from `credentials`, at every sign-in.
+    ///
+    /// A provider is enabled the moment its client id and secret are both
+    /// stored, and a replaced secret signs the next person in. Without this,
+    /// the providers are the environment's, read once at boot. See
+    /// [`crate::credentials`].
+    #[must_use]
+    pub fn credentials(mut self, credentials: &Credentials) -> Self {
+        self.credentials = Some(credentials.clone());
+        self
+    }
 }
 
 /// Returns the authentication routes with the application's hooks plugged in.
@@ -141,7 +155,11 @@ pub fn router_with(
         mailer,
         app_url: config.app_url.clone(),
         secret_key: config.secret_key.clone(),
-        oauth: crate::auth::oauth::Runtime::new(config.oauth.clone()),
+        oauth: crate::auth::oauth::Runtime::new(
+            options
+                .credentials
+                .unwrap_or_else(|| Credentials::environment(config)),
+        ),
         rate_limit: rate_limit.clone(),
         hasher: password::Hasher::new(config.password_hash_concurrency),
         avatar: config.avatar,

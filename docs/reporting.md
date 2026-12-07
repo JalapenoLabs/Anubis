@@ -38,7 +38,7 @@ worker.register(move |job: FileErrorReport| {
 })
 ```
 
-`credentials` implements `github::Credentials`: hand out a `Target` (a repository and a token) per call, and record how the token fared. An application that configures one token at boot uses `github::Fixed`; one whose operators paste a token into a settings page reads and opens it there. A process doing background work of its own creates its reporter with `Source::Worker`, records its faults, and need not register the filer: the filing job runs wherever a worker registered it.
+`credentials` implements `github::Credentials`: hand out a `Target` (a repository and a token) per call, and record how the token fared. [`anubis::credentials::Credentials`](credentials.md) is one: it hands out `REPORTING_GITHUB_REPOSITORY` and `REPORTING_GITHUB_TOKEN` as an operator stored them, and records every answer against the token, so a token GitHub refuses warns operators the first time and shows on the settings screen with GitHub's words. Its daily check reads the repository and takes the token's expiry from GitHub's answer. An application that configures one token at boot instead uses `github::Fixed`. A process doing background work of its own creates its reporter with `Source::Worker`, records its faults, and need not register the filer: the filing job runs wherever a worker registered it.
 
 ## What is captured
 
@@ -71,7 +71,7 @@ Every text a report holds passes through `reporting::redact` as it is built: cre
 
 ## GitHub
 
-A fine-grained personal access token scoped to one repository with **Issues: read and write** is all `GitHub` needs. Every request pins API version `2022-11-28`. A `401`, a `404`, a `410`, and a `403` without a spent rate limit are refusals, recorded through `Credentials::record` in words an operator can act on; a `5xx`, a `429`, and a rate-limited `403` are outages the queue retries. `GitHub::with_api_root` points it at GitHub Enterprise or at a test's fake.
+A fine-grained personal access token scoped to one repository with **Issues: read and write** is all `GitHub` needs. Every request pins API version `2022-11-28`. A `401`, a `404`, a `410`, and a `403` without a spent rate limit are refusals, in words an operator can act on; a `5xx`, a `429`, and a rate-limited `403` are outages the queue retries. Only a refusal of the token itself (the `401` and the `403`) is recorded against it through `Credentials::record`, with every write GitHub accepts, naming the token used so a token replaced in between is neither blamed nor credited. `GitHub::with_api_root` points it at GitHub Enterprise or at a test's fake.
 
 ## The rate limit budget
 

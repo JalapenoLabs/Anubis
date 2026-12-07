@@ -41,6 +41,13 @@ export type {
   Passkey,
   PasskeyLoginChallenge,
   PasskeyRegistrationChallenge,
+  PlatformCredential,
+  PlatformCredentialChange,
+  PlatformCredentialCheck,
+  PlatformCredentialKind,
+  PlatformCredentialStatus,
+  PlatformCredentialValue,
+  PlatformCredentialsOverview,
   ProfileUpdate,
   Registration,
   ResourceGrant,
@@ -73,6 +80,8 @@ export type {
   WireRequestOptions,
 } from './webauthn/ceremony'
 export type { AnubisApi } from './api/createAnubisApi'
+export type { AnubisApiOptions } from './api/frameworkClient'
+export type { AnubisPlatformApi } from './api/createAnubisPlatformApi'
 export type { AnubisV1, ErrorV1, TeamEnvelopeV1, TeamV1 } from './api/v1.generated'
 export type { ConnectedClientsResult } from './react/useConnectedClients'
 export type { CurrentUserResult } from './react/useCurrentUser'
@@ -81,6 +90,7 @@ export type { MembershipsResult } from './react/useMemberships'
 export type { NotificationBellLabels } from './react/NotificationBell'
 export type { NotificationsResult } from './react/useNotifications'
 export type { OauthProvidersResult } from './react/useOauthProviders'
+export type { PlatformCredentialsResult } from './react/usePlatformCredentials'
 export type { RetryCountdown } from './react/useRetryCountdown'
 export type { ResourceGrantsResult } from './react/useResourceGrants'
 export type { ResourceOptionsResult } from './react/useResourceOptions'
@@ -160,6 +170,7 @@ export { NOTIFICATIONS_PAGE_SIZE, useNotifications } from './react/useNotificati
 
 // Misc
 export { createAnubisApi } from './api/createAnubisApi'
+export { createAnubisPlatformApi } from './api/createAnubisPlatformApi'
 export { createAnubisV1 } from './api/v1.generated'
 export {
   IMAGE_REFUSED,
@@ -175,6 +186,7 @@ export { useCurrentUser } from './react/useCurrentUser'
 export { useInvitation } from './react/useInvitation'
 export { useMemberships } from './react/useMemberships'
 export { useOauthProviders } from './react/useOauthProviders'
+export { usePlatformCredentials } from './react/usePlatformCredentials'
 export { useRetryCountdown } from './react/useRetryCountdown'
 export { useRoles } from './react/useRoles'
 
@@ -186,6 +198,7 @@ export { isMovable, moveRole, reorderRequest } from './roles/ladder'
 export {
   MEMBERSHIP_SUBJECT,
   PERMISSION_ACTIONS,
+  PLATFORM_CREDENTIAL_SUBJECT,
   RESOURCE_GRANT_SUBJECT,
   ROLE_SUBJECT,
   SUBSCRIPTION_SUBJECT,

@@ -222,6 +222,8 @@ An application screening uploads of its own runs the same two steps: `anubis::im
 
 `createAnubisApi({ prefix, hooks })` builds the client every screen above calls. `prefix` is where the framework's routes are mounted, same-origin by default. `hooks` are [ky hooks](https://github.com/sindresorhus/ky#hooks), handed to the client's own `ky.create`, so an application can do to the framework's requests what it does to its own: add a header to each one in `beforeRequest`, or report a failure in `afterResponse`. The client sets no hooks of its own, so the application's are the only ones and nothing is merged or reordered.
 
+`createAnubisPlatformApi({ prefix, hooks })` is the client for the platform tier's operator routes (today the credentials store's), with the same options. It is a client of its own so that an application keeping its operator screens in a separate staff app builds it only there, and its customer-facing build carries none of those routes; `usePlatformCredentials(platformApi)` takes it. The one public route under `/platform`, the public settings, is `createAnubisApi`'s `getPublicSettings`.
+
 The use the framework has in mind is `X-Reported-Location`: a frontend that looks the browser up with a geolocation service sends the answer on the sign-in requests, and the audit log records it as `reported_location` (see [client origin](server.md#client-origin)). A hook must never throw, because a throw rejects the request it was decorating, and a sign-in refused over a decoration is the worst trade available.
 
 ## OAuth sign-in
@@ -265,7 +267,7 @@ The session cookie is the one password login issues. Failures redirect to `/sign
 | `oauth_email_unverified` | The provider would not vouch for the address it returned |
 | `oauth_failed` | The code exchange, the ID token, or this application failed |
 
-Providers are OpenID Connect only, because a discovery document and a signed ID token are what make an identity verifiable. Google ships in the registry; each provider reads `<PROVIDER>_OAUTH_CLIENT_ID`, `<PROVIDER>_OAUTH_CLIENT_SECRET`, and an optional `<PROVIDER>_OAUTH_ISSUER` override, and is enabled by the presence of the first two. Register `<APP_URL>/auth/oauth/<provider>/callback` as the redirect URI. GitHub publishes no discovery document and issues no ID token, so it needs a plain OAuth 2 path with a provider-specific profile fetch, which the framework does not have.
+Providers are OpenID Connect only, because a discovery document and a signed ID token are what make an identity verifiable. Google ships in the registry; each provider reads `<PROVIDER>_OAUTH_CLIENT_ID`, `<PROVIDER>_OAUTH_CLIENT_SECRET`, and an optional `<PROVIDER>_OAUTH_ISSUER` override, and is enabled by the presence of the first two. With `auth::Options::credentials`, as the starter mounts it, the three are [credentials](credentials.md) read at every sign-in, so a provider is enabled the moment an operator stores its client id and secret; without it they are the environment's, read at boot. Register `<APP_URL>/auth/oauth/<provider>/callback` as the redirect URI. GitHub publishes no discovery document and issues no ID token, so it needs a plain OAuth 2 path with a provider-specific profile fetch, which the framework does not have.
 
 ## Tenancy endpoints
 
@@ -331,7 +333,7 @@ The framework mounts the billing surface under `/billing`, beside tenancy and fo
 | `POST /billing/organizations/{organization_id}/checkout` | `Billing::Subscription.update` | Opens a Stripe Checkout session, answers with its URL |
 | `POST /billing/organizations/{organization_id}/portal` | `Billing::Subscription.update` | Opens the Stripe customer portal, answers with its URL |
 
-The two write routes answer `503` when `STRIPE_SECRET_KEY` is unset, naming the variable, and `409` when the request collides with the current state (a second subscription, or a portal for an organization that has never bought anything). Reading works either way, because an application with no Stripe account is on the free plan and that is a complete answer.
+The two write routes answer `503` while `STRIPE_SECRET_KEY` is not stored, naming it, and `409` when the request collides with the current state (a second subscription, or a portal for an organization that has never bought anything). Reading works either way, because an application with no Stripe account is on the free plan and that is a complete answer.
 
 ## Webhooks
 

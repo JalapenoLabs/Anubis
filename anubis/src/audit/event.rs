@@ -108,11 +108,11 @@ impl Context {
         self.origin.as_ref()
     }
 
-    pub(super) fn actor_id(&self) -> Option<Uuid> {
+    pub(crate) fn actor_id(&self) -> Option<Uuid> {
         self.actor_id
     }
 
-    pub(super) fn actor_name(&self) -> Option<&str> {
+    pub(crate) fn actor_name(&self) -> Option<&str> {
         self.actor_name.as_deref()
     }
 

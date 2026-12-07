@@ -128,6 +128,10 @@ pub const RESERVED_PREFIXES: &[&str] = &[
     // client's browser lands on a page while every protocol path answers JSON.
     "/mcp",
     "/oauth",
+    // The operator surface over the deployment itself: its credentials, and
+    // the public settings a browser reads. The screen in front of it is an SPA
+    // page outside this prefix.
+    "/platform",
     "/realtime",
     "/tenancy",
     "/users",

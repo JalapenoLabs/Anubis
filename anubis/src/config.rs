@@ -18,6 +18,7 @@
 //! | `SESSION_STORE` | `postgres` | Where browser sessions are kept: `postgres` or `redis`. `redis` requires `REDIS_URL` |
 //! | `APP_URL` | `http://<host>:<port>` | Public base URL used in email links |
 //! | `ANUBIS_SECRET_KEY` | development key | Base64 for exactly 32 bytes; encrypts recoverable secrets at rest. Required in production |
+//! | `ANUBIS_PREVIOUS_SECRET_KEY` | unset | The key `ANUBIS_SECRET_KEY` replaced, kept readable while a rotation reseals what it sealed |
 //! | `SMTP_URL` | unset | SMTP relay, e.g. `smtps://user:password@smtp.example.com:465`; setting it delivers real email |
 //! | `MAIL_FROM` | unset | Sender of outgoing email, e.g. `Acme <no-reply@acme.com>`. Required when `SMTP_URL` is set |
 //! | `DKIM_PRIVATE_KEY` | unset | Private key that signs outgoing email; setting it signs every message |
@@ -49,6 +50,18 @@
 //!
 //! The set grows milestone by milestone.
 //!
+//! # Credentials live in the database
+//!
+//! The secrets above (Stripe's keys, the SMTP relay, the DKIM key, and each
+//! sign-in provider's client) are read from the environment here, and an
+//! application that opens [`crate::credentials::Credentials`] keeps them in
+//! the database instead: the environment's values seed the store once, the
+//! first time it meets each name, and from then on the store is what every
+//! process reads, so an operator replaces one without a restart. What stays in
+//! the environment for good is what the process needs before it can reach the
+//! database (`DATABASE_URL`, `REDIS_URL`, `ANUBIS_SECRET_KEY`) and the process
+//! settings in the table above. See `docs/credentials.md`.
+//!
 //! # The secret key
 //!
 //! `ANUBIS_SECRET_KEY` keys [`crate::auth::secret_box`], which seals secrets
@@ -65,18 +78,18 @@
 //!
 //! ## Rotation
 //!
-//! Rotation is a one-way door: every value sealed under the old key stops
-//! opening. That is the design rather than a limitation, because it makes
-//! stolen ciphertext worthless the moment the key is replaced. Concretely, a
-//! TOTP enrollment whose seed no longer opens is discarded and the user
-//! enrolls a second factor again (see [`crate::auth::mfa`]), and any other
-//! sealed secret has to be reissued the same way. Plan a rotation as user
-//! communication, not just a deploy.
+//! A rotation keeps the old key readable while everything is sealed again
+//! under the new one. Deploy the new key as `ANUBIS_SECRET_KEY` with the old
+//! one as `ANUBIS_PREVIOUS_SECRET_KEY`: every value still opens, because the
+//! previous key is tried when the current one fails, and everything sealed
+//! from then on uses the new key. `anubis secret rotate` then seals every
+//! stored value again under the new key, and the previous key can be dropped.
+//! See [`crate::auth::secret_box`] and `docs/credentials.md`.
 //!
-//! Rotating without that cost needs a dual-key read path: a second variable
-//! holding the previous key, tried when the current one fails, so values
-//! re-seal under the new key as they are read. That is future work; today
-//! there is one key.
+//! Replacing the key without keeping the old one is still a one-way door:
+//! every value sealed under it stops opening, TOTP enrollments are discarded
+//! and their users enroll again (see [`crate::auth::mfa`]), and every stored
+//! credential has to be pasted in again.
 //!
 //! # Email delivery
 //!
@@ -318,22 +331,25 @@ const SECRET_KEY_VAR: &str = "ANUBIS_SECRET_KEY";
 /// What a valid `ANUBIS_SECRET_KEY` looks like, quoted back in errors.
 const SECRET_KEY_FORM: &str = "base64 for exactly 32 random bytes, e.g. `openssl rand -base64 32`";
 
+/// The key `ANUBIS_SECRET_KEY` replaced, readable for the length of a rotation.
+const PREVIOUS_SECRET_KEY_VAR: &str = "ANUBIS_PREVIOUS_SECRET_KEY";
+
 /// SMTP relay URL, credentials included.
-const SMTP_URL_VAR: &str = "SMTP_URL";
+pub(crate) const SMTP_URL_VAR: &str = "SMTP_URL";
 
 /// What a valid `SMTP_URL` looks like, quoted back in errors.
 const SMTP_URL_FORM: &str =
     "an smtp:// or smtps:// relay URL, e.g. `smtps://user:password@smtp.example.com:465`";
 
 /// Sender address of outgoing email.
-const MAIL_FROM_VAR: &str = "MAIL_FROM";
+pub(crate) const MAIL_FROM_VAR: &str = "MAIL_FROM";
 
 /// What a valid `MAIL_FROM` looks like, quoted back in errors.
 const MAIL_FROM_FORM: &str =
     "an email address with an optional display name, e.g. `Acme <no-reply@acme.com>`";
 
 /// Private key that signs outgoing email.
-const DKIM_PRIVATE_KEY_VAR: &str = "DKIM_PRIVATE_KEY";
+pub(crate) const DKIM_PRIVATE_KEY_VAR: &str = "DKIM_PRIVATE_KEY";
 
 /// What a valid `DKIM_PRIVATE_KEY` looks like, quoted back in errors.
 const DKIM_PRIVATE_KEY_FORM: &str = "a PKCS#1 RSA private key in PEM form, from `openssl genrsa -traditional -out dkim.pem \
@@ -341,20 +357,20 @@ const DKIM_PRIVATE_KEY_FORM: &str = "a PKCS#1 RSA private key in PEM form, from 
      ed25519 key";
 
 /// Name the signing key is published under in DNS.
-const DKIM_SELECTOR_VAR: &str = "DKIM_SELECTOR";
+pub(crate) const DKIM_SELECTOR_VAR: &str = "DKIM_SELECTOR";
 
 /// What a valid `DKIM_SELECTOR` looks like, quoted back in errors.
 const DKIM_SELECTOR_FORM: &str = "the name the key is published under in DNS, e.g. `mail`";
 
 /// Domain the signature claims responsibility for.
-const DKIM_DOMAIN_VAR: &str = "DKIM_DOMAIN";
+pub(crate) const DKIM_DOMAIN_VAR: &str = "DKIM_DOMAIN";
 
 /// What a valid `DKIM_DOMAIN` looks like, quoted back in errors.
 const DKIM_DOMAIN_FORM: &str =
     "the MAIL_FROM domain or one of its parents, e.g. `acme.com` for `no-reply@mail.acme.com`";
 
 /// The variables that ask for DKIM signing, which is a group or nothing.
-const DKIM_VARS: [&str; 3] = [DKIM_PRIVATE_KEY_VAR, DKIM_SELECTOR_VAR, DKIM_DOMAIN_VAR];
+pub(crate) const DKIM_VARS: [&str; 3] = [DKIM_PRIVATE_KEY_VAR, DKIM_SELECTOR_VAR, DKIM_DOMAIN_VAR];
 
 /// Directory of built frontend assets the server hands the browser.
 const SPA_DIR_VAR: &str = "SPA_DIR";
@@ -422,20 +438,20 @@ const CSP_SOURCE_FORM: &str = "an http, https, ws, or wss origin, optionally wil
      deep, e.g. `https://plausible.io` or `https://*.example.com`";
 
 /// The Stripe secret key that enables billing.
-const STRIPE_SECRET_KEY_VAR: &str = "STRIPE_SECRET_KEY";
+pub(crate) const STRIPE_SECRET_KEY_VAR: &str = "STRIPE_SECRET_KEY";
 
 /// What a valid `STRIPE_SECRET_KEY` looks like, quoted back in errors.
 const STRIPE_SECRET_KEY_FORM: &str =
     "a Stripe secret key, e.g. `sk_live_...`, or a restricted key, `rk_live_...`";
 
 /// Where Stripe's API lives, for tests and Stripe-compatible mocks.
-const STRIPE_API_BASE_VAR: &str = "STRIPE_API_BASE";
+pub(crate) const STRIPE_API_BASE_VAR: &str = "STRIPE_API_BASE";
 
 /// What a valid `STRIPE_API_BASE` looks like, quoted back in errors.
 const STRIPE_API_BASE_FORM: &str = "an http(s) base URL, e.g. `https://api.stripe.com`";
 
 /// The secret Stripe signs webhook requests to the billing receiver with.
-const STRIPE_WEBHOOK_SECRET_VAR: &str = "STRIPE_WEBHOOK_SECRET";
+pub(crate) const STRIPE_WEBHOOK_SECRET_VAR: &str = "STRIPE_WEBHOOK_SECRET";
 
 /// What a valid `STRIPE_WEBHOOK_SECRET` looks like, quoted back in errors.
 const STRIPE_WEBHOOK_SECRET_FORM: &str = "a Stripe webhook signing secret, e.g. `whsec_...`, from the endpoint's page in the \
@@ -781,6 +797,18 @@ pub struct StripeConfig {
 }
 
 impl StripeConfig {
+    /// Credentials for calling Stripe at `api_base` with `secret_key`.
+    ///
+    /// Configuration builds these from validated input; the framework builds
+    /// one directly only to check a stored key. See [`crate::credentials`].
+    pub(crate) fn new(secret_key: &str, api_base: &str, webhook_secret: Option<&str>) -> Self {
+        Self {
+            secret_key: secret_key.trim().to_owned(),
+            api_base: api_base.to_owned(),
+            webhook_secret: webhook_secret.map(|secret| secret.trim().to_owned()),
+        }
+    }
+
     /// Returns the Stripe secret key.
     #[must_use]
     pub fn secret_key(&self) -> &str {
@@ -877,6 +905,11 @@ pub struct AppConfig {
     /// organization on the free plan; see the module docs and
     /// [`crate::billing`].
     pub stripe: Option<StripeConfig>,
+    /// Where Stripe's API lives, from `STRIPE_API_BASE`, without a trailing slash.
+    ///
+    /// Resolved whether or not the environment holds a Stripe key, because a
+    /// key kept in [`crate::credentials`] is sent to the same place.
+    pub stripe_api_base: String,
     /// How many argon2 computations may hold memory at once.
     ///
     /// Defaults to [`password::DEFAULT_CONCURRENCY`]; see the module docs and
@@ -972,17 +1005,7 @@ impl AppConfig {
             }
         };
 
-        let secret_key = match lookup(SECRET_KEY_VAR) {
-            Some(encoded) => SecretKey::from_base64(&encoded)
-                .map_err(|_error| Error::invalid_secret(SECRET_KEY_VAR, SECRET_KEY_FORM))?,
-            // Live deployments store real secrets, so the key is mandatory
-            // there; anywhere else the public development key keeps a fresh
-            // checkout running with no configuration.
-            None if environment.is_production() => {
-                return Err(Error::missing(SECRET_KEY_VAR, SECRET_KEY_FORM));
-            }
-            None => SecretKey::development(),
-        };
+        let secret_key = secret_key(&lookup, environment)?;
 
         let smtp = smtp_config(&lookup)?;
         let oauth = oauth_providers(&lookup)?;
@@ -993,6 +1016,7 @@ impl AppConfig {
         let cors = cors_config(&lookup)?;
         let csp = csp_config(&lookup)?;
         let stripe = stripe_config(&lookup)?;
+        let stripe_api_base = stripe_api_base(&lookup)?;
         let password_hash_concurrency = match non_empty(lookup(PASSWORD_HASH_CONCURRENCY_VAR)) {
             None => password::DEFAULT_CONCURRENCY,
             // Zero would refuse every sign-in, so it is a typo rather than a
@@ -1024,11 +1048,39 @@ impl AppConfig {
             cors,
             csp,
             stripe,
+            stripe_api_base,
             password_hash_concurrency,
             avatar,
             initial_admin,
         })
     }
+}
+
+/// Resolves the key secrets are sealed with, and the one it replaced during a rotation.
+fn secret_key(
+    lookup: &impl Fn(&str) -> Option<String>,
+    environment: Environment,
+) -> Result<SecretKey, Error> {
+    let key = match lookup(SECRET_KEY_VAR) {
+        Some(encoded) => SecretKey::from_base64(&encoded)
+            .map_err(|_error| Error::invalid_secret(SECRET_KEY_VAR, SECRET_KEY_FORM))?,
+        // Live deployments store real secrets, so the key is mandatory
+        // there; anywhere else the public development key keeps a fresh
+        // checkout running with no configuration.
+        None if environment.is_production() => {
+            return Err(Error::missing(SECRET_KEY_VAR, SECRET_KEY_FORM));
+        }
+        None => SecretKey::development(),
+    };
+
+    // A rotation in progress: what the previous key sealed still opens until
+    // `anubis secret rotate` has sealed it again under the new one.
+    let Some(encoded) = non_empty(lookup(PREVIOUS_SECRET_KEY_VAR)) else {
+        return Ok(key);
+    };
+    let previous = SecretKey::from_base64(&encoded)
+        .map_err(|_error| Error::invalid_secret(PREVIOUS_SECRET_KEY_VAR, SECRET_KEY_FORM))?;
+    Ok(key.with_previous(&previous))
 }
 
 /// Resolves the Redis connection, when the environment names one.
@@ -1352,7 +1404,9 @@ fn parse_csp_source(value: &str) -> Option<String> {
 /// A publishable key is refused by name rather than by its shape: it is the
 /// key a person reaches for first, it is not secret, and every call made with
 /// it would fail at Stripe with a message about the wrong key type.
-fn stripe_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<StripeConfig>, Error> {
+pub(crate) fn stripe_config(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<StripeConfig>, Error> {
     let webhook_secret = non_empty(lookup(STRIPE_WEBHOOK_SECRET_VAR)).map(|secret| {
         // Trimmed rather than validated by prefix: `whsec_` is the shape Stripe
         // hands out today, and refusing anything else would refuse a
@@ -1397,26 +1451,28 @@ fn stripe_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<Stri
         ));
     }
 
-    let api_base = match non_empty(lookup(STRIPE_API_BASE_VAR)) {
-        None => crate::billing::stripe::API_BASE.to_owned(),
-        Some(url) => {
-            let trimmed = url.trim().trim_end_matches('/');
-            if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-                return Err(Error::invalid(
-                    STRIPE_API_BASE_VAR,
-                    url.trim(),
-                    STRIPE_API_BASE_FORM,
-                ));
-            }
-            trimmed.to_owned()
-        }
-    };
-
     Ok(Some(StripeConfig {
         secret_key,
-        api_base,
+        api_base: stripe_api_base(lookup)?,
         webhook_secret,
     }))
+}
+
+/// Resolves where Stripe's API lives, defaulting to Stripe itself.
+fn stripe_api_base(lookup: &impl Fn(&str) -> Option<String>) -> Result<String, Error> {
+    let Some(url) = non_empty(lookup(STRIPE_API_BASE_VAR)) else {
+        return Ok(crate::billing::stripe::API_BASE.to_owned());
+    };
+
+    let trimmed = url.trim().trim_end_matches('/');
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(Error::invalid(
+            STRIPE_API_BASE_VAR,
+            url.trim(),
+            STRIPE_API_BASE_FORM,
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Reads the spellings of yes and no that environment variables use.
@@ -1433,7 +1489,9 @@ fn parse_bool(value: &str) -> Option<bool> {
 /// The URL is checked for a relay scheme only; the transport parses the rest
 /// when the mailer is built. A relay cannot deliver without a sender, so a URL
 /// without `MAIL_FROM` stops startup rather than failing every send later.
-fn smtp_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<SmtpConfig>, Error> {
+pub(crate) fn smtp_config(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<SmtpConfig>, Error> {
     let Some(url) = non_empty(lookup(SMTP_URL_VAR)) else {
         if DKIM_VARS
             .iter()
@@ -1548,12 +1606,12 @@ fn dkim_config(
 /// `.env` file, a platform's config-var field) hold one line only. Writing the
 /// key with `\n` escapes is the convention those places grew, so both forms are
 /// accepted and mean the same key.
-fn unescape_newlines(value: &str) -> String {
+pub(crate) fn unescape_newlines(value: &str) -> String {
     value.replace("\\n", "\n")
 }
 
 /// Returns `true` when `value` is a dotted sequence of DNS labels.
-fn is_dns_name(value: &str) -> bool {
+pub(crate) fn is_dns_name(value: &str) -> bool {
     !value.is_empty()
         && value.split('.').all(|label| {
             !label.is_empty()
@@ -1580,7 +1638,7 @@ fn domain_covers(domain: &str, from_domain: &str) -> bool {
 /// A provider with neither credential is simply not enabled. A provider with
 /// one of the two is a misconfiguration: the button would be rendered and
 /// every click would fail, so startup stops and names the missing variable.
-fn oauth_providers(
+pub(crate) fn oauth_providers(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<OauthProviderConfig>, Error> {
     let mut configured = Vec::new();
@@ -1683,6 +1741,12 @@ impl Error {
     #[must_use]
     pub fn variable(&self) -> &str {
         self.variable
+    }
+
+    /// The failure on its own, without the backtrace [`Display`] adds.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 

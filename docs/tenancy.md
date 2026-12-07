@@ -84,6 +84,8 @@ That is the one scope which is not in the default set, and the reason is blast r
 
 `anubis::guard::PlatformMember` is the guard. It admits an account holding any platform-scoped role and answers every other signed-in account `404`, byte-identical to a route that does not exist, for the same reason the tenant guards do it: an operator console that returns `403` has told a stranger it is there. Holding a platform role is admission; what an operator may do still comes from the compiled role set, so a handler calls `operator.require(Action::Update, "Sample")` exactly as a team handler does.
 
+The framework guards one platform surface of its own, the deployment's credentials, on `Platform::Credential` (`anubis::credentials::SUBJECT`). Like the tenancy framework subjects it is namespaced so no model collides with it, and unlike them it is named only by platform roles, so it never enters an organization's role vocabulary: the starter's `operator` role grants `Platform::Credential: [manage]`. See [credentials.md](credentials.md#the-operator-surface).
+
 ### Appointing the first operator
 
 Every tenancy tier appoints administrators through somebody who is already one, and the platform has nobody. Two environment variables close the loop:

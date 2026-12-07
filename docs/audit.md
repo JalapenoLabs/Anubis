@@ -108,6 +108,10 @@ The framework's own surfaces record a dotted verb, and every one is a constant i
 | `WALLET_REFUND_REVERSED` | `wallet.refund_reversed` | A refund that failed after its debit is credited back |
 | `WALLET_AUTO_RECHARGE_CHANGED` | `wallet.auto_recharge_changed` | A person turns auto-recharge on, changes it, or turns it off; the change set is `threshold_micros` and `amount_micros` |
 | `WALLET_AUTO_RECHARGE_FAILED` | `wallet.auto_recharge_failed` | A recharge is refused at Stripe and auto-recharge turns off, attributed to the system |
+| `CREDENTIAL_SET` | `credential.set` | A value is stored under a credential's name where there was none, by an operator or seeded from the environment by the system; the subject is `Platform::Credential`, labelled with the name, at neither a team nor an organization. See [credentials.md](credentials.md#writing) |
+| `CREDENTIAL_REPLACED` | `credential.replaced` | A credential's value is replaced. Never with the value: the only field a credential's change set names is `expires_at` |
+| `CREDENTIAL_EXPIRY_CHANGED` | `credential.expiry_changed` | Only a credential's expiry moves; the change set is `expires_at` |
+| `CREDENTIAL_CLEARED` | `credential.cleared` | A credential's value is cleared |
 
 The dot is what tells the two vocabularies apart at a glance, and it is why a scaffolded model's `created` can never collide with a framework verb.
 

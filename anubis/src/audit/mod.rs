@@ -220,6 +220,15 @@ pub const WALLET_REFUND_REVERSED: &str = "wallet.refund_reversed";
 pub const WALLET_AUTO_RECHARGE_CHANGED: &str = "wallet.auto_recharge_changed";
 /// A recharge was refused at Stripe, so auto-recharge was turned off.
 pub const WALLET_AUTO_RECHARGE_FAILED: &str = "wallet.auto_recharge_failed";
+/// A value was stored under a credential's name where there was none, by an
+/// operator or, from the environment, by the system. See [`crate::credentials`].
+pub const CREDENTIAL_SET: &str = "credential.set";
+/// A credential's value was replaced by another.
+pub const CREDENTIAL_REPLACED: &str = "credential.replaced";
+/// Only a credential's expiry moved; the change set is `expires_at`.
+pub const CREDENTIAL_EXPIRY_CHANGED: &str = "credential.expiry_changed";
+/// A credential's value was cleared.
+pub const CREDENTIAL_CLEARED: &str = "credential.cleared";
 /// A device code was presented again after it was exchanged, so its grant was
 /// revoked.
 ///

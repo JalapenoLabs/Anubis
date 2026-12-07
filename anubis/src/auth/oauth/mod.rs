@@ -72,6 +72,7 @@ use tokio::sync::Mutex;
 use crate::auth::routes::{AuthState, signed_in_jar};
 use crate::auth::session::Sessions;
 use crate::auth::token;
+use crate::credentials::Credentials;
 use crate::schema::oauth_states;
 
 #[doc(inline)]
@@ -124,21 +125,24 @@ pub(crate) struct Runtime {
 
 struct Inner {
     http: openidconnect::reqwest::Client,
-    providers: Vec<OauthProviderConfig>,
-    /// Discovery documents, keyed by provider. Endpoints and signing keys
+    /// Where each provider's client id and secret are read, at every request,
+    /// so a client an operator stores or replaces signs the next person in.
+    credentials: Credentials,
+    /// Discovery documents, keyed by issuer. Endpoints and signing keys
     /// change rarely, and a stale key surfaces as a failed sign-in rather
-    /// than silently; a restart re-discovers.
-    metadata: Mutex<HashMap<&'static str, CoreProviderMetadata>>,
+    /// than silently; a restart re-discovers. Keyed by issuer rather than by
+    /// provider, so pointing a provider at another issuer discovers it afresh.
+    metadata: Mutex<HashMap<String, CoreProviderMetadata>>,
 }
 
 impl Runtime {
-    /// Builds the runtime for the providers the environment enabled.
+    /// Builds the runtime for the providers `credentials` hold.
     ///
     /// # Panics
     /// Panics when the rustls backend cannot initialize, which means a broken
     /// build rather than a runtime condition; `reqwest::Client::new` panics
     /// for the same reason.
-    pub(crate) fn new(providers: Vec<OauthProviderConfig>) -> Self {
+    pub(crate) fn new(credentials: Credentials) -> Self {
         let http = openidconnect::reqwest::ClientBuilder::new()
             // Following redirects on a server-side token or discovery call
             // turns a compromised provider response into an SSRF primitive.
@@ -149,25 +153,28 @@ impl Runtime {
         Self {
             inner: Arc::new(Inner {
                 http,
-                providers,
+                credentials,
                 metadata: Mutex::new(HashMap::new()),
             }),
         }
     }
 
-    /// The providers the environment enabled, in registry order.
-    fn enabled(&self) -> impl Iterator<Item = &'static OauthProvider> + '_ {
+    /// The providers enabled right now, in registry order.
+    fn enabled(&self) -> Vec<&'static OauthProvider> {
         self.inner
-            .providers
+            .credentials
+            .oauth_providers()
             .iter()
             .map(OauthProviderConfig::provider)
+            .collect()
     }
 
-    /// The configuration for `key`, when that provider is enabled.
-    fn config(&self, key: &str) -> Option<&OauthProviderConfig> {
+    /// The configuration for `key`, when that provider is enabled right now.
+    fn config(&self, key: &str) -> Option<OauthProviderConfig> {
         self.inner
-            .providers
-            .iter()
+            .credentials
+            .oauth_providers()
+            .into_iter()
             .find(|config| config.provider().key == key)
     }
 
@@ -186,7 +193,7 @@ impl Runtime {
     ) -> Result<CoreProviderMetadata, Failure> {
         let key = config.provider().key;
         let mut cache = self.inner.metadata.lock().await;
-        if let Some(metadata) = cache.get(key) {
+        if let Some(metadata) = cache.get(config.issuer()) {
             return Ok(metadata.clone());
         }
 
@@ -209,7 +216,7 @@ impl Runtime {
                 Failure::Unavailable
             })?;
 
-        cache.insert(key, metadata.clone());
+        cache.insert(config.issuer().to_owned(), metadata.clone());
         Ok(metadata)
     }
 }
@@ -232,13 +239,14 @@ struct ProvidersBody {
 
 /// Answers with the providers this deployment can actually sign in with.
 ///
-/// The list is the environment's, so it is empty until a provider's
-/// credentials are set, and a sign-in page that renders it renders no button
-/// that would fail.
+/// The list is the credentials', so it is empty until a provider's client
+/// id and secret are both stored, and a sign-in page that renders it renders
+/// no button that would fail.
 async fn providers(State(state): State<AuthState>) -> Json<ProvidersBody> {
     let providers = state
         .oauth
         .enabled()
+        .into_iter()
         .map(|provider| ProviderView {
             key: provider.key,
             display_name: provider.display_name,
@@ -283,8 +291,8 @@ async fn begin_flow(
     };
     let provider = config.provider();
 
-    let metadata = state.oauth.metadata(config).await?;
-    let client = discovered_client(config, metadata, &state.app_url)?;
+    let metadata = state.oauth.metadata(&config).await?;
+    let client = discovered_client(&config, metadata, &state.app_url)?;
 
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let raw_token = token::generate();
@@ -380,8 +388,8 @@ async fn finish_flow(
     let mut connection = state.pool.get().await.map_err(internal)?;
     let flow = take_flow(&mut connection, config.provider().key, &raw_token).await?;
 
-    let metadata = state.oauth.metadata(config).await?;
-    let client = discovered_client(config, metadata, &state.app_url)?;
+    let metadata = state.oauth.metadata(&config).await?;
+    let client = discovered_client(&config, metadata, &state.app_url)?;
 
     let token_response = client
         .exchange_code(AuthorizationCode::new(code))

@@ -516,7 +516,7 @@ impl Credentials for Recorded {
         })
     }
 
-    fn record<'a>(&'a self, usage: Usage<'a>) -> CredentialsFuture<'a, ()> {
+    fn record<'a>(&'a self, _target: &'a Target, usage: Usage<'a>) -> CredentialsFuture<'a, ()> {
         Box::pin(async move {
             let entry = match usage {
                 Usage::Accepted => "accepted".to_owned(),

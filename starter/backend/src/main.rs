@@ -1,8 +1,8 @@
 //! The Anubis starter application server.
 //!
 //! The composition root: it reads configuration, migrates the database, seeds
-//! the operator the environment names, and mounts the framework's routers
-//! alongside the application's own
+//! the operator the environment names, opens the credentials store, and mounts
+//! the framework's routers alongside the application's own
 //! [`account_router`], with the built frontend behind them all. The
 //! application itself lives in the library beside this file, which is what
 //! lets the integration tests drive the real routers.
@@ -12,8 +12,12 @@
 //! shutdown, comes from the one call to [`anubis::server::serve`]. See
 //! `docs/server.md`.
 
+use std::sync::Arc;
+
 use anubis::billing::PlanSet;
 use anubis::config::AppConfig;
+use anubis::credentials::Credentials;
+use anubis::reporting::{self, Reporter, Source};
 use anubis::roles::RoleSet;
 use anubis::{db, server, telemetry};
 use anubis_starter::{
@@ -36,6 +40,10 @@ static GLOBAL: MiMalloc = MiMalloc;
 const EXPORT_OPENAPI: &str = "openapi";
 
 #[tokio::main]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the composition root reads top to bottom in the order the application starts"
+)]
 async fn main() {
     if std::env::args().nth(1).as_deref() == Some(EXPORT_OPENAPI) {
         let document =
@@ -45,37 +53,37 @@ async fn main() {
     }
 
     let config = AppConfig::from_env().expect("invalid environment configuration");
-    telemetry::init(&config).expect("failed to install the tracing subscriber");
+
+    // Every ERROR line, panic, and unexplained 500 becomes an error report,
+    // filed as one GitHub issue per fault once an operator stores the token.
+    // Reports wait in the reporter until the pool exists; see docs/reporting.md.
+    let (reporter, inbox) = Reporter::new(Source::Server);
+    telemetry::init_with_reporting(&config, &reporter)
+        .expect("failed to install the tracing subscriber");
+    reporting::install_panic_hook(reporter.clone());
 
     let (roles, plans) = definitions();
+    let pool = database(&config, &roles).await;
 
-    let database = config
-        .database
-        .as_ref()
-        .expect("DATABASE_URL is required (e.g. postgres://user:pass@localhost/app_development)");
+    let (stop_reporting, reporting_stops) = tokio::sync::oneshot::channel::<()>();
+    let recording = tokio::spawn(inbox.run(pool.clone(), async move {
+        let _stopped = reporting_stops.await;
+    }));
 
-    // Framework tables first: the application's reference them.
-    db::run_pending_migrations(database.url())
+    // Stripe's keys, the mail relay, the sign-in providers, and the GitHub
+    // token live in the database, sealed under ANUBIS_SECRET_KEY, and every
+    // process reads a replaced one at once. A value still in the environment
+    // seeds the store the first time it meets that name. To declare the
+    // application's own, start from `Catalog::framework()` and pass it to
+    // `.catalog(..)`; see docs/credentials.md.
+    let credentials = Credentials::builder(pool.clone(), &config, &roles)
+        .start()
         .await
-        .expect("failed to run framework migrations");
-    db::run_app_migrations(database.url(), APP_MIGRATIONS)
-        .await
-        .expect("failed to run application migrations");
-    let pool = db::connect(database.url())
-        .await
-        .expect("failed to connect to the database");
+        .expect("failed to open the credentials store");
 
-    // ANUBIS_INITIAL_ADMIN_EMAIL, when the deployment sets it. The platform
-    // tier has no roster to appoint the first operator through, so the
-    // environment is what appoints them. Idempotent, and never a password
-    // reset; see docs/tenancy.md.
-    anubis::platform::ensure_initial_admin(&pool, &config, &roles)
-        .await
-        .expect("failed to seed the initial admin");
-
-    // SMTP when SMTP_URL is set, otherwise the log mailer, which prints emails
-    // and their action links to the console.
-    let mailer = anubis::mail::Mailer::from_config(&config).expect("invalid mail configuration");
+    // SMTP when an operator stores a relay, otherwise the log mailer, which
+    // prints emails and their action links to the console.
+    let mailer = anubis::mail::Mailer::from_credentials(&credentials);
 
     // Realtime channels: the event sequence, the replay buffers, and the
     // fanout live in Redis when REDIS_URL is set and in process otherwise.
@@ -109,12 +117,18 @@ async fn main() {
             "/account",
             anubis::audit::router(pool.clone(), roles.clone()),
         )
-        // To look at every uploaded avatar before it is stored (an explicit
-        // content classifier, say), mount `anubis::auth::router_with` with
-        // `anubis::auth::Options::new().image_screen(..)`; see docs/api.md.
+        // Sign-in providers come from the credentials store. To look at every
+        // uploaded avatar before it is stored (an explicit content classifier,
+        // say), add `.image_screen(..)` to these options; see docs/api.md.
         .nest(
             "/auth",
-            anubis::auth::router(pool.clone(), mailer.clone(), &config, &rate_limit),
+            anubis::auth::router_with(
+                pool.clone(),
+                mailer.clone(),
+                &config,
+                &rate_limit,
+                anubis::auth::Options::new().credentials(&credentials),
+            ),
         )
         // The plans reach tenancy because the `seats` limit is enforced where
         // people join: an invitation past the plan's seats is refused, and a
@@ -131,11 +145,17 @@ async fn main() {
             ),
         )
         // The plan an organization is on, and the Stripe redirects that change
-        // it. Without STRIPE_SECRET_KEY the read still answers and the writes
-        // answer 503; see docs/billing.md.
+        // it. Until an operator stores STRIPE_SECRET_KEY the read still answers
+        // and the writes answer 503; see docs/billing.md.
         .nest(
             "/billing",
-            anubis::billing::router(pool.clone(), roles.clone(), plans.clone(), &config),
+            anubis::billing::router(
+                pool.clone(),
+                roles.clone(),
+                plans.clone(),
+                &config,
+                &credentials,
+            ),
         )
         // Stripe's own events, at /webhooks/stripe-billing. Framework-mounted
         // because the subscription lifecycle is the framework's, and named so
@@ -143,7 +163,7 @@ async fn main() {
         // /webhooks/stripe for itself.
         .nest(
             "/webhooks",
-            anubis::billing::webhook_router(pool.clone(), &config),
+            anubis::billing::webhook_router(pool.clone(), &credentials),
         )
         .nest(
             "/developers",
@@ -168,6 +188,12 @@ async fn main() {
             anubis::api::v1::router_with(pool.clone(), api_v1_router(&pool, &roles), openapi()),
         )
         .nest("/account", account_router(&pool, &roles))
+        // The deployment's credentials, for its operators, and the public
+        // settings a browser may read.
+        .nest(
+            "/platform",
+            anubis::credentials::router(credentials.clone()),
+        )
         .merge(connected_clients(&pool, &config, &rate_limit))
         // Incoming webhooks from third parties. Unauthenticated on purpose,
         // and mounted outside /account so no guard ever asks a provider for a
@@ -177,10 +203,17 @@ async fn main() {
         // CurrentUser through these extensions.
         .layer(anubis::guard::layer(pool.clone(), roles));
 
-    let app = behind_the_spa(app, &config);
+    let app = reporting::instrument(behind_the_spa(app, &config), reporter);
 
     // Background jobs run in this process, in a worker built beside this one.
-    let worker = worker(&pool, plans, &config, channels, &webhook_options);
+    let worker = worker(
+        &pool,
+        plans,
+        &config,
+        channels,
+        &webhook_options,
+        &credentials,
+    );
 
     let (stop_worker, worker_stops) = tokio::sync::oneshot::channel::<()>();
     let working = tokio::spawn(worker.run(async move {
@@ -200,6 +233,45 @@ async fn main() {
     working
         .await
         .expect("the job worker must shut down cleanly");
+
+    // Last, so a panic while draining is still recorded.
+    let _recording = stop_reporting.send(());
+    recording
+        .await
+        .expect("the error report inbox must shut down cleanly");
+}
+
+/// Migrates the database, connects to it, and seeds the operator the environment names.
+///
+/// # Panics
+/// Panics when `DATABASE_URL` is unset, a migration fails, or the database
+/// cannot be reached: nothing can be served without it.
+async fn database(config: &AppConfig, roles: &RoleSet) -> db::DbPool {
+    let database = config
+        .database
+        .as_ref()
+        .expect("DATABASE_URL is required (e.g. postgres://user:pass@localhost/app_development)");
+
+    // Framework tables first: the application's reference them.
+    db::run_pending_migrations(database.url())
+        .await
+        .expect("failed to run framework migrations");
+    db::run_app_migrations(database.url(), APP_MIGRATIONS)
+        .await
+        .expect("failed to run application migrations");
+    let pool = db::connect(database.url())
+        .await
+        .expect("failed to connect to the database");
+
+    // ANUBIS_INITIAL_ADMIN_EMAIL, when the deployment sets it. The platform
+    // tier has no roster to appoint the first operator through, so the
+    // environment is what appoints them. Idempotent, and never a password
+    // reset; see docs/tenancy.md.
+    anubis::platform::ensure_initial_admin(&pool, config, roles)
+        .await
+        .expect("failed to seed the initial admin");
+
+    pool
 }
 
 /// The application's roles and plans, validated before anything is served.
@@ -272,26 +344,31 @@ fn behind_the_spa(app: Router, config: &AppConfig) -> Router {
 /// Builds the background job worker this process runs.
 ///
 /// Registering a job is the whole of the wiring: it subscribes the worker to
-/// that job's queue and captures whatever the handler needs. Five jobs are the
-/// framework's own, outgoing webhook delivery, the notification ping, the two
-/// halves of the Stripe subscription lifecycle, and the wallet's auto-recharge;
-/// the application's are
-/// registered by `register_jobs`, which is where a scaffolded job lands.
+/// that job's queue and captures whatever the handler needs. Seven jobs are
+/// the framework's own: outgoing webhook delivery, the notification ping, the
+/// two halves of the Stripe subscription lifecycle, the wallet's
+/// auto-recharge, the daily credentials check, and filing error reports. The
+/// application's are registered by `register_jobs`, which is where a
+/// scaffolded job lands.
 fn worker(
     pool: &anubis::db::DbPool,
     plans: PlanSet,
     config: &AppConfig,
     channels: anubis::realtime::Channels,
     webhook_options: &anubis::webhooks::Options,
+    credentials: &Credentials,
 ) -> anubis::jobs::Worker {
     let deliverer =
         anubis::webhooks::Deliverer::with_options(pool.clone(), config, webhook_options);
-    let reconciler = anubis::billing::Reconciler::new(pool.clone(), plans, config);
+    let reconciler = anubis::billing::Reconciler::new(pool.clone(), plans, credentials);
     let seats = reconciler.clone();
     let recharger = reconciler.clone();
     // A notification commits with the write that caused it; this is what tells
     // the recipient's browser to refetch once that commit has happened.
     let pinger = anubis::notifications::Pinger::new(channels);
+    let checked = credentials.clone();
+    let tracker = reporting::github::GitHub::new(Arc::new(credentials.clone()));
+    let filer = reporting::Filer::new(pool.clone(), Arc::new(tracker), "Anubis starter");
 
     let worker = anubis::jobs::Worker::builder(pool.clone())
         .register(move |job: anubis::webhooks::DeliverWebhook| {
@@ -317,6 +394,17 @@ fn worker(
         .register(move |job: anubis::billing::RechargeWallet| {
             let recharger = recharger.clone();
             async move { recharger.recharge_wallet(job).await }
+        })
+        // Once a day every stored credential that declares a check is checked,
+        // and operators are warned 14, 7, and 1 days before an expiry.
+        .register(move |job: anubis::credentials::CheckCredentials| {
+            let credentials = checked.clone();
+            async move { credentials.run_checks(job).await }
+        })
+        // A new fault becomes one GitHub issue, with the token the store holds.
+        .register(move |job: reporting::FileErrorReport| {
+            let filer = filer.clone();
+            async move { filer.file(job).await }
         });
 
     register_jobs(pool, worker).build()

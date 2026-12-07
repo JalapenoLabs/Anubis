@@ -49,6 +49,7 @@ use super::subscriptions::{self, Subscriptions, TopUp};
 use super::wallet::{self, Wallet, WalletEntry};
 use crate::audit;
 use crate::config::AppConfig;
+use crate::credentials::Credentials;
 use crate::db::DbPool;
 use crate::guard::OrganizationMember;
 use crate::http::{ApiError, ListParams, Pagination};
@@ -77,13 +78,19 @@ const FLAT_QUANTITY: i64 = 1;
 /// Returns the billing routes for an application to mount under `/billing`.
 ///
 /// The plan set is the application's validated `config/billing.yml`; the
-/// config supplies the Stripe credentials and the public base URL the return
-/// links are built from.
-pub fn router(pool: DbPool, roles: RoleSet, plans: PlanSet, config: &AppConfig) -> Router {
+/// config supplies the public base URL the return links are built from, and
+/// `credentials` the Stripe key, read at every call.
+pub fn router(
+    pool: DbPool,
+    roles: RoleSet,
+    plans: PlanSet,
+    config: &AppConfig,
+    credentials: &Credentials,
+) -> Router {
     // The service holds the same plans, because it resolves the plan a Stripe
     // price belongs to; building it here rather than taking one is what keeps
     // the application's mount a single call.
-    let subscriptions = Subscriptions::new(pool.clone(), plans.clone(), config);
+    let subscriptions = Subscriptions::new(pool.clone(), plans.clone(), config, credentials);
     let state = BillingState {
         pool: pool.clone(),
         reconciler: subscriptions.reconciler.clone(),
@@ -125,8 +132,9 @@ pub fn router(pool: DbPool, roles: RoleSet, plans: PlanSet, config: &AppConfig) 
 struct BillingState {
     pool: DbPool,
     plans: Arc<PlanSet>,
-    /// Absent until `STRIPE_SECRET_KEY` is set, which disables every write.
-    stripe: Option<stripe::Client>,
+    /// Unconfigured until `STRIPE_SECRET_KEY` is stored, which disables every
+    /// write.
+    stripe: stripe::Access,
     reconciler: Reconciler,
     subscriptions: Subscriptions,
     app_url: String,
@@ -328,7 +336,7 @@ async fn overview(
         plan_source,
         subscription,
         subscriptions: list_all.then_some(subscriptions),
-        billing_enabled: state.stripe.is_some(),
+        billing_enabled: state.stripe.is_configured(),
         seats_used,
         wallet,
     })
@@ -452,7 +460,7 @@ async fn open_portal(
     member: OrganizationMember,
 ) -> Result<impl IntoResponse, ApiError> {
     require_billing_authority(&member)?;
-    let stripe = configured(&state)?;
+    let stripe = &configured(&state)?;
 
     let mut connection = state.pool.get().await.map_err(log_internal)?;
     let customer_id = subscriptions::stored_customer_id(&mut connection, member.organization.id)
@@ -615,8 +623,8 @@ fn wallet_terms(state: &BillingState) -> Result<&WalletTerms, ApiError> {
 }
 
 /// The Stripe client, or the honest answer that this deployment has none.
-fn configured(state: &BillingState) -> Result<&stripe::Client, ApiError> {
-    state.stripe.as_ref().ok_or_else(|| {
+fn configured(state: &BillingState) -> Result<stripe::Client, ApiError> {
+    state.stripe.client().ok_or_else(|| {
         ApiError::unavailable(
             "Billing is not configured for this deployment. Set STRIPE_SECRET_KEY to enable it.",
         )

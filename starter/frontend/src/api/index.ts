@@ -4,11 +4,20 @@
 import ky from 'ky'
 
 // Misc
-import { createAnubisApi } from '@jalapenolabs/anubis'
+import { createAnubisApi, createAnubisPlatformApi } from '@jalapenolabs/anubis'
 
 // The vite dev server proxies the backend routes; in production the backend
 // serves the SPA, so same-origin works everywhere.
 export const api = createAnubisApi()
+
+/**
+ * The client for the platform tier's operator routes, such as the credentials.
+ *
+ * Its own client because the general one carries no operator routes: an
+ * application that keeps its operator screens in a separate staff app builds
+ * this only there, and its customer build never ships them.
+ */
+export const platformApi = createAnubisPlatformApi()
 
 /**
  * The client for the application's own endpoints, mounted under `/account`.

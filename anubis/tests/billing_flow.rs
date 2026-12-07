@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anubis::billing::PlanSet;
 use anubis::config::AppConfig;
+use anubis::credentials::Credentials;
 use anubis::roles::RoleSet;
 use anubis::schema::{organization_memberships, organizations, subscriptions};
 use axum::extract::State;
@@ -188,9 +189,10 @@ fn config(api_base: &str) -> AppConfig {
 fn billing_router(pool: anubis::db::DbPool, config: &AppConfig) -> Router {
     let roles = RoleSet::from_yaml(ROLES_YML).expect("roles must parse");
     let plans = PlanSet::from_yaml(BILLING_YML).expect("plans must parse");
+    let credentials = Credentials::from_config(config);
     Router::new().nest(
         "/billing",
-        anubis::billing::router(pool, roles, plans, config),
+        anubis::billing::router(pool, roles, plans, config, &credentials),
     )
 }
 

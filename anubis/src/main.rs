@@ -94,6 +94,12 @@ enum Command {
 enum SecretCommand {
     /// Print a fresh `ANUBIS_SECRET_KEY`.
     Generate,
+    /// Seal every stored secret again under `ANUBIS_SECRET_KEY`.
+    ///
+    /// Opens what `ANUBIS_PREVIOUS_SECRET_KEY` sealed and seals it under the
+    /// current key: the credentials store, TOTP seeds, and outgoing webhook
+    /// signing secrets. Reads `DATABASE_URL`. Safe to run again.
+    Rotate,
 }
 
 #[derive(Debug, Subcommand)]
@@ -246,6 +252,9 @@ fn main() -> ExitCode {
         Command::Secret {
             command: SecretCommand::Generate,
         } => cli::secret::generate(),
+        Command::Secret {
+            command: SecretCommand::Rotate,
+        } => cli::secret::rotate(),
     }
 }
 

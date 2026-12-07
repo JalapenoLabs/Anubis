@@ -93,6 +93,15 @@ pub const WALLET_LOW_BALANCE: &str = "wallet.low_balance";
 /// organization's administrators.
 pub const WALLET_RECHARGE_FAILED: &str = "wallet.recharge_failed";
 
+/// A stored credential's expiry is 14, 7, or 1 days away, told to operators.
+///
+/// The kind its staff-channel event carries too. See [`crate::credentials`].
+pub const CREDENTIAL_EXPIRING: &str = crate::credentials::EXPIRING;
+
+/// A provider refused a stored credential for the first time since it last
+/// worked, told to operators. See [`crate::credentials`].
+pub const CREDENTIAL_FAILED: &str = crate::credentials::FAILED;
+
 /// Writes one notification and asks its recipient's browsers to refetch.
 ///
 /// The insert and the ping's enqueue both ride `connection`, which is the

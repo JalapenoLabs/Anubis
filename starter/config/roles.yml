@@ -78,9 +78,11 @@ roles:
 
   # Operates the deployment itself, above every organization in it. Held on the
   # account rather than through a membership, because the platform has no
-  # roster; ANUBIS_INITIAL_ADMIN_EMAIL is what appoints the first one. The
-  # starter grants it nothing, because the starter has no operator screens: an
-  # application adds the models its own operators work with.
+  # roster; ANUBIS_INITIAL_ADMIN_EMAIL is what appoints the first one. It
+  # manages the deployment's credentials (`Platform::Credential`, a framework
+  # subject only a platform role may name), and an application adds the models
+  # its own operators work with.
   operator:
     scopes: [platform]
-    models: {}
+    models:
+      Platform::Credential: [manage]

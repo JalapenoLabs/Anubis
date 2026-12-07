@@ -19,6 +19,12 @@
 //! SMTP wherever `SMTP_URL` is set, and writes to the log everywhere else, so
 //! a freshly stamped app runs with no configuration. See `docs/email.md`.
 //!
+//! [`Mailer::from_credentials`] makes the same choice at every send, from the
+//! relay, sender, and DKIM key kept in [`crate::credentials`]: an operator who
+//! replaces the relay changes where the next email goes, with no restart. The
+//! transport is rebuilt only when one of those values changed, so its
+//! connection pool lives as long as the relay it belongs to.
+//!
 //! # The SMTP backend
 //!
 //! Connections are pooled and opened lazily, so building a mailer performs no
@@ -70,7 +76,8 @@ use lettre::message::dkim::{self, DkimSigningAlgorithm, DkimSigningKey, DkimSign
 use lettre::message::header::ContentType;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
-use crate::config::{AppConfig, DkimConfig};
+use crate::config::{AppConfig, DkimConfig, SmtpConfig};
+use crate::credentials::Credentials;
 
 /// Which email this is, independently of the words in it.
 ///
@@ -197,6 +204,7 @@ enum Backend {
     Test(TestOutbox),
     Smtp(Smtp),
     Custom(Arc<dyn Transport>),
+    Stored(StoredSmtp),
 }
 
 impl Mailer {
@@ -274,22 +282,8 @@ impl Mailer {
 
     /// Builds the SMTP backend, signing when the deployment configured a key.
     fn build_smtp(url: &str, from: &str, dkim: Option<&DkimConfig>) -> Result<Self, Error> {
-        let from = from.parse::<Mailbox>().map_err(|source| {
-            Error::new("the sender address is not a valid email address", source)
-        })?;
-
-        let transport = AsyncSmtpTransport::<Tokio1Executor>::from_url(url)
-            .map_err(|source| Error::new("the SMTP relay URL could not be parsed", source))?
-            .build();
-
-        let dkim = dkim.map(signer).transpose()?.map(Arc::new);
-
         Ok(Self {
-            backend: Backend::Smtp(Smtp {
-                transport,
-                from,
-                dkim,
-            }),
+            backend: Backend::Smtp(Smtp::new(url, from, dkim)?),
         })
     }
 
@@ -307,9 +301,46 @@ impl Mailer {
     /// Panics when a relay is configured and no tokio runtime is running; see
     /// [`Mailer::smtp`].
     pub fn from_config(config: &AppConfig) -> Result<Self, Error> {
-        match &config.smtp {
-            Some(smtp) => Self::build_smtp(smtp.url(), smtp.from(), smtp.dkim()),
-            None => Ok(Self::log()),
+        if let Some(smtp) = &config.smtp {
+            return Self::build_smtp(smtp.url(), smtp.from(), smtp.dkim());
+        }
+
+        // A warning rather than a refusal: a first deploy that sends no email
+        // should not be blocked on mail configuration.
+        if config.environment.is_production() {
+            tracing::warn!(
+                "SMTP_URL is not set: email delivery is disabled and every message is written to \
+                 the log instead, so verification, password reset, sign-in code, and invitation \
+                 email reach nobody until it is",
+            );
+        }
+        Ok(Self::log())
+    }
+
+    /// A mailer that delivers through the relay kept in `credentials`.
+    ///
+    /// Reads `SMTP_URL`, `MAIL_FROM`, and the DKIM trio at every send, so a
+    /// replaced relay takes effect on the next email; while none is stored,
+    /// emails go to the log exactly as [`Mailer::log`] writes them. See
+    /// [`crate::credentials`].
+    ///
+    /// # Panics
+    /// A send panics when called outside a tokio runtime, as
+    /// [`Mailer::smtp`] does.
+    #[must_use]
+    pub fn from_credentials(credentials: &Credentials) -> Self {
+        if credentials.is_production() && credentials.smtp().is_none() {
+            tracing::warn!(
+                "SMTP_URL is not set: email goes to the log instead, so verification, password \
+                 reset, sign-in code, and invitation email reach nobody until an operator \
+                 stores a relay",
+            );
+        }
+        Self {
+            backend: Backend::Stored(StoredSmtp {
+                credentials: credentials.clone(),
+                built: Arc::new(Mutex::new(None)),
+            }),
         }
     }
 
@@ -318,36 +349,25 @@ impl Mailer {
     /// # Errors
     /// The log and test backends never fail. The SMTP backend returns an
     /// [`Error`] when the recipient address does not parse, or when the relay
-    /// refuses the connection, the credentials, or the message.
+    /// refuses the connection, the credentials, or the message. A mailer over
+    /// the credentials store also returns one when the stored relay or DKIM
+    /// key cannot be read.
     pub async fn send(&self, email: Email) -> Result<(), Error> {
         match &self.backend {
             Backend::Log => {
-                tracing::info!(
-                    email.to = %email.to,
-                    email.kind = ?email.kind,
-                    email.subject = %email.subject,
-                    email.body = %email.text_body,
-                    "email delivered to log backend for {{email.to}}: {{email.subject}}",
-                );
+                log(&email);
                 Ok(())
             }
             Backend::Test(outbox) => {
                 outbox.push(email);
                 Ok(())
             }
-            Backend::Smtp(smtp) => {
-                let message = smtp.message(&email)?;
-                smtp.transport
-                    .send(message)
-                    .await
-                    .map_err(|source| Error::new("the SMTP relay refused the message", source))?;
-
-                // Bodies carry action links, so only the envelope is logged.
-                tracing::info!(
-                    email.to = %email.to,
-                    email.subject = %email.subject,
-                    "email delivered over SMTP to {{email.to}}: {{email.subject}}",
-                );
+            Backend::Smtp(smtp) => smtp.send(&email).await,
+            Backend::Stored(stored) => {
+                if let Some(smtp) = stored.current()? {
+                    return smtp.send(&email).await;
+                }
+                log(&email);
                 Ok(())
             }
             Backend::Custom(transport) => {
@@ -379,6 +399,42 @@ struct Smtp {
 }
 
 impl Smtp {
+    /// A relay at `url`, sending as `from`, signing when `dkim` is given.
+    fn new(url: &str, from: &str, dkim: Option<&DkimConfig>) -> Result<Self, Error> {
+        let from = from.parse::<Mailbox>().map_err(|source| {
+            Error::new("the sender address is not a valid email address", source)
+        })?;
+
+        let transport = AsyncSmtpTransport::<Tokio1Executor>::from_url(url)
+            .map_err(|source| Error::new("the SMTP relay URL could not be parsed", source))?
+            .build();
+
+        let dkim = dkim.map(signer).transpose()?.map(Arc::new);
+
+        Ok(Self {
+            transport,
+            from,
+            dkim,
+        })
+    }
+
+    /// Delivers `email` through the relay.
+    async fn send(&self, email: &Email) -> Result<(), Error> {
+        let message = self.message(email)?;
+        self.transport
+            .send(message)
+            .await
+            .map_err(|source| Error::new("the SMTP relay refused the message", source))?;
+
+        // Bodies carry action links, so only the envelope is logged.
+        tracing::info!(
+            email.to = %email.to,
+            email.subject = %email.subject,
+            "email delivered over SMTP to {{email.to}}: {{email.subject}}",
+        );
+        Ok(())
+    }
+
     /// Renders `email` as an RFC 5322 message from this relay's sender.
     fn message(&self, email: &Email) -> Result<Message, Error> {
         let to = email.to.parse::<Mailbox>().map_err(|source| {
@@ -412,6 +468,70 @@ impl fmt::Debug for Smtp {
             .field("signed", &self.dkim.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// The relay kept in the credentials store, built once per stored value.
+#[derive(Clone)]
+struct StoredSmtp {
+    credentials: Credentials,
+    /// The relay last built, shared by every clone of the mailer so one
+    /// rebuild serves them all.
+    built: Arc<Mutex<Option<Built>>>,
+}
+
+/// The relay built from one stored configuration, or `None` when none was stored.
+struct Built {
+    config: Option<SmtpConfig>,
+    smtp: Option<Smtp>,
+}
+
+impl StoredSmtp {
+    /// The relay the store holds now, rebuilt only when its configuration changed.
+    ///
+    /// Compared by the relay's own values rather than by any change in the
+    /// store, so a Stripe key replaced or an operator reading the settings
+    /// screen never drops the relay's pooled connections.
+    fn current(&self) -> Result<Option<Smtp>, Error> {
+        let config = self.credentials.smtp();
+        let mut built = self
+            .built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(built) = built.as_ref()
+            && built.config == config
+        {
+            return Ok(built.smtp.clone());
+        }
+
+        let smtp = config
+            .as_ref()
+            .map(|config| Smtp::new(config.url(), config.from(), config.dkim()))
+            .transpose()?;
+        *built = Some(Built {
+            config,
+            smtp: smtp.clone(),
+        });
+        Ok(smtp)
+    }
+}
+
+impl fmt::Debug for StoredSmtp {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredSmtp")
+            .field("credentials", &self.credentials)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Writes `email` to the log, action links included: the development backend.
+fn log(email: &Email) {
+    tracing::info!(
+        email.to = %email.to,
+        email.kind = ?email.kind,
+        email.subject = %email.subject,
+        email.body = %email.text_body,
+        "email delivered to log backend for {{email.to}}: {{email.subject}}",
+    );
 }
 
 /// Turns configured signing settings into a signer, reading the key once.
@@ -956,5 +1076,62 @@ mod tests {
             .with_param("link", "second");
 
         assert_eq!(email.params.get("link").map(String::as_str), Some("second"));
+    }
+
+    /// Every log line written while it is the default subscriber.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("the capture lock must not be poisoned")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'writer self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn production_says_once_per_mailer_that_mail_goes_to_the_log_and_billing_is_off() {
+        // A throwaway key: production refuses to start without one.
+        let config = AppConfig::from_lookup(|name| match name {
+            "ANUBIS_ENV" => Some("production".to_owned()),
+            "ANUBIS_SECRET_KEY" => Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_owned()),
+            _ => None,
+        })
+        .expect("a production configuration parses");
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let credentials = crate::credentials::Credentials::from_config(&config);
+            let _from_config = Mailer::from_config(&config).expect("the log mailer builds");
+            let _from_credentials = Mailer::from_credentials(&credentials);
+        });
+
+        let logged = String::from_utf8(captured.0.lock().expect("unpoisoned").clone())
+            .expect("log lines are text");
+        assert_eq!(
+            logged.matches("STRIPE_SECRET_KEY is not set").count(),
+            1,
+            "{logged}"
+        );
+        assert_eq!(logged.matches("SMTP_URL is not set").count(), 2, "{logged}");
     }
 }

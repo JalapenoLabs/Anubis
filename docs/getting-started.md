@@ -412,10 +412,10 @@ Google sign-in needs no generated code: the sign-in page renders every provider 
 To enable it:
   register an OAuth client with Google, with this redirect URI:
     <APP_URL>/auth/oauth/google/callback
-  set both credentials in the environment:
-    GOOGLE_OAUTH_CLIENT_ID=...
-    GOOGLE_OAUTH_CLIENT_SECRET=...
-  restart the backend, and the button appears on the sign-in page
+  store both credentials on the operator credentials screen:
+    GOOGLE_OAUTH_CLIENT_ID
+    GOOGLE_OAUTH_CLIENT_SECRET
+  and the button appears on the sign-in page, with no restart
 
 APP_URL must be the origin the browser sees, since it is the base of that redirect URI.
 ```
@@ -561,9 +561,10 @@ and changes those through `anubis::billing::Subscriptions`; see
 billing screen is at `/organizations/:organizationId/billing`, linked from
 organization settings.
 
-Until `STRIPE_SECRET_KEY` is set, every organization is on the free plan,
-reading works, and the write endpoints answer `503` naming the variable. Turn it
-on with a test-mode key and regenerate the frontend catalog after any edit:
+Until `STRIPE_SECRET_KEY` is stored, every organization is on the free plan,
+reading works, and the write endpoints answer `503` naming the key. Turn it on
+by storing a test-mode key on the operator credentials screen,
+`/operator/credentials`, and regenerate the frontend catalog after any edit:
 
 ```sh
 anubis billing generate-ts --file config/billing.yml --out frontend/src/plans.generated.ts
@@ -688,12 +689,17 @@ The image bakes the deployment shape and none of its secrets:
 | `APP_URL` | yes | The public base URL; every email link, OAuth redirect, and Stripe return is built from it |
 | `ANUBIS_SECRET_KEY` | yes in production | Base64 for 32 bytes, from `anubis secret generate` |
 | `ANUBIS_INITIAL_ADMIN_EMAIL`, `ANUBIS_INITIAL_ADMIN_PASSWORD` | to appoint an operator | Grants that address the platform `operator` role at every boot, creating the account once. A grant, never a password reset |
-| `SMTP_URL`, `MAIL_FROM` | to send real email | Otherwise mail goes to the log |
-| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | to charge money | Otherwise every organization is on the free plan |
 | `REDIS_URL` | for more than one instance | Moves realtime's event sequence, replay buffers, and fanout into Redis, shared by every instance |
 | `SESSION_STORE` | to keep sessions in Redis | `redis` keeps them in the Redis `REDIS_URL` names, which must then persist; unset, they stay in Postgres. See [sessions.md](sessions.md) |
 | `CORS_ALLOWED_ORIGINS` | for cross-origin API callers | Exact origins, comma separated |
 | `TRUSTED_PROXY_HEADER` | behind a proxy | Names the header carrying the client address |
+
+Every other secret is a [credential](credentials.md), kept in the database and
+set by an operator at `/operator/credentials`: the mail relay and its sender,
+Stripe's two keys, each sign-in provider's client, and the GitHub token error
+reports are filed with. Each replaces the variable of the same name, and a
+variable still in the environment seeds the store once, the first time it
+starts, so an existing `.env` keeps working.
 
 `SPA_DIR` is the whole switch for serving the frontend. Point it at the build
 output and every path no router claims serves `index.html`, so a cold load of a
@@ -705,9 +711,11 @@ Point the restart policy at `/healthz` and the load balancer's traffic gate at
 Kubernetes' default grace period. See [server.md](server.md) and
 [architecture.md](architecture.md#deployment).
 
-Rotating `ANUBIS_SECRET_KEY` is a one-way door: every value sealed under the old
-key stops opening, so second-factor enrollments are discarded and those users
-enroll again. Treat a rotation as user communication, not just a deploy.
+Rotate `ANUBIS_SECRET_KEY` with the old key kept beside it as
+`ANUBIS_PREVIOUS_SECRET_KEY`, then `anubis secret rotate`, then drop the old
+key; the steps are in [credentials.md](credentials.md#rotating-anubis_secret_key).
+Replacing it without keeping the old one is a one-way door: every value sealed
+under it stops opening.
 
 ## Where to go next
 
@@ -716,7 +724,7 @@ enroll again. Treat a rotation as user communication, not just a deploy.
 - [Tenancy, teams, and organizations](tenancy.md), the model everything chains to
 - [REST API](api.md), the contract, authentication, and rate limits
 - [The server](server.md), what `anubis::server::serve` owns
-- [Background jobs](jobs.md), [Webhooks](webhooks.md), [Realtime](realtime.md), [Billing](billing.md), [Email](email.md), [Error reporting](reporting.md)
+- [Background jobs](jobs.md), [Webhooks](webhooks.md), [Realtime](realtime.md), [Billing](billing.md), [Email](email.md), [Error reporting](reporting.md), [Credentials](credentials.md)
 - [Upgrading](upgrading.md), the versioning policy and `anubis upgrade`
 - [Testing](testing.md) and [CI](ci.md)
 

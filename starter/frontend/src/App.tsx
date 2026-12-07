@@ -35,6 +35,7 @@ import { VerifyEmailPage } from './pages/auth/VerifyEmailPage'
 import { ConsentErrorPage } from './pages/oauth/ConsentErrorPage'
 import { ConsentPage } from './pages/oauth/ConsentPage'
 import { DeviceVerificationPage } from './pages/oauth/DeviceVerificationPage'
+import { CredentialsPage } from './pages/operator/CredentialsPage'
 // 🐺 anubis:page-imports
 
 // Misc
@@ -273,6 +274,14 @@ export function App() {
       element={
         <Workspace>
           <SecuritySettingsPage />
+        </Workspace>
+      }
+    />
+    <Route
+      path={UrlTree.operatorCredentials}
+      element={
+        <Workspace>
+          <CredentialsPage />
         </Workspace>
       }
     />

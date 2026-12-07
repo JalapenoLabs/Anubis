@@ -17,11 +17,16 @@
 //!
 //! # What it tells the credentials
 //!
-//! After every call it reports how the token fared, through
-//! [`Credentials::record`]: accepted, or refused with a sentence that names the
-//! status and what to do about it. That is what lets a settings page show when
-//! the token last worked and why it stopped. An outage is not the token's
-//! fault, so it is not recorded against it.
+//! It reports how the token fared, through [`Credentials::record`], naming the
+//! [`Target`] it used so a token replaced in between is not blamed or
+//! credited: accepted after every write (a read cannot vouch for **Issues:
+//! write**, which is the permission a filing needs), and refused with a
+//! sentence naming the status and what to do about it when GitHub turns the
+//! token away (`401`, or a `403` that is not a spent rate limit). That is what
+//! lets a settings page show when the token last worked and why it stopped.
+//! An outage is not the token's fault, and neither is a request GitHub refuses
+//! for its content or a repository it cannot find, so none of those is
+//! recorded against it.
 
 use std::fmt::{self, Debug, Formatter};
 use std::pin::Pin;
@@ -56,6 +61,12 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Longest piece of GitHub's own message quoted in a refusal.
 const GITHUB_MESSAGE_LIMIT: usize = 300;
+
+/// The header GitHub states an expiring token's expiry in, on every response.
+///
+/// Its value reads `2026-12-31 23:59:59 UTC`, or with a numeric offset in place
+/// of `UTC`. A token that never expires gets no header.
+const TOKEN_EXPIRATION_HEADER: &str = "github-authentication-token-expiration";
 
 /// What a repository name has to look like: `owner/name`.
 static REPOSITORY: LazyLock<Regex> = LazyLock::new(|| {
@@ -92,6 +103,11 @@ impl Target {
     #[must_use]
     pub fn repository(&self) -> &str {
         &self.repository
+    }
+
+    /// The token, for a [`Credentials`] matching a usage to the token it describes.
+    pub(crate) fn token(&self) -> &str {
+        &self.token
     }
 }
 
@@ -149,8 +165,8 @@ pub trait Credentials: Debug + Send + Sync + 'static {
     /// is refused.
     fn target(&self) -> CredentialsFuture<'_, Result<Option<Target>, TrackerError>>;
 
-    /// Records how the token fared. Must not fail the call it describes.
-    fn record<'a>(&'a self, usage: Usage<'a>) -> CredentialsFuture<'a, ()>;
+    /// Records how the token in `target` fared. Must not fail the call it describes.
+    fn record<'a>(&'a self, target: &'a Target, usage: Usage<'a>) -> CredentialsFuture<'a, ()>;
 }
 
 /// Credentials configured once, at boot.
@@ -175,7 +191,7 @@ impl Credentials for Fixed {
         })
     }
 
-    fn record<'a>(&'a self, _usage: Usage<'a>) -> CredentialsFuture<'a, ()> {
+    fn record<'a>(&'a self, _target: &'a Target, _usage: Usage<'a>) -> CredentialsFuture<'a, ()> {
         // Nowhere to record it: a token configured at boot has no screen.
         Box::pin(async {})
     }
@@ -242,6 +258,7 @@ impl GitHub {
             .ok_or_else(TrackerError::not_configured)?;
 
         let url = endpoint.url(&self.api_root, &target.repository)?;
+        let writes = method != Method::GET;
         let mut request = self
             .client
             .request(method, url)
@@ -274,17 +291,86 @@ impl GitHub {
 
         if !status.is_success() {
             let error = refusal(status, &headers, &bytes, &target.repository);
-            if let Some(reason) = error.is_refused().then(|| error.message()) {
-                self.credentials.record(Usage::Refused(reason)).await;
+            // Only a refusal of the token itself is the token's: a 404 names
+            // the repository, and a 422 the request.
+            let about_the_token =
+                matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+            if error.is_refused() && about_the_token {
+                self.credentials
+                    .record(&target, Usage::Refused(error.message()))
+                    .await;
             }
             return Err(error);
         }
 
-        self.credentials.record(Usage::Accepted).await;
+        if writes {
+            self.credentials.record(&target, Usage::Accepted).await;
+        }
         serde_json::from_slice(&bytes).map_err(|error| {
             TrackerError::unavailable(format!("GitHub answered with unreadable JSON: {error}"))
         })
     }
+}
+
+/// Reads the repository with `target`'s token, answering when the token expires.
+///
+/// The cheapest call that proves a token reaches its repository, since every
+/// fine-grained token holds **Metadata: read**. What it cannot prove is the
+/// **Issues** permission, which only a filing exercises; a refusal there is
+/// recorded by [`GitHub`] as it happens. `None` is a token with no expiry.
+///
+/// # Errors
+/// A [`TrackerError`] in the same words a filing would get: refused for a
+/// token GitHub turns away, unavailable for an outage or a spent rate limit.
+pub(crate) async fn reach_repository(
+    api_root: &str,
+    target: &Target,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, TrackerError> {
+    let client = reqwest::Client::builder()
+        .timeout(TIMEOUT)
+        .build()
+        .expect("the GitHub client must build");
+    let url = Endpoint::Repository("").url(api_root.trim_end_matches('/'), &target.repository)?;
+
+    let response = client
+        .get(url)
+        .bearer_auth(target.token.as_str())
+        .header(ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", API_VERSION)
+        .header(USER_AGENT, concat!("anubis/", env!("CARGO_PKG_VERSION")))
+        .send()
+        .await
+        .map_err(|error| {
+            TrackerError::unavailable(format!(
+                "GitHub could not be reached: {}",
+                redact(&error.without_url().to_string())
+            ))
+        })?;
+
+    let status = response.status();
+    let headers = response.headers().clone();
+    if !status.is_success() {
+        let bytes = response.bytes().await.unwrap_or_default();
+        return Err(refusal(status, &headers, &bytes, &target.repository));
+    }
+
+    Ok(headers
+        .get(TOKEN_EXPIRATION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(token_expiration))
+}
+
+/// Reads GitHub's token expiry header, in either of the forms it is written.
+fn token_expiration(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let value = value.trim();
+    if let Some(utc) = value.strip_suffix(" UTC") {
+        return chrono::NaiveDateTime::parse_from_str(utc, "%Y-%m-%d %H:%M:%S")
+            .ok()
+            .map(|naive| naive.and_utc());
+    }
+    chrono::DateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S %z")
+        .ok()
+        .map(|moment| moment.with_timezone(&chrono::Utc))
 }
 
 /// Which endpoint a call is for.
@@ -472,7 +558,18 @@ mod tests {
     use reqwest::StatusCode;
     use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 
-    use super::{Target, fingerprint_search, is_repository, refusal};
+    use super::{Target, fingerprint_search, is_repository, refusal, token_expiration};
+
+    #[test]
+    fn the_token_expiry_reads_in_both_of_its_forms() {
+        let utc = token_expiration("2026-12-31 23:59:59 UTC").expect("the UTC form parses");
+        assert_eq!(utc.to_rfc3339(), "2026-12-31T23:59:59+00:00");
+
+        let offset = token_expiration("2026-12-31 23:59:59 -0700").expect("the offset form parses");
+        assert_eq!(offset.to_rfc3339(), "2027-01-01T06:59:59+00:00");
+
+        assert_eq!(token_expiration("next tuesday"), None);
+    }
 
     #[test]
     fn a_target_never_prints_its_token() {

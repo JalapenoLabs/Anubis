@@ -1083,10 +1083,10 @@ fn report_oauth(scaffold: OauthScaffold) {
         provider.display_name,
     );
     println!("    {}", scaffold.redirect_uri(&app_url));
-    println!("  set both credentials in the environment:");
-    println!("    {}=...", provider.client_id_var);
-    println!("    {}=...", provider.client_secret_var);
-    println!("  restart the backend, and the button appears on the sign-in page");
+    println!("  store both credentials on the operator credentials screen:");
+    println!("    {}", provider.client_id_var);
+    println!("    {}", provider.client_secret_var);
+    println!("  and the button appears on the sign-in page, with no restart");
     println!();
     println!(
         "APP_URL must be the origin the browser sees, since it is the base of that redirect URI."
