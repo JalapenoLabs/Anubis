@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # The real-scaffold proof: every scaffolder in the family, run against the real
-# starter application, with the generated code held to the bar hand-written
+# starter application (full-stack, then backend-only with the template pages
+# moved aside), with the generated code held to the bar hand-written
 # code is held to. rustfmt on untouched output, clippy with warnings denied,
 # the generated narratives against a real Postgres, and the frontend
 # typecheck, lint, test, and production build over the generated TypeScript.
@@ -43,7 +44,8 @@ cd "$root"
 # this by hand. CI checks out clean, so this only ever fires locally. The list
 # names the modules the sequence below generates, and moves when it does.
 leftovers=""
-for module in projects tickets goals tasks tags applied_tags stripe_webhooks; do
+for module in projects tickets goals tasks tags applied_tags stripe_webhooks \
+  invoices invoice_lines invoice_tags; do
   if [ -e "starter/backend/src/$module" ]; then
     leftovers="$leftovers starter/backend/src/$module"
   fi
@@ -110,6 +112,59 @@ scaffold field Goal "owner_id:super_select{class_name=TeamMembership}"
 scaffold field Ticket 'reviewer_id:super_select{"class_name=Tag,source=team.tags"}'
 scaffold oauth google
 scaffold webhook Stripe
+
+echo
+echo "== scaffolding a backend-only domain, with the template pages gone =="
+
+# An application that keeps a frontend of its own carries none of the pages a
+# full-stack scaffold stamps from, so they are moved aside for these runs: each
+# must succeed without reading one. They come back before the frontend checks,
+# which build the full-stack domain above, and the trap brings them back even
+# when a run fails, so a local proof never leaves the starter without them.
+template_pages="
+frontend/src/api/routes/creativeConceptRoutes.ts
+frontend/src/components/CreativeConceptForm.tsx
+frontend/src/locales/models/creativeConcepts.en-US.json
+frontend/src/pages/CreativeConceptPage.tsx
+frontend/src/pages/CreativeConceptsPage.tsx
+frontend/src/api/routes/tangibleThingRoutes.ts
+frontend/src/components/TangibleThingForm.tsx
+frontend/src/components/TangibleThingsSection.tsx
+frontend/src/locales/models/tangibleThings.en-US.json
+frontend/src/pages/TangibleThingPage.tsx
+frontend/src/api/routes/granularDetailRoutes.ts
+frontend/src/components/GranularDetailForm.tsx
+frontend/src/components/GranularDetailsSection.tsx
+frontend/src/locales/models/granularDetails.en-US.json
+frontend/src/pages/GranularDetailPage.tsx
+frontend/src/api/routes/incidentalLinkageRoutes.ts
+"
+aside="$(mktemp -d)"
+restore_pages() {
+  for page in $template_pages; do
+    if [ -e "$aside/$page" ]; then
+      mv "$aside/$page" "starter/$page"
+    fi
+  done
+  rm -rf "${aside:?}"
+}
+trap restore_pages EXIT
+for page in $template_pages; do
+  mkdir -p "$aside/$(dirname "$page")"
+  mv "starter/$page" "$aside/$page"
+done
+
+# A team-owned model with a field of its own, a model nested under it (whose
+# parent has no page to attach to), a field added afterwards, and a join to the
+# full-stack domain's Tag with the has-many-through field that reads through it.
+scaffold model --backend-only Invoice Team name:text_field amount:number_field
+scaffold model --backend-only InvoiceLine Invoice,Team name:text_field
+scaffold field --backend-only Invoice paid:boolean
+scaffold join --backend-only InvoiceTag "invoice_id{class_name=Invoice}" "tag_id{class_name=Tag}"
+scaffold field --backend-only Invoice "tag_ids:super_select{class_name=Tag}"
+
+restore_pages
+trap - EXIT
 
 echo
 echo "== holding the generated code to the full bar =="
