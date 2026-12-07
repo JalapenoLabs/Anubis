@@ -105,9 +105,10 @@ async fn list_team_events(
 
     let total_items: i64 = counting.count().get_result(&mut connection).await?;
     let events: Vec<AuditEvent> = loading
-        // Newest first, which is the only order a log is read in. The id
-        // breaks ties, so two events recorded in the same transaction page
-        // stably rather than swapping places between requests.
+        // Newest first, which is the only order a log is read in. `created_at`
+        // is read as each row is written, so even one transaction's events
+        // differ; the id only settles two rows stamped in the same
+        // microsecond, so they page stably rather than swapping places.
         .order(audit_events::created_at.desc())
         .then_order_by(audit_events::id.asc())
         .limit(params.limit())
