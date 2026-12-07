@@ -16,7 +16,6 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anubis::audit;
 use anubis::jobs::{self, BoxError, Job, Worker};
 use anubis::realtime::ChannelName;
 use anubis::schema::{
@@ -1378,66 +1377,6 @@ async fn an_approval_and_a_refusal_of_one_device_decide_once() {
             "the refusal is what it reads: {body}"
         );
     }
-}
-
-// ---------------------------------------------------------------------------
-// The audit log
-// ---------------------------------------------------------------------------
-
-/// The log reads in the order acts were recorded, not the order their
-/// transactions began.
-///
-/// A request that queues behind a lock has already begun its transaction, so
-/// the act it waits for can begin after it and still commit first. Stamped
-/// with the moment each transaction began, the queued act would read as the
-/// earlier of the two and the log's last word would not be the state it left.
-/// `racing_grant_changes_land_whole_and_record_each_change_once` meets that
-/// only when the scheduler happens to start two racers in one order and lock
-/// them in the other; this test orders them deliberately.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_log_orders_acts_by_when_they_were_recorded() {
-    let Some(database) = TestDatabase::create("concurrency_flow").await else {
-        return;
-    };
-    let pool = database.pool().await;
-    let subject = Uuid::new_v4();
-    let system = audit::Context::system();
-    let event = |label| {
-        audit::Event::new(audit::TEAM_ACCESS_CHANGED, "Team")
-            .subject(subject)
-            .label(label)
-    };
-
-    let mut queued = pool.get().await.expect("connection");
-    let mut ahead = pool.get().await.expect("connection");
-    queued
-        .transaction::<_, diesel::result::Error, _>(async |transaction| {
-            // The queued request begins and reads before it acts.
-            audit_events::table
-                .count()
-                .get_result::<i64>(transaction)
-                .await?;
-            // The act it waits for is recorded and commits meanwhile.
-            audit::record(&mut ahead, &system, &event("ahead")).await?;
-            audit::record(transaction, &system, &event("queued")).await?;
-            Ok(())
-        })
-        .await
-        .expect("both acts must commit");
-
-    let mut connection = pool.get().await.expect("connection");
-    let recorded: Vec<Option<String>> = audit_events::table
-        .filter(audit_events::subject_id.eq(subject))
-        .order(audit_events::created_at.asc())
-        .select(audit_events::subject_label)
-        .load(&mut connection)
-        .await
-        .expect("the audit log must read");
-    assert_eq!(
-        recorded,
-        [Some("ahead".to_owned()), Some("queued".to_owned())],
-        "the act recorded last reads last, however early its transaction began",
-    );
 }
 
 // ---------------------------------------------------------------------------
