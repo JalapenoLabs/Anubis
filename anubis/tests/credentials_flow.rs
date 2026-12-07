@@ -901,6 +901,10 @@ async fn a_refusal_and_an_expiry_warn_operators_once_each() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one narrative: who reaches the surface, and everything it answers them"
+)]
 async fn the_operator_surface_admits_operators_and_never_hands_back_a_secret() {
     let Some(database) = TestDatabase::create("credentials_surface").await else {
         return;
@@ -1132,10 +1136,6 @@ async fn rotating_the_key_reseals_every_stored_secret() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one narrative: a token stored, checked, refused, and accepted again"
-)]
 async fn error_reports_file_with_the_stored_github_token() {
     let Some(database) = TestDatabase::create("credentials_github").await else {
         return;

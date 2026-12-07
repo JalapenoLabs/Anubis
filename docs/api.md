@@ -265,7 +265,7 @@ The session cookie is the one password login issues. Failures redirect to `/sign
 | `oauth_email_unverified` | The provider would not vouch for the address it returned |
 | `oauth_failed` | The code exchange, the ID token, or this application failed |
 
-Providers are OpenID Connect only, because a discovery document and a signed ID token are what make an identity verifiable. Google ships in the registry; each provider reads `<PROVIDER>_OAUTH_CLIENT_ID`, `<PROVIDER>_OAUTH_CLIENT_SECRET`, and an optional `<PROVIDER>_OAUTH_ISSUER` override, and is enabled by the presence of the first two. Register `<APP_URL>/auth/oauth/<provider>/callback` as the redirect URI. GitHub publishes no discovery document and issues no ID token, so it needs a plain OAuth 2 path with a provider-specific profile fetch, which the framework does not have.
+Providers are OpenID Connect only, because a discovery document and a signed ID token are what make an identity verifiable. Google ships in the registry; each provider reads `<PROVIDER>_OAUTH_CLIENT_ID`, `<PROVIDER>_OAUTH_CLIENT_SECRET`, and an optional `<PROVIDER>_OAUTH_ISSUER` override, and is enabled by the presence of the first two. With `auth::Options::credentials`, as the starter mounts it, the three are [credentials](credentials.md) read at every sign-in, so a provider is enabled the moment an operator stores its client id and secret; without it they are the environment's, read at boot. Register `<APP_URL>/auth/oauth/<provider>/callback` as the redirect URI. GitHub publishes no discovery document and issues no ID token, so it needs a plain OAuth 2 path with a provider-specific profile fetch, which the framework does not have.
 
 ## Tenancy endpoints
 
@@ -331,7 +331,7 @@ The framework mounts the billing surface under `/billing`, beside tenancy and fo
 | `POST /billing/organizations/{organization_id}/checkout` | `Billing::Subscription.update` | Opens a Stripe Checkout session, answers with its URL |
 | `POST /billing/organizations/{organization_id}/portal` | `Billing::Subscription.update` | Opens the Stripe customer portal, answers with its URL |
 
-The two write routes answer `503` when `STRIPE_SECRET_KEY` is unset, naming the variable, and `409` when the request collides with the current state (a second subscription, or a portal for an organization that has never bought anything). Reading works either way, because an application with no Stripe account is on the free plan and that is a complete answer.
+The two write routes answer `503` while `STRIPE_SECRET_KEY` is not stored, naming it, and `409` when the request collides with the current state (a second subscription, or a portal for an organization that has never bought anything). Reading works either way, because an application with no Stripe account is on the free plan and that is a complete answer.
 
 ## Webhooks
 

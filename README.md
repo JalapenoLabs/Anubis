@@ -134,6 +134,7 @@ feature categories are on the left.
 - [Webhooks](docs/webhooks.md)
 - [Realtime channels](docs/realtime.md)
 - [Notifications](docs/notifications.md)
+- [Credentials](docs/credentials.md)
 - [Audit log](docs/audit.md)
 - [Billing](docs/billing.md)
 - [Email](docs/email.md)

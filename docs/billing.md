@@ -180,7 +180,7 @@ The answer Stripe gives is written straight into the projection, exactly as reco
 An application that sells one subscription per thing (each always-on server its own subscription, at its own size and region) holds a **subject subscription** for each, beside the organization's plan subscription. `anubis::billing::Subscriptions` is what it calls to start, change, and cancel them:
 
 ```rust
-let subscriptions = anubis::billing::Subscriptions::new(pool.clone(), plans.clone(), &config);
+let subscriptions = anubis::billing::Subscriptions::new(pool.clone(), plans.clone(), &config, &credentials);
 let server = anubis::billing::Subject::new("Server", server_id);
 
 // Start: answers a Checkout session; the browser goes to its URL.
@@ -271,7 +271,7 @@ Each wallet records the currency it was created in, and a wallet's currency neve
 The application calls `anubis::billing::Wallets` from its own metering, on its own connection, so a spend commits with the application's record of the usage it charges for and a rolled-back meter spends nothing:
 
 ```rust
-let wallets = anubis::billing::Wallets::new(plans.clone(), &config);
+let wallets = anubis::billing::Wallets::new(plans.clone(), &credentials);
 
 let charged = wallets
     .spend(&mut connection, organization_id, Spend {
@@ -356,25 +356,27 @@ With `STRIPE_SECRET_KEY` unset, the wallet still reads and the ledger still page
 
 ## Configuration
 
-| Variable | Default | Meaning |
+The two secrets are [credentials](credentials.md): kept in the database, sealed, set and replaced from the operator screen, and read at every call, so a key an operator stores switches billing on for the next request and a replaced one is used by the next call, in every process, with no restart. A variable of the same name seeds the store once, the first time it starts. Billing's constructors (`billing::router`, `billing::webhook_router`, `Reconciler::new`, `Subscriptions::new`, `Wallets::new`) take the `&Credentials` they read from.
+
+| Name | Where | Meaning |
 |---|---|---|
-| `STRIPE_SECRET_KEY` | unset | Stripe secret key, `sk_live_...` or a restricted `rk_live_...`; setting it enables billing |
-| `STRIPE_WEBHOOK_SECRET` | unset | Secret Stripe signs billing events with, `whsec_...`; setting it enables the receiver |
-| `STRIPE_API_BASE` | `https://api.stripe.com` | Where Stripe's API lives; for tests and Stripe-compatible mocks only |
+| `STRIPE_SECRET_KEY` | Credential | Stripe secret key, `sk_live_...` or a restricted `rk_live_...`; storing it enables billing. Its daily check reads the account's balance |
+| `STRIPE_WEBHOOK_SECRET` | Credential | Secret Stripe signs billing events with, `whsec_...`; storing it enables the receiver |
+| `STRIPE_API_BASE` | Environment, default `https://api.stripe.com` | Where Stripe's API lives; for tests and Stripe-compatible mocks only |
 
 `STRIPE_SECRET_KEY` is the switch, and it follows the same posture as `SMTP_URL`:
 
-- **Unset** (the development default): every organization is on the free plan, `GET` keeps answering with `billing_enabled: false`, and checkout and portal answer `503` naming the variable. The UI hides what cannot work.
-- **Production without it**: the application boots and warns at startup. An application that does not charge yet should not be blocked on billing configuration.
-- **Malformed**: a publishable key (`pk_...`) is refused by name at boot, because it is the key people reach for first and every call made with it would fail at Stripe.
+- **Unset** (the development default): every organization is on the free plan, `GET` keeps answering with `billing_enabled: false`, and checkout and portal answer `503` naming the key. The UI hides what cannot work.
+- **Production without it**: the application boots and warns once the credentials store has loaded. An application that does not charge yet should not be blocked on billing configuration.
+- **Malformed**: a publishable key (`pk_...`) is refused by name, at boot from the environment and on the operator screen alike, because it is the key people reach for first and every call made with it would fail at Stripe. A key Stripe refuses is recorded with Stripe's words and operators are told.
 
-`STRIPE_WEBHOOK_SECRET` is the second switch, and it governs the receiver alone:
+`STRIPE_WEBHOOK_SECRET` is the second switch, and it governs the receiver alone, read at every request:
 
-- **Unset**: the receiver answers `503` naming the variable, and subscriptions stop being kept current. A production deployment with billing on and this off is warned at startup, because it is the one configuration that takes money and hears nothing back.
-- **Set without `STRIPE_SECRET_KEY`**: refused at boot. The receiver reads each subscription back from Stripe, which needs the key, so half-configured billing never starts.
-- **Set to an API key**: refused at boot by name. It is the paste people get wrong, and every real event would be rejected by a receiver that took it.
+- **Unset**: the receiver answers `503` naming the secret, and subscriptions stop being kept current. A production deployment with billing on and this off is warned at startup, because it is the one configuration that takes money and hears nothing back.
+- **Set without `STRIPE_SECRET_KEY`**: the receiver reads each subscription back from Stripe, which needs the key, so half-configured billing never runs. From the environment it stops the boot; in the store it reads as not configured and the operator screen says what is missing.
+- **Set to an API key**: refused by name. It is the paste people get wrong, and every real event would be rejected by a receiver that took it.
 
-Both values are bearer credentials for an account that moves money, so neither is ever echoed in an error, a log line, or a `Debug` rendering.
+Both values are bearer credentials for an account that moves money, so neither is ever echoed in an error, a log line, a `Debug` rendering, or the operator screen.
 
 `anubis doctor` validates `config/billing.yml` with the parser the server boots with, and reports its absence as "billing is off for this application" rather than as a problem.
 
@@ -497,7 +499,7 @@ The signature is Stripe's own scheme: `Stripe-Signature: t=<unix>,v1=<hex>`, whe
 
 A request that does not verify is refused with `400`, per Stripe's own guidance, and **nothing is stored**. This is the one place the framework departs from what a generated receiver does, and the difference is knowledge: a generated `verify_signature` is a function the developer has to finish, so a check that is subtly wrong must not look like silence, and storing the request is the evidence that explains it. Here the scheme is known, implemented, and tested, so a request that fails is either an attacker or a mistyped secret. Neither is worth a row, the response message names the reason where Stripe's delivery log shows it, and a public unauthenticated endpoint that writes a row for anything that arrives is a liability rather than a diary.
 
-With `STRIPE_WEBHOOK_SECRET` unset the endpoint answers `503` naming the variable, rather than `200`. A silent drop would look to Stripe like success and the events would never be redelivered.
+With `STRIPE_WEBHOOK_SECRET` unset the endpoint answers `503` naming the secret, rather than `200`. A silent drop would look to Stripe like success and the events would never be redelivered.
 
 ### The events, and what each one writes
 
@@ -554,7 +556,7 @@ The **live-subscription indexes** hold under all of this: the upsert is keyed on
 The job is `anubis::billing::ProcessStripeEvent`, on its own `billing` queue so that Stripe replaying a day of events, or a Stripe API call that hangs, cannot hold up the work a person is waiting on. `anubis::billing::Reconciler` is the handler, and an application registers it on its worker beside the webhook deliverer:
 
 ```rust
-let reconciler = anubis::billing::Reconciler::new(pool.clone(), plans.clone(), &config);
+let reconciler = anubis::billing::Reconciler::new(pool.clone(), plans.clone(), &credentials);
 let worker = anubis::jobs::Worker::builder(pool.clone())
     .register(move |job: anubis::billing::ProcessStripeEvent| {
         let reconciler = reconciler.clone();
@@ -600,10 +602,10 @@ Conventions the client holds to:
 
 1. Create the products and prices in the Stripe dashboard (start in test mode: <https://dashboard.stripe.com/test/products>).
 2. Copy each price id into `config/billing.yml`.
-3. Put the secret key in `.env` as `STRIPE_SECRET_KEY` (<https://dashboard.stripe.com/test/apikeys>).
+3. Store the secret key as `STRIPE_SECRET_KEY` on the operator screen, `/operator/credentials` (<https://dashboard.stripe.com/test/apikeys>).
 4. Activate the customer portal and choose which products it may switch between (<https://dashboard.stripe.com/test/settings/billing/portal>). List only plans this application defines, or a plan change will produce an event naming a price no plan sells. The portal lists every subscription the customer holds, records' included, so decide whether customers may cancel there too: a cancellation in the portal arrives as an event like any other, and the application learns of it by reading the projection.
 5. Add a webhook endpoint at `<APP_URL>/webhooks/stripe-billing` (<https://dashboard.stripe.com/test/webhooks/create>), selecting the twelve events in `anubis::billing::HANDLED_EVENTS`. Selecting every event works too; the rest are stored and ignored.
-6. Copy that endpoint's signing secret into `.env` as `STRIPE_WEBHOOK_SECRET`.
+6. Store that endpoint's signing secret as `STRIPE_WEBHOOK_SECRET` on the same screen.
 7. Repeat all of it in live mode before launch, including a live `STRIPE_SECRET_KEY` and the live endpoint's own signing secret. The two secrets are per mode and per endpoint, so nothing carries over.
 
 In development, Stripe cannot reach `localhost`. Forward the events with `stripe listen --forward-to localhost:3000/webhooks/stripe-billing`, which prints a signing secret of its own for `STRIPE_WEBHOOK_SECRET`, or expose the port with a tunnel and register the tunnel's URL.

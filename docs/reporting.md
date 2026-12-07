@@ -38,7 +38,7 @@ worker.register(move |job: FileErrorReport| {
 })
 ```
 
-`credentials` implements `github::Credentials`: hand out a `Target` (a repository and a token) per call, and record how the token fared. An application that configures one token at boot uses `github::Fixed`; one whose operators paste a token into a settings page reads and opens it there. A process doing background work of its own creates its reporter with `Source::Worker`, records its faults, and need not register the filer: the filing job runs wherever a worker registered it.
+`credentials` implements `github::Credentials`: hand out a `Target` (a repository and a token) per call, and record how the token fared. [`anubis::credentials::Credentials`](credentials.md) is one: it hands out `REPORTING_GITHUB_REPOSITORY` and `REPORTING_GITHUB_TOKEN` as an operator stored them, and records every answer against the token, so a token GitHub refuses warns operators the first time and shows on the settings screen with GitHub's words. Its daily check reads the repository and takes the token's expiry from GitHub's answer. An application that configures one token at boot instead uses `github::Fixed`. A process doing background work of its own creates its reporter with `Source::Worker`, records its faults, and need not register the filer: the filing job runs wherever a worker registered it.
 
 ## What is captured
 

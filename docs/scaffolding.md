@@ -511,11 +511,11 @@ anubis scaffold oauth google
 
 This is Bullet Train's one-line Google Auth moment, and it is the thinnest command in the family: **it writes no file at all**. Every part of the feature is framework behavior that arrives with the dependency: the three routes, the authorization-code flow with PKCE, the server-side state and nonce, the ID token verification, the identity linking, and the account bootstrap all live in `anubis::auth::oauth` and are described in [api.md](api.md#oauth-sign-in). The sign-in page renders one button per provider that `GET /auth/oauth/providers` reports, so even the button is not per-provider code.
 
-What the command does is print the two steps only a person can take: registering an OAuth client with the provider, using the redirect URI it spells out from `APP_URL`, and setting `<PROVIDER>_OAUTH_CLIENT_ID` and `<PROVIDER>_OAUTH_CLIENT_SECRET`.
+What the command does is print the two steps only a person can take: registering an OAuth client with the provider, using the redirect URI it spells out from `APP_URL`, and storing `<PROVIDER>_OAUTH_CLIENT_ID` and `<PROVIDER>_OAUTH_CLIENT_SECRET` as [credentials](credentials.md) on the operator screen, where they take effect with no restart.
 
 ### Why the command generates nothing
 
-An application declares its providers by setting their credentials, not by listing them somewhere. A generated button is exactly such a list: a second source of truth that disagrees with the environment the moment a deployment differs from development, and the failure mode of that disagreement is a button that always fails with `oauth_unavailable`. So the environment decides and the page follows: a provider with both credentials set is enabled and appears in discovery, a provider with one of the two refuses to start, and a provider with neither is simply absent from the page.
+An application declares its providers by setting their credentials, not by listing them somewhere. A generated button is exactly such a list: a second source of truth that disagrees with the environment the moment a deployment differs from development, and the failure mode of that disagreement is a button that always fails with `oauth_unavailable`. So the credentials decide and the page follows: a provider with both stored is enabled and appears in discovery, a provider with one of the two is not enabled and the operator screen says what is missing, and a provider with neither is simply absent from the page. From the environment, a provider with one of the two refuses to start.
 
 An application that wants a different arrangement owns `SignInPage.tsx` and can lay the buttons out however it likes; what it should keep is rendering the list the backend reports rather than a list of its own.
 

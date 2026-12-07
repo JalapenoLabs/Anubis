@@ -96,11 +96,12 @@ anubis scaffold oauth google
 It writes the button on the sign-in page and prints what it cannot do for you:
 register an OAuth client with the provider, using
 `http://localhost:5173/auth/oauth/google/callback` as the redirect URI in
-development, then set `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET`
-in the backend's environment. `APP_URL` is the base of that redirect URI, so it
-has to be the origin the browser sees, which is why the commands above set it
-to the dev server rather than the backend. Until both credentials are set the
-button lands back on the sign-in page with `oauth_unavailable`.
+development, then store `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET`
+on the credentials screen, `/operator/credentials`, signed in as the operator
+`ANUBIS_INITIAL_ADMIN_EMAIL` appoints. `APP_URL` is the base of that redirect
+URI, so it has to be the origin the browser sees, which is why the commands
+above set it to the dev server rather than the backend. Until both credentials
+are stored the button lands back on the sign-in page with `oauth_unavailable`.
 
 ## End-to-end tests
 

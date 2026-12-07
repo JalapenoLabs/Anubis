@@ -60,6 +60,8 @@ Notifying several people is a loop, and two helpers name the usual audiences: `n
 | `WEBHOOK_DELIVERY_FAILED` | `webhook.delivery_failed` | The team's admins, when a delivery runs out of attempts |
 | `WALLET_LOW_BALANCE` | `wallet.low_balance` | The organization's administrators, when a spend takes its credit below the wallet's low-balance mark |
 | `WALLET_RECHARGE_FAILED` | `wallet.recharge_failed` | The organization's administrators, when a recharge was refused and auto-recharge turned off |
+| `CREDENTIAL_EXPIRING` | `credential.expiring` | Operators who may read credentials, 14, 7, and 1 days before a stored credential expires. See [credentials.md](credentials.md#checks-and-expiry) |
+| `CREDENTIAL_FAILED` | `credential.failed` | Operators who may read credentials, when a provider first refuses a stored credential |
 
 Wallet notices go to the organization's administrators, whose role always holds the billing permission. The low-balance notice is sent once per dip, when a spend crosses the mark on the way down, and not while auto-recharge can run, because the recharge is the answer; see [billing.md](billing.md#notices-and-the-audit-log).
 

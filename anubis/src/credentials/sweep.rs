@@ -214,10 +214,10 @@ pub(super) async fn changed(
     changed: Changed<'_>,
 ) -> QueryResult<()> {
     let action = match changed.change {
-        Change::Set => "credential.set",
-        Change::Replaced => "credential.replaced",
-        Change::ExpiryChanged => "credential.expiry_changed",
-        Change::Cleared => "credential.cleared",
+        Change::Set => audit::CREDENTIAL_SET,
+        Change::Replaced => audit::CREDENTIAL_REPLACED,
+        Change::ExpiryChanged => audit::CREDENTIAL_EXPIRY_CHANGED,
+        Change::Cleared => audit::CREDENTIAL_CLEARED,
     };
     let event = audit::Event::new(action, SUBJECT)
         .subject(changed.id)
@@ -315,7 +315,14 @@ pub(super) async fn record(
             // pass refusing it again tomorrow is not.
             if row.refused_at.is_none() {
                 let title = format!("{label} was refused");
-                tell_operators(connection, backing, super::FAILED, &title, Some(refusal)).await?;
+                tell_operators(
+                    connection,
+                    backing,
+                    notifications::CREDENTIAL_FAILED,
+                    &title,
+                    Some(refusal),
+                )
+                .await?;
                 let event = Event::Failed {
                     name: name.to_owned(),
                     label: label.to_owned(),
@@ -371,7 +378,14 @@ async fn warn_about_expiries(
                     "Replace it before {} so it keeps working.",
                     expires_at.format("%B %-d, %Y")
                 );
-                tell_operators(transaction, backing, super::EXPIRING, &title, Some(&body)).await?;
+                tell_operators(
+                    transaction,
+                    backing,
+                    notifications::CREDENTIAL_EXPIRING,
+                    &title,
+                    Some(&body),
+                )
+                .await?;
                 let event = Event::Expiring {
                     name: locked.name.clone(),
                     label: label.clone(),

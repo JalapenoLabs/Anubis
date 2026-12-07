@@ -9,7 +9,7 @@ All outgoing email goes through `anubis::mail::Mailer`, a cheap-to-clone service
 - **`Mailer::smtp`**: delivers through an SMTP relay, optionally signing each message with DKIM. The production backend, built on `lettre` with rustls and the RustCrypto signing stack; no OpenSSL is linked anywhere in the tree.
 - **`Mailer::custom`**: delivers through a `Transport` the application implements, for a provider reached by its API rather than by a relay.
 
-`Mailer::from_config` picks between the first three, so which one runs is a deployment decision rather than a code change. The starter's composition root calls it. A custom transport is constructed by the application, because the provider, its credential and its template ids are the application's.
+`Mailer::from_credentials` picks between the log and SMTP at every send, from the relay, sender, and DKIM key an operator stored in [the credentials store](credentials.md): storing a relay sends the next email through it, and replacing one changes where the next email goes, with no restart. The transport is rebuilt only when a stored value changed, so its connection pool lives as long as its relay. The starter's composition root calls it. `Mailer::from_config` makes the same choice once, from the environment, for an application without a store. A custom transport is constructed by the application, because the provider, its credential and its template ids are the application's.
 
 ## Sending through a provider's API
 
@@ -67,9 +67,9 @@ Every email still carries `text_body`, and always will. It is what the log and t
 
 ## SMTP
 
-Two variables configure delivery:
+Two credentials configure delivery. They live in the credentials store and are set from the operator screen; a variable of the same name seeds the store once, the first time it starts (see [credentials.md](credentials.md#from-the-environment-once)):
 
-| Variable | Meaning |
+| Credential | Meaning |
 |---|---|
 | `SMTP_URL` | The relay, credentials included: `smtps://user:password@smtp.example.com:465` |
 | `MAIL_FROM` | Sender of every outgoing email: `Acme <no-reply@acme.com>`. Required when `SMTP_URL` is set |
@@ -101,19 +101,19 @@ Relay providers sign for you: verify the sender domain with Postmark, SES, or wh
 
 Anubis signs messages itself when the relay does not: a company MTA, a sidecar, an appliance, anything that forwards a message untouched. Signing is additive, so a message signed twice is fine, and a deployment that switches providers can leave its own signature in place.
 
-Three variables turn it on:
+Three credentials turn it on:
 
-| Variable | Meaning |
+| Credential | Meaning |
 |---|---|
 | `DKIM_PRIVATE_KEY` | The signing key: a PKCS#1 RSA key in PEM form, or the base64 seed of an ed25519 key |
 | `DKIM_SELECTOR` | The name the key is published under in DNS, e.g. `mail` |
 | `DKIM_DOMAIN` | The domain the signature claims. Defaults to the `MAIL_FROM` domain |
 
-They are a group. `DKIM_PRIVATE_KEY` and `DKIM_SELECTOR` are required together, `DKIM_DOMAIN` defaults, and setting part of the group stops the boot naming the rest. Signing without `SMTP_URL` stops the boot too: the log mailer delivers nothing to sign.
+They are a group. `DKIM_PRIVATE_KEY` and `DKIM_SELECTOR` are required together and `DKIM_DOMAIN` defaults. In the environment, setting part of the group stops the boot naming the rest; in the store, where an operator sets one at a time, a partial group leaves mail unsigned and the settings screen names what is missing. Signing without `SMTP_URL` is refused the same two ways: the log mailer delivers nothing to sign.
 
 `DKIM_DOMAIN` must be the sender's domain or one of its parents, which is what DMARC's relaxed alignment accepts. A key at `acme.com` may sign for `no-reply@mail.acme.com`; a key at `example.com` may not, and the boot fails rather than shipping mail that verifies and fails DMARC anyway.
 
-Each message is signed over `From`, `Subject`, `To`, and `Date`, with simple header and relaxed body canonicalization. The key is read once when the mailer is built, so an unreadable key fails startup rather than every send, and it never appears in an error, a log line, or `Debug` output.
+Each message is signed over `From`, `Subject`, `To`, and `Date`, with simple header and relaxed body canonicalization. The key is parsed when it is stored and again once per change when the mailer rebuilds, never per send, and it never appears in an error, a log line, or `Debug` output.
 
 #### Generating a key
 
@@ -163,24 +163,26 @@ Providers differ on whether the value must be quoted or split into 255-character
 Selectors exist so a key can be replaced without a gap. Rotate in three steps, each its own deploy:
 
 1. **Publish.** Generate a new key and publish it under a new selector, say `mail2`, leaving the old record in place. Mail keeps flowing, signed by the old key.
-2. **Switch.** Set `DKIM_PRIVATE_KEY` and `DKIM_SELECTOR` to the new pair. New mail is signed by the new key; mail already in flight still verifies against the old record.
+2. **Switch.** Replace `DKIM_PRIVATE_KEY` and `DKIM_SELECTOR` with the new pair on the operator screen. New mail is signed by the new key; mail already in flight still verifies against the old record.
 3. **Retire.** Once nothing in the world could still be checking the old signature, delete the old TXT record and the old key. A week is generous.
 
 Rotate on a schedule you can live with, and immediately if the key leaks. Rotating in the other order, deleting first, breaks every message in flight.
 
 ### Per environment
 
-`SMTP_URL` is the switch, and it works the same in every environment: set it and email is delivered over SMTP, so staging can send real mail and a developer can point at a local catcher such as Mailpit.
+`SMTP_URL` is the switch, and it works the same in every environment: store it and email is delivered over SMTP, so staging can send real mail and a developer can point at a local catcher such as Mailpit.
 
 Leaving it unset keeps the log mailer in development and test, which is what makes `yarn dev` zero-configuration: the verification link is printed to the console.
 
-Production without `SMTP_URL` still boots, and logs a prominent warning at startup that email delivery is disabled. A hard failure would block a first deploy that has nothing to email anyone about, and would turn a mail outage into an outage of the whole application. The warning names the flows that silently stop working: verification, password reset, sign-in codes, and invitations.
+Production without `SMTP_URL` still boots, and logs a prominent warning once the credentials store has loaded that email delivery is disabled. A hard failure would block a first deploy that has nothing to email anyone about, and would turn a mail outage into an outage of the whole application. The warning names the flows that silently stop working: verification, password reset, sign-in codes, and invitations.
 
 ### Failure behavior
 
 Connections are pooled and opened lazily, so building the mailer performs no I/O and startup never waits on a relay. Anubis deliberately runs no startup connectivity probe: relays throttle connections, and a probe would spend that budget on every deploy and every restart. The cost is that a wrong host, a refused credential, or a blocked port surfaces at the **first send**, not at boot, so smoke-test a deploy by triggering one real email.
 
 Delivery failures return `mail::Error` from `Mailer::send`, the same type and the same call sites the log and test backends already use. The relay URL is a secret: it never appears in an error message, a log line, or `Debug` output.
+
+The credentials store's daily check signs in to the stored relay and sends nothing, so a refused password surfaces on the settings screen and in operators' notifications before anybody's email bounces. See [credentials.md](credentials.md#checks-and-expiry).
 
 ## Email-driven auth flows
 
