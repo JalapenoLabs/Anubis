@@ -70,7 +70,12 @@ pub(super) async fn listen(
     loop {
         let listening = match connection.take() {
             Some(connection) => Some(connection),
-            None => reconnect(&store, &pool).await,
+            // A pool with nothing to hand out waits, so the wait for a
+            // connection must end when the store does too.
+            None => tokio::select! {
+                _stopped = &mut stop => return,
+                connection = reconnect(&store, &pool) => connection,
+            },
         };
         if let Some(listening) = listening {
             // Connected: the next failure starts its waits from the shortest.
