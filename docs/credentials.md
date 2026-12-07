@@ -14,7 +14,7 @@ Only what a process needs before it can reach the database, and its process sett
 | `ANUBIS_PREVIOUS_SECRET_KEY` | Set only for the length of a key rotation; see [below](#rotating-anubis_secret_key) |
 | Process settings | `PORT`, `APP_URL`, `SPA_DIR`, `STRIPE_API_BASE`, the rate limit and avatar knobs, and the rest of `anubis::config` |
 
-Everything else (Stripe's keys, the SMTP relay and its sender, the DKIM key, each sign-in provider's client, the GitHub token error reports are filed with, and whatever the application declares) is a credential.
+Everything else (Stripe's keys, the SMTP relay and its sender, the DKIM key, each sign-in provider's client, the GitHub token error reports are filed with, the Cloudflare Turnstile keys a stranger's report is verified with, and whatever the application declares) is a credential.
 
 ## A credential
 
@@ -26,7 +26,7 @@ A `Definition` declares each one, in one of three kinds:
 |---|---|---|
 | `Kind::Secret` | Sealed with `anubis::auth::secret_box` under `ANUBIS_SECRET_KEY` | Never. A secret is replaced, not read: no route, screen, log line, audit row, or event carries it |
 | `Kind::Setting` | As written | By operators, on the settings screen. A sender address, an OAuth client id |
-| `Kind::PublicSetting` | As written | By anyone: `GET /platform/public-settings` serves it to browsers. An analytics id, a Turnstile site key. Never a secret |
+| `Kind::PublicSetting` | As written | By anyone: `GET /platform/public-settings` serves it to browsers. An analytics id, the Turnstile site key. Never a secret |
 
 The kind is the declaration's, read every time, never a column: a setting is served to browsers only while its declaration says public, a value is shown to operators only while its declaration says setting, and a name an application declares a secret after it was stored in the clear is sealed by the next boot. A stored flag could outlive the declaration that set it and serve what has since become a secret.
 
@@ -48,6 +48,8 @@ Clearing a credential keeps its row, holding no value. That is what stops a vari
 | `<PROVIDER>_OAUTH_CLIENT_SECRET` | Secret | `<Provider>` sign-in | |
 | `REPORTING_GITHUB_REPOSITORY` | Setting | Error reports | |
 | `REPORTING_GITHUB_TOKEN` | Secret | Error reports | Reads the repository; GitHub's answer states the token's expiry |
+| `TURNSTILE_SITE_KEY` | Public setting | Turnstile | |
+| `TURNSTILE_SECRET_KEY` | Secret | Turnstile | Asks Cloudflare's `siteverify` with a token that can never pass: a good secret is refused for the token, a bad one for itself |
 
 Each value is held to the rules the environment is held to at boot: a Stripe key starts with `sk_` or `rk_`, a relay URL is `smtp://` or `smtps://`, a DKIM key parses, an issuer is an http(s) URL, a repository is `owner/name`. A value that fails is refused before anything is stored, in a sentence that never quotes it.
 
@@ -62,7 +64,7 @@ let credentials = Credentials::builder(pool.clone(), &config, &roles)
     .catalog(
         Catalog::framework()
             .define(Definition::secret("OVH_APPLICATION_SECRET", "OVH", "Application secret").check(OvhCheck))
-            .define(Definition::public_setting("TURNSTILE_SITE_KEY", "Turnstile", "Site key")),
+            .define(Definition::public_setting("ANALYTICS_ID", "Analytics", "Measurement ID")),
     )
     .start()
     .await?;
@@ -86,6 +88,7 @@ The framework's consumers read at every call rather than once at boot, which is 
 | Billing | `billing::router`, `billing::webhook_router`, `Reconciler::new`, `Subscriptions::new`, and `Wallets::new` take `&credentials`. Billing switches itself on the moment a key is stored |
 | Sign-in providers | `auth::router_with(.., Options::new().credentials(&credentials))`: a provider is enabled the moment its client id and secret are both stored |
 | Error reports | `reporting::github::GitHub::new(Arc::new(credentials.clone()))`: `Credentials` is a `github::Credentials`, and records how GitHub answered against the token |
+| User reports | `reporting::Intake::builder(pool, &credentials, &rate_limit)`: a stranger's report is verified with `TURNSTILE_SECRET_KEY` as it stands, and a secret Cloudflare refuses is recorded against it. See [reporting.md](reporting.md#turnstile) |
 
 `Credentials::from_config(&config)` is the environment's values read once, for tests and for an application that keeps its secrets in the environment. It reads exactly as the store does and refuses every write. Either way, in production the credentials warn when they are built (or, for the store, loaded) if billing is off for want of Stripe's keys, and each mailer warns as it is built if it is falling back to the log.
 
@@ -210,6 +213,6 @@ An application stamped before the store opens it in its composition root and han
 1. Open the store after the migrations: `Credentials::builder(pool.clone(), &config, &roles).catalog(..).start().await`. Its first boot seeds every declared credential from the environment, so nothing has to be pasted in that day.
 2. Build the mailer with `Mailer::from_credentials(&credentials)`, and mount auth with `auth::router_with(.., Options::new().credentials(&credentials))`.
 3. Pass `&credentials` to `billing::router`, `billing::webhook_router`, `Reconciler::new`, `Subscriptions::new`, and `Wallets::new`, which now take it in place of reading Stripe from `&config`.
-4. Register `CheckCredentials` on the worker, and hand `Arc::new(credentials.clone())` to `reporting::github::GitHub` if the application files error reports.
+4. Register `CheckCredentials` on the worker, hand `Arc::new(credentials.clone())` to `reporting::github::GitHub` if the application files error reports, and `&credentials` to `reporting::Intake::builder` if it takes reports from browsers and people.
 5. Mount `credentials::router` under `/platform`, add `/platform` to the dev server's proxy, grant the operator role `Platform::Credential: [manage]` in `config/roles.yml`, and regenerate the roles module.
 6. Once the first boot has seeded the store, delete the moved variables from the deployment's environment. From then on the operator screen is where they change.

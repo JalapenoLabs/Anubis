@@ -31,6 +31,7 @@
 //! | `AVATAR_MAX_PIXELS` | `16777216` | Most pixels an avatar may decode to, checked from the header before allocating |
 //! | `TRUSTED_PROXY_HEADER` | unset | Forwarding header a trusted proxy appends the client address to, e.g. `x-forwarded-for` |
 //! | `SPA_DIR` | unset | Directory of built frontend assets to serve, e.g. `frontend/dist`; unset serves no frontend |
+//! | `SOURCE_MAPS_DIR` | unset | Directory of the frontend build's source maps, kept out of `SPA_DIR`, e.g. `frontend/sourcemaps`; unset files browser stacks as the browser sent them |
 //! | `CORS_ALLOWED_ORIGINS` | unset | Comma-separated exact origins allowed to call the API from a browser, e.g. `https://app.example.com`; unset means same-origin only |
 //! | `CSP_ALLOWED_SOURCES` | unset | Sources added to the content security policy, per directive, e.g. `script-src https://plausible.io; connect-src https://plausible.io` |
 //! | `STRIPE_SECRET_KEY` | unset | Stripe secret key, e.g. `sk_live_...`; setting it enables billing |
@@ -142,6 +143,11 @@
 //! deployment leaves it unset. The directory is validated when
 //! [`crate::spa::Assets::new`] opens it, so a deploy that shipped without a
 //! build fails at startup rather than at the first page load.
+//!
+//! `SOURCE_MAPS_DIR` points at the same build's source maps, which the build
+//! moves out of `SPA_DIR` so nothing serves them: the error report endpoint
+//! reads them to turn a browser's stack back into source files and lines
+//! before a fault is fingerprinted. See [`crate::reporting::SourceMaps`].
 //!
 //! # Realtime fanout
 //!
@@ -374,6 +380,9 @@ pub(crate) const DKIM_VARS: [&str; 3] = [DKIM_PRIVATE_KEY_VAR, DKIM_SELECTOR_VAR
 
 /// Directory of built frontend assets the server hands the browser.
 const SPA_DIR_VAR: &str = "SPA_DIR";
+
+/// Directory of the frontend build's source maps, which nothing serves.
+const SOURCE_MAPS_DIR_VAR: &str = "SOURCE_MAPS_DIR";
 
 /// Switches off the per-client budgets on the abuse-prone endpoints.
 const RATE_LIMIT_DISABLED_VAR: &str = "RATE_LIMIT_DISABLED";
@@ -885,6 +894,12 @@ pub struct AppConfig {
     /// Present means the binary also serves the SPA, absent means it serves
     /// only the API; see the module docs and [`crate::spa`].
     pub spa_dir: Option<PathBuf>,
+    /// Directory of the frontend build's source maps, when `SOURCE_MAPS_DIR`
+    /// is set.
+    ///
+    /// Read by the error report endpoint to map a browser's stack frames back
+    /// to source; see the module docs and [`crate::reporting::SourceMaps`].
+    pub source_maps_dir: Option<PathBuf>,
     /// Whether the abuse limits are on, and how clients are addressed.
     ///
     /// On by default; see the module docs and [`crate::rate_limit`].
@@ -1012,6 +1027,8 @@ impl AppConfig {
         // Only the path is resolved here; whether it holds a built frontend is
         // the assets service's question, asked once at startup.
         let spa_dir = non_empty(lookup(SPA_DIR_VAR)).map(|dir| PathBuf::from(dir.trim()));
+        let source_maps_dir =
+            non_empty(lookup(SOURCE_MAPS_DIR_VAR)).map(|dir| PathBuf::from(dir.trim()));
         let rate_limit = rate_limit_config(&lookup)?;
         let cors = cors_config(&lookup)?;
         let csp = csp_config(&lookup)?;
@@ -1044,6 +1061,7 @@ impl AppConfig {
             smtp,
             oauth,
             spa_dir,
+            source_maps_dir,
             rate_limit,
             cors,
             csp,
@@ -2318,6 +2336,23 @@ mod tests {
         let lookup = lookup_from(&[("SPA_DIR", " frontend/dist ")]);
         let set = AppConfig::from_lookup(lookup).expect("a path is fine");
         assert_eq!(set.spa_dir, Some(PathBuf::from("frontend/dist")));
+    }
+
+    #[test]
+    fn the_source_maps_directory_is_unset_until_asked_for() {
+        let unset = AppConfig::from_lookup(|_name| None).expect("unset is fine");
+        assert!(unset.source_maps_dir.is_none());
+
+        let lookup = lookup_from(&[("SOURCE_MAPS_DIR", "   ")]);
+        let blank = AppConfig::from_lookup(lookup).expect("blank is fine");
+        assert!(blank.source_maps_dir.is_none());
+
+        let lookup = lookup_from(&[("SOURCE_MAPS_DIR", " frontend/sourcemaps ")]);
+        let set = AppConfig::from_lookup(lookup).expect("a path is fine");
+        assert_eq!(
+            set.source_maps_dir,
+            Some(PathBuf::from("frontend/sourcemaps"))
+        );
     }
 
     #[test]

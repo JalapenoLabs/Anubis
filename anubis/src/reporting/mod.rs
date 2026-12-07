@@ -7,6 +7,10 @@
 //! in the `error_reports` table, and a fingerprint becomes **one** issue in the
 //! tracker the application configured, however often it recurs.
 //!
+//! People write in through the same tracker: feedback and bug reports, kept in
+//! `user_reports` and each filed as an issue of its own (see
+//! [`submit_user_report`]).
+//!
 //! # The pieces
 //!
 //! | Piece | What it does |
@@ -18,6 +22,10 @@
 //! | [`Filer`] | Runs [`FileErrorReport`] jobs against a [`Tracker`]. Register it on a [`crate::jobs::Worker`]. |
 //! | [`Tracker`] | The seam: where issues go. [`github::GitHub`] is one implementation. |
 //! | [`ErrorLayer`], [`install_panic_hook`], [`instrument`] | Capture: `ERROR` events, panics, and `500`s nobody logged. |
+//! | [`router`], [`Intake`] | `POST /reporting/errors` for a browser's faults and `POST /reporting/user-reports` for people's reports. |
+//! | [`SourceMaps`] | The frontend build's source maps, which map a browser's stack back to source before it is fingerprinted. |
+//! | [`turnstile::Turnstile`] | Verifies the Cloudflare Turnstile token a report from someone not signed in carries. |
+//! | [`submit_user_report`], [`FileUserReport`] | Stores a person's report and files it, through the same [`Tracker`]. |
 //!
 //! # Wiring an application
 //!
@@ -30,12 +38,26 @@
 //! tokio::spawn(inbox.run(pool.clone(), shutdown));
 //! let app = anubis::reporting::instrument(app, reporter.clone());
 //!
+//! // ...the routes browsers and people report through:
+//! let intake = Intake::builder(pool.clone(), &credentials, &rate_limit)
+//!     .source_maps(SourceMaps::open(&source_maps_dir)?)
+//!     .build();
+//! let app = app.nest("/reporting", anubis::reporting::router(intake));
+//!
 //! // ...and on the job worker, in one process only:
 //! let filer = Filer::new(pool.clone(), Arc::new(GitHub::new(credentials)), "My product");
-//! worker.register(move |job: FileErrorReport| {
-//!     let filer = filer.clone();
-//!     async move { filer.file(job).await }
-//! })
+//! worker
+//!     .register({
+//!         let filer = filer.clone();
+//!         move |job: FileErrorReport| {
+//!             let filer = filer.clone();
+//!             async move { filer.file(job).await }
+//!         }
+//!     })
+//!     .register(move |job: FileUserReport| {
+//!         let filer = filer.clone();
+//!         async move { filer.file_user_report(job).await }
+//!     })
 //! ```
 //!
 //! # Never in the way
@@ -69,16 +91,21 @@
 //!
 //! Everything in this module logs under the `anubis::reporting` target, and
 //! [`ErrorLayer`] ignores that target and the job worker's lines about
-//! [`FileErrorReport`]. Without that, a tracker outage would file issues about
-//! failing to file issues.
+//! [`FileErrorReport`] and [`FileUserReport`]. Without that, a tracker outage
+//! would file issues about failing to file issues.
 
+mod browser;
 mod capture;
 mod filing;
 mod fingerprint;
 pub mod github;
 mod issue;
 mod redact;
+mod routes;
+mod source_maps;
 mod store;
+pub mod turnstile;
+mod user_reports;
 
 use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
@@ -105,8 +132,20 @@ pub use redact::redact;
 // The staff channels mask a structured payload's secret-named values with it.
 pub(crate) use redact::is_secret_name;
 #[doc(inline)]
+pub use routes::{
+    Intake, IntakeBuilder, MAX_NEW_BROWSER_FAULTS, TURNSTILE_FAILED, TURNSTILE_REQUIRED,
+    TURNSTILE_UNAVAILABLE, TURNSTILE_UNCONFIGURED, router,
+};
+#[doc(inline)]
+pub use source_maps::SourceMaps;
+#[doc(inline)]
 pub use store::{
     ErrorReport, MAX_ISSUES_PER_WINDOW, Outcome, State, new_since, recent, record, seen,
+};
+#[doc(inline)]
+pub use user_reports::{
+    FileUserReport, InvalidUserReport, NewUserReport, USER_REPORT_LIMIT, UserReport,
+    UserReportKind, UserReportState, recent_user_reports, submit_user_report,
 };
 
 /// Longest summary a report keeps, in characters.

@@ -61,8 +61,8 @@ pub const RELEASE_LIVE: &str = "release.live";
 
 /// Someone sent feedback or a bug report.
 ///
-/// Declared so a channel can subscribe before anything emits it: user reports
-/// are on the framework's roadmap, and emit this when they arrive.
+/// Emitted by [`crate::reporting::submit_user_report`] in the transaction that
+/// stores the report, whether or not a tracker is configured to file it.
 pub const USER_REPORT_SUBMITTED: &str = "user_report.submitted";
 
 /// The event a test message carries.
@@ -135,7 +135,8 @@ impl Events {
                     USER_REPORT_SUBMITTED,
                     "User report",
                     "Someone sent feedback or a bug report.",
-                ),
+                )
+                .render(user_report_submitted),
             ],
         }
     }
@@ -320,6 +321,30 @@ fn credential_failed(payload: &JsonValue) -> ChatMessage {
     message
 }
 
+/// `user_report.submitted`: what the person wrote, and where from.
+///
+/// Names the account by its id, as the filed issue does. The address a reply
+/// goes to stays in the deployment, and the message is redacted on its way out
+/// like every other.
+fn user_report_submitted(payload: &JsonValue) -> ChatMessage {
+    let (title, tone) = match text(payload, "kind") {
+        Some("bug") => ("New bug report", Tone::Warning),
+        _ => ("New feedback", Tone::Info),
+    };
+    let mut message = ChatMessage::new(title).tone(tone);
+    if let Some(body) = text(payload, "message") {
+        message = message.body(body);
+    }
+    if let Some(page) = text(payload, "page") {
+        message = message.field("Page", page);
+    }
+    if let Some(version) = text(payload, "version") {
+        message = message.field("Version", version);
+    }
+    let from = text(payload, "account_id").unwrap_or("Not signed in");
+    message.field("Account", from)
+}
+
 fn release_live(payload: &JsonValue) -> ChatMessage {
     let version = text(payload, "version").unwrap_or("A new version");
     let mut message = ChatMessage::new(format!("Release {version} is live")).tone(Tone::Success);
@@ -435,11 +460,47 @@ mod tests {
 
     #[test]
     fn an_event_declared_without_a_renderer_reads_by_its_label() {
-        let message = Events::framework().render(USER_REPORT_SUBMITTED, &json!({ "kind": "bug" }));
+        let events = Events::framework().declare(EventType::new(
+            "server.created",
+            "Server created",
+            "A server was ordered.",
+        ));
+
+        let message = events.render("server.created", &json!({ "region": "us-east" }));
 
         assert_eq!(
             message,
-            ChatMessage::new("User report").field("kind", "bug")
+            ChatMessage::new("Server created").field("region", "us-east")
+        );
+    }
+
+    #[test]
+    fn a_user_report_reads_as_what_the_person_wrote() {
+        let bug = Events::framework().render(
+            USER_REPORT_SUBMITTED,
+            &json!({
+                "kind": "bug",
+                "message": "The save button does nothing",
+                "page": "/settings",
+                "version": "1.4.0",
+                "account_id": "7f0c2b9e-0000-4000-8000-000000000000",
+            }),
+        );
+        assert_eq!(bug.title(), "New bug report");
+        let discord = bug.to_discord();
+        assert_eq!(
+            discord["embeds"][0]["description"],
+            "The save button does nothing"
+        );
+
+        let anonymous = Events::framework().render(
+            USER_REPORT_SUBMITTED,
+            &json!({ "kind": "feedback", "message": "Love it" }),
+        );
+        assert_eq!(anonymous.title(), "New feedback");
+        assert_eq!(
+            anonymous.to_discord()["embeds"][0]["fields"][0]["value"],
+            "Not signed in"
         );
     }
 }

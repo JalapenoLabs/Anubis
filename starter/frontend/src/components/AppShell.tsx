@@ -32,6 +32,7 @@ import {
 } from '@heroui/react'
 import { NotificationBell } from '@jalapenolabs/anubis'
 import { Breadcrumbs } from './Breadcrumbs'
+import { FeedbackModal } from './FeedbackModal'
 import { CreateOrganizationModal } from './tenancy/CreateOrganizationModal'
 
 // Misc
@@ -74,6 +75,7 @@ export function AppShell(props: Props) {
   const { refresh } = useCurrentUser()
   const { memberships, current, selectTeam } = useTeamContext()
   const [ isCreatingOrganization, setIsCreatingOrganization ] = useState(false)
+  const [ isSendingFeedback, setIsSendingFeedback ] = useState(false)
   // Operators reach the deployment's own settings from the account menu; the
   // server still asks on every route.
   const operatesCredentials = platformRolesAllow(
@@ -304,6 +306,9 @@ export function AppShell(props: Props) {
                     }</DropdownItem>
                 : null
               }
+              <DropdownItem key='feedback' onPress={() => setIsSendingFeedback(true)}>{
+                  t('feedback.menuItem')
+                }</DropdownItem>
               <DropdownItem key='sign-out' color='danger' onPress={onSignOut}>{
                   t('common.signOut')
                 }</DropdownItem>
@@ -324,6 +329,10 @@ export function AppShell(props: Props) {
     <CreateOrganizationModal
       isOpen={isCreatingOrganization}
       onClose={() => setIsCreatingOrganization(false)}
+    />
+    <FeedbackModal
+      isOpen={isSendingFeedback}
+      onClose={() => setIsSendingFeedback(false)}
     />
   </div>
 }

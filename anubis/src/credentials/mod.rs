@@ -101,10 +101,12 @@ use tokio::sync::oneshot;
 pub use catalog::{
     Catalog, DKIM_DOMAIN, DKIM_PRIVATE_KEY, DKIM_SELECTOR, Definition, Kind, MAIL_FROM,
     REPORTING_GITHUB_REPOSITORY, REPORTING_GITHUB_TOKEN, SMTP_URL, STRIPE_SECRET_KEY,
-    STRIPE_WEBHOOK_SECRET, is_name,
+    STRIPE_WEBHOOK_SECRET, TURNSTILE_SECRET_KEY, TURNSTILE_SITE_KEY, is_name,
 };
 #[doc(inline)]
-pub use check::{Check, CheckFuture, GitHubRepository, SmtpLogin, StripeBalance, Verdict};
+pub use check::{
+    Check, CheckFuture, GitHubRepository, SmtpLogin, StripeBalance, TurnstileSecret, Verdict,
+};
 #[doc(inline)]
 pub use event::{CHANGED, Change, EXPIRING, Event, FAILED, Relay, RelayFuture};
 #[doc(inline)]

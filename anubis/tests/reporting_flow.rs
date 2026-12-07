@@ -1,34 +1,55 @@
-//! Error reporting end to end: counting, filing, rechecking, and the ceiling.
+//! Error reporting end to end: counting, filing, rechecking, and the ceiling;
+//! a browser's faults through `POST /reporting/errors`; and the feedback and
+//! bug reports people send through `POST /reporting/user-reports`.
 //!
 //! Each narrative takes a database of its own, because they count rows and
 //! the hourly ceiling is a count across the whole table. The tracker is a fake
 //! that records what it was asked, except in the narratives about GitHub
 //! itself, which run the real client against a fake GitHub on loopback.
+//! Cloudflare Turnstile is a fake on loopback too: nothing here calls GitHub or
+//! Cloudflare.
+//!
+//! The browser's report is a recording (`fixtures/reporting/`): what the
+//! package's error reporter posted from headless Chromium when a minimal Vite
+//! build of it threw, beside the source map that build wrote. The frontend's
+//! own test holds the reporter to the same payload, so the two halves cannot
+//! drift apart without one of them failing.
 //!
 //! Requires `DATABASE_URL`; without it every narrative logs a skip and passes.
 
 mod support;
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use anubis::auth::secret_box::SecretKey;
+use anubis::config::AppConfig;
+use anubis::credentials::{Catalog, TurnstileSecret, Verdict};
 use anubis::db::DbPool;
 use anubis::jobs::Job;
+use anubis::rate_limit::{RateLimitConfig, RateLimiter};
 use anubis::reporting::github::{Credentials, CredentialsFuture, GitHub, Target, Usage};
+use anubis::reporting::turnstile::Turnstile;
 use anubis::reporting::{
-    FileErrorReport, FiledIssue, Filer, MAX_ISSUES_PER_WINDOW, NewIssue, Outcome, Report, Reporter,
-    Source, Tracker, TrackerError, TrackerFuture, record,
+    FileErrorReport, FileUserReport, FiledIssue, Filer, Intake, MAX_ISSUES_PER_WINDOW,
+    MAX_NEW_BROWSER_FAULTS, NewIssue, Outcome, Report, Reporter, Source, SourceMaps, Tracker,
+    TrackerError, TrackerFuture, record,
 };
-use anubis::schema::{error_reports, jobs};
+use anubis::roles::RoleSet;
+use anubis::schema::{error_reports, jobs, staff_channel_deliveries, user_reports};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::header::{CONTENT_TYPE, COOKIE, USER_AGENT};
+use axum::http::{HeaderMap, HeaderName, Request, StatusCode};
 use axum::routing::{get, post};
 use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use serde_json::Value as JsonValue;
-use support::TestDatabase;
+use http_body_util::BodyExt;
+use serde_json::{Value as JsonValue, json};
+use support::{Harness, TestDatabase, register};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 /// What the fake tracker answers `create` with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -721,4 +742,820 @@ async fn a_500_nobody_logged_is_reported_and_a_panic_answers_500() {
         )],
         "two requests to one route are one fault, and the panic is the panic hook's to report",
     );
+}
+
+// ---- A browser's faults, and the reports people write ----
+
+/// What the package's error reporter posted from headless Chromium, recorded.
+const RECORDED_REPORT: &str = include_str!("fixtures/reporting/thrown-error.json");
+
+/// The script the recorded stack names, whose map the build wrote.
+const RECORDED_SCRIPT: &str = "index-Dosbp4Bq.js";
+
+/// That build's source map, with its `sourcesContent` left out.
+const RECORDED_MAP: &str = include_str!("fixtures/reporting/recorded.js.map");
+
+/// The user agent every request below says it comes from.
+const BROWSER: &str = "Mozilla/5.0 (X11; Linux x86_64) Chrome/141.0 Safari/537.36";
+
+/// The Turnstile secret the fake Cloudflare accepts, and the one token it does.
+const GOOD_SECRET: &str = "turnstile-secret-the-fake-accepts";
+const GOOD_TOKEN: &str = "a-token-a-person-earned";
+
+/// A directory removed when the narrative ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("anubis-reporting-flow-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("the temporary directory is writable");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ignored = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The recorded build's maps, where a deployment's `SOURCE_MAPS_DIR` would hold them.
+fn recorded_maps() -> (Scratch, SourceMaps) {
+    let scratch = Scratch::new();
+    let assets = scratch.path().join("assets");
+    std::fs::create_dir_all(&assets).expect("the maps directory is writable");
+    std::fs::write(assets.join(format!("{RECORDED_SCRIPT}.map")), RECORDED_MAP)
+        .expect("the map is written");
+    let maps = SourceMaps::open(scratch.path()).expect("the maps directory is readable");
+    (scratch, maps)
+}
+
+/// A configuration that seals credentials, with the limiter on and clients
+/// told apart by the address a trusted proxy names.
+fn deployment_config() -> AppConfig {
+    let key = SecretKey::generate().to_base64();
+    AppConfig::from_lookup(move |name| match name {
+        "ANUBIS_ENV" => Some("test".to_owned()),
+        "APP_URL" => Some("https://app.example.com".to_owned()),
+        "ANUBIS_SECRET_KEY" => Some(key.clone()),
+        _other => None,
+    })
+    .expect("the test config must parse")
+}
+
+/// A limiter that is on, keyed by `x-forwarded-for`, so each narrative can be
+/// several clients from one test.
+fn limiter() -> RateLimiter {
+    RateLimiter::new(&RateLimitConfig {
+        disabled: false,
+        trusted_proxy_header: Some(HeaderName::from_static("x-forwarded-for")),
+    })
+}
+
+/// The credentials store, seeded with `turnstile_secret` when one is given,
+/// its Turnstile check pointed at `siteverify`.
+async fn credentials_store(
+    pool: &DbPool,
+    config: &AppConfig,
+    siteverify: &str,
+    turnstile_secret: Option<&'static str>,
+) -> anubis::credentials::Credentials {
+    let roles =
+        RoleSet::from_yaml("roles:\n  default:\n    models: {}\n").expect("roles must parse");
+    anubis::credentials::Credentials::builder(pool.clone(), config, &roles)
+        .catalog(Catalog::framework().with_check(
+            anubis::credentials::TURNSTILE_SECRET_KEY,
+            TurnstileSecret::with_url(siteverify),
+        ))
+        .seed_from(move |name| {
+            (name == anubis::credentials::TURNSTILE_SECRET_KEY)
+                .then(|| turnstile_secret.map(str::to_owned))
+                .flatten()
+        })
+        .start()
+        .await
+        .expect("the store must open")
+}
+
+/// The reporting routes as an application mounts them.
+fn reporting_routes(
+    pool: &DbPool,
+    credentials: &anubis::credentials::Credentials,
+    limiter: &RateLimiter,
+    maps: SourceMaps,
+    siteverify: &str,
+) -> Router {
+    let intake = Intake::builder(pool.clone(), credentials, limiter)
+        .source_maps(maps)
+        .turnstile(Turnstile::with_url(siteverify))
+        .build();
+    Router::new().nest("/reporting", anubis::reporting::router(intake))
+}
+
+/// Posts `body` to `path` from the client at `address`, signed in as `session` or not.
+async fn post_from(
+    router: &Router,
+    path: &str,
+    body: &JsonValue,
+    address: &str,
+    session: Option<&str>,
+) -> (StatusCode, JsonValue) {
+    let mut request = Request::post(path)
+        .header(CONTENT_TYPE, "application/json")
+        .header(USER_AGENT, BROWSER)
+        .header("x-forwarded-for", address);
+    if let Some(session) = session {
+        request = request.header(COOKIE, format!("anubis_session={session}"));
+    }
+    let response = router
+        .clone()
+        .oneshot(
+            request
+                .body(Body::from(body.to_string()))
+                .expect("a request"),
+        )
+        .await
+        .expect("the router answers");
+
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("the body collects")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(JsonValue::Null),
+    )
+}
+
+/// Every filing job of kind `Kind` waiting in the queue, decoded, then cleared.
+async fn queued<Kind: Job + serde::de::DeserializeOwned>(
+    connection: &mut AsyncPgConnection,
+) -> Vec<Kind> {
+    let payloads: Vec<JsonValue> = jobs::table
+        .filter(jobs::kind.eq(Kind::KIND))
+        .order(jobs::created_at.asc())
+        .select(jobs::payload)
+        .load(connection)
+        .await
+        .expect("the queue must be readable");
+    diesel::delete(jobs::table.filter(jobs::kind.eq(Kind::KIND)))
+        .execute(connection)
+        .await
+        .expect("the queue must be clearable");
+
+    payloads
+        .into_iter()
+        .map(|payload| serde_json::from_value(payload).expect("a filing job decodes"))
+        .collect()
+}
+
+/// A browser fault distinct from every other one this narrative sends.
+fn invented_fault(index: usize) -> JsonValue {
+    json!({
+        "kind": "error",
+        // Words rather than digits, which normalization would merge.
+        "message": format!("Error: invented {}", "x".repeat(index + 1)),
+        "page": "/dashboard",
+        "version": "1.4.0",
+    })
+}
+
+#[tokio::test]
+async fn a_thrown_error_in_the_browser_becomes_one_issue_with_its_repeats_counted() {
+    let Some((_database, pool)) = database("reporting_flow browser").await else {
+        return;
+    };
+    let (_scratch, maps) = recorded_maps();
+    let credentials = anubis::credentials::Credentials::from_config(&deployment_config());
+    let router = reporting_routes(&pool, &credentials, &limiter(), maps, "http://127.0.0.1:9/");
+
+    // The same fault, thrown in three browsers on three different pages.
+    let recorded: JsonValue = serde_json::from_str(RECORDED_REPORT).expect("the recording parses");
+    for (visitor, team) in [
+        ("198.51.100.1", "7f0c2b9e-1d3a-4c5e-8f60-1a2b3c4d5e6f"),
+        ("198.51.100.2", "00000000-0000-4000-8000-000000000002"),
+        ("198.51.100.3", "00000000-0000-4000-8000-000000000003"),
+    ] {
+        let mut report = recorded.clone();
+        report["page"] = json!(format!("/teams/{team}/dashboard"));
+        let (status, _body) = post_from(&router, "/reporting/errors", &report, visitor, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{visitor}");
+    }
+
+    let mut connection = pool.get().await.expect("a connection");
+    let faults: Vec<(String, String, String, i64)> = error_reports::table
+        .select((
+            error_reports::source,
+            error_reports::kind,
+            error_reports::title,
+            error_reports::occurrences,
+        ))
+        .load(&mut connection)
+        .await
+        .expect("the reports are readable");
+    assert_eq!(
+        faults.len(),
+        1,
+        "one fault, however many browsers threw it: {faults:?}"
+    );
+    let (source, kind, title, occurrences) = &faults[0];
+    assert_eq!(source, "browser");
+    assert_eq!(kind, "browser.error");
+    assert_eq!(*occurrences, 3, "every repeat is counted");
+    assert!(title.starts_with("[browser] TypeError"), "{title}");
+
+    let filings = queued::<FileErrorReport>(&mut connection).await;
+    assert_eq!(filings.len(), 1, "one fault is one filing");
+    let tracker = FakeTracker::new(Answer::Accept);
+    Filer::new(
+        pool.clone(),
+        Arc::<FakeTracker>::clone(&tracker),
+        "the suite",
+    )
+    .file(filings[0].clone())
+    .await
+    .expect("filing must succeed");
+
+    let created = tracker.state().created.clone();
+    assert_eq!(created.len(), 1, "one GitHub issue");
+    let body = &created[0].body;
+    assert!(
+        body.contains("src/boom.ts:3:"),
+        "the stack is filed against source, through the build's map: {body}"
+    );
+    assert!(body.contains("| Version | `1.4.0` |"), "{body}");
+    assert!(
+        body.contains("Chrome/141.0"),
+        "the browser comes from the request: {body}"
+    );
+    assert!(
+        !body.contains("never-sent"),
+        "a page's query never travels: {body}"
+    );
+}
+
+#[tokio::test]
+async fn invented_browser_faults_never_take_the_issue_slots_server_faults_need() {
+    let Some((_database, pool)) = database("reporting_flow browser bounds").await else {
+        return;
+    };
+    let credentials = anubis::credentials::Credentials::from_config(&deployment_config());
+    let router = reporting_routes(
+        &pool,
+        &credentials,
+        &limiter(),
+        SourceMaps::none(),
+        "http://127.0.0.1:9/",
+    );
+    let mut connection = pool.get().await.expect("a connection");
+
+    let count = async |connection: &mut AsyncPgConnection| -> i64 {
+        error_reports::table
+            .count()
+            .get_result(connection)
+            .await
+            .expect("the reports are countable")
+    };
+
+    // One client may introduce three new faults an hour; the fourth is
+    // dropped, though it is answered the same.
+    for index in 0..4 {
+        let (status, _body) = post_from(
+            &router,
+            "/reporting/errors",
+            &invented_fault(index),
+            "203.0.113.1",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    assert_eq!(
+        count(&mut connection).await,
+        3,
+        "a client's share of new faults"
+    );
+
+    // Every browser together may introduce five; a second address reaches
+    // the cap, and a third finds it taken.
+    for (index, address) in [
+        (10, "203.0.113.2"),
+        (11, "203.0.113.2"),
+        (12, "203.0.113.3"),
+    ] {
+        let (status, _body) = post_from(
+            &router,
+            "/reporting/errors",
+            &invented_fault(index),
+            address,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    assert_eq!(
+        count(&mut connection).await,
+        MAX_NEW_BROWSER_FAULTS,
+        "the window's cap across every browser"
+    );
+
+    // A fault already known is only ever counted, cap or no cap.
+    let (status, _body) = post_from(
+        &router,
+        "/reporting/errors",
+        &invented_fault(0),
+        "203.0.113.4",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let repeated: i64 = error_reports::table
+        .filter(error_reports::kind.eq("browser.error"))
+        .select(diesel::dsl::max(error_reports::occurrences))
+        .first::<Option<i64>>(&mut connection)
+        .await
+        .expect("the counts are readable")
+        .unwrap_or_default();
+    assert_eq!(repeated, 2, "the known fault was counted");
+
+    // The starvation case: with every browser filing queued, a server fault
+    // still has issue slots left in the hour.
+    const { assert!(MAX_NEW_BROWSER_FAULTS < MAX_ISSUES_PER_WINDOW) };
+    let outcome = record(
+        &mut connection,
+        &Report::new(
+            Source::Server,
+            "http.request.failed",
+            "the database refused",
+        ),
+    )
+    .await
+    .expect("a server fault records");
+    assert_eq!(outcome, Outcome::Queued, "the server's fault is filed");
+}
+
+/// A stored report: its id, kind, account, reply address, and state.
+type StoredReport = (Uuid, String, Option<Uuid>, Option<String>, String);
+
+/// What the fake Cloudflare was asked, by secret and token.
+type SiteverifyLog = Arc<Mutex<Vec<(String, String)>>>;
+
+/// A Cloudflare `siteverify` on loopback, which accepts [`GOOD_SECRET`] alone
+/// and, with it, [`GOOD_TOKEN`] alone.
+async fn fake_siteverify(log: SiteverifyLog) -> String {
+    async fn siteverify(State(log): State<SiteverifyLog>, body: String) -> axum::Json<JsonValue> {
+        let fields: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes())
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+        let field = |wanted: &str| {
+            fields
+                .iter()
+                .find(|(name, _value)| name == wanted)
+                .map(|(_name, value)| value.clone())
+                .unwrap_or_default()
+        };
+        let (secret, token) = (field("secret"), field("response"));
+        log.lock()
+            .expect("unpoisoned")
+            .push((secret.clone(), token.clone()));
+
+        if secret != GOOD_SECRET {
+            return axum::Json(
+                json!({ "success": false, "error-codes": ["invalid-input-secret"] }),
+            );
+        }
+        if token != GOOD_TOKEN {
+            return axum::Json(
+                json!({ "success": false, "error-codes": ["invalid-input-response"] }),
+            );
+        }
+        axum::Json(json!({ "success": true, "error-codes": [] }))
+    }
+
+    let app = Router::new()
+        .route("/turnstile/v0/siteverify", post(siteverify))
+        .with_state(log);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback must bind");
+    let address = listener.local_addr().expect("a bound address");
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("the fake Cloudflare serves");
+    });
+    format!("http://{address}/turnstile/v0/siteverify")
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one narrative: a signed-in bug report and a stranger's feedback, from the form to the issue"
+)]
+async fn a_bug_report_becomes_its_own_issue_and_names_only_the_account() {
+    let Some(database) = TestDatabase::create("reporting_flow user reports").await else {
+        return;
+    };
+    let pool = database.pool().await;
+    let harness = Harness::boot(&database).await;
+    let config = deployment_config();
+    let log = SiteverifyLog::default();
+    let siteverify = fake_siteverify(Arc::clone(&log)).await;
+    let credentials = credentials_store(&pool, &config, &siteverify, Some(GOOD_SECRET)).await;
+    let router = reporting_routes(
+        &pool,
+        &credentials,
+        &limiter(),
+        SourceMaps::none(),
+        &siteverify,
+    );
+    let mut connection = pool.get().await.expect("a connection");
+
+    // A staff channel listening for reports, to see the news go out with the row.
+    let channel = Uuid::new_v4();
+    diesel::sql_query(format!(
+        "INSERT INTO staff_channels (id, name, kind, shown_address, event_types) \
+         VALUES ('{channel}', 'Support', 'slack', 'https://hooks.slack.com/services/T/B/…', \
+         ARRAY['user_report.submitted'])"
+    ))
+    .execute(&mut connection)
+    .await
+    .expect("a channel is stored");
+
+    // Someone signed in reports a bug; no Turnstile is asked for.
+    let email = format!("reporter-{}@example.com", Uuid::new_v4());
+    let session = register(&harness.router, &email).await;
+    let (status, body) = post_from(
+        &router,
+        "/reporting/user-reports",
+        &json!({
+            "kind": "bug",
+            "message": "Saving the settings does nothing.\nI clicked Save twice.",
+            "page": "/settings/profile",
+            "version": "1.4.0",
+            "email": "ignored-for-an-account@example.com",
+        }),
+        "198.51.100.20",
+        Some(&session),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let bug: Uuid = body["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("the report's id");
+    assert!(
+        log.lock().expect("unpoisoned").is_empty(),
+        "a signed-in report never asks Cloudflare"
+    );
+
+    // Someone not signed in sends feedback, with an address for a reply.
+    let feedback = json!({
+        "kind": "feedback",
+        "message": "Love it. Ping me at fan@example.com when dark mode ships.",
+        "page": "/pricing",
+        "email": "Fan@Example.com",
+        "turnstile_token": GOOD_TOKEN,
+    });
+    let (status, body) = post_from(
+        &router,
+        "/reporting/user-reports",
+        &feedback,
+        "198.51.100.21",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let praise: Uuid = body["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("the report's id");
+
+    // Without a token, or with one Cloudflare refuses, nothing is stored.
+    let mut tokenless = feedback.clone();
+    tokenless["turnstile_token"] = JsonValue::Null;
+    let (status, body) = post_from(
+        &router,
+        "/reporting/user-reports",
+        &tokenless,
+        "198.51.100.22",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "turnstile_required");
+    let mut forged = feedback.clone();
+    forged["turnstile_token"] = json!("a-token-a-script-made-up");
+    let (status, body) = post_from(
+        &router,
+        "/reporting/user-reports",
+        &forged,
+        "198.51.100.22",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "turnstile_failed");
+    let (status, _body) = post_from(
+        &router,
+        "/reporting/user-reports",
+        &json!({ "kind": "bug", "message": "   ", "turnstile_token": GOOD_TOKEN }),
+        "198.51.100.22",
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an empty report is refused before Turnstile"
+    );
+
+    // The rows: the account for the bug, the typed address for the feedback.
+    let rows: Vec<StoredReport> = user_reports::table
+        .order(user_reports::created_at.asc())
+        .select((
+            user_reports::id,
+            user_reports::kind,
+            user_reports::user_id,
+            user_reports::reply_email,
+            user_reports::state,
+        ))
+        .load(&mut connection)
+        .await
+        .expect("the reports are readable");
+    assert_eq!(
+        rows.len(),
+        2,
+        "two reports stored, the refused ones not: {rows:?}"
+    );
+    assert_eq!(rows[0].0, bug);
+    assert!(rows[0].2.is_some(), "the bug names its account");
+    assert_eq!(rows[0].3, None, "an account's reply goes to the account");
+    assert_eq!(rows[1].0, praise);
+    assert_eq!(rows[1].2, None);
+    assert_eq!(rows[1].3.as_deref(), Some("fan@example.com"));
+    assert!(rows.iter().all(|row| row.4 == "queued"));
+    let account = rows[0].2.expect("the bug's account");
+
+    // Each was news to the channel, in the transaction that stored it.
+    let announced: Vec<String> = staff_channel_deliveries::table
+        .filter(staff_channel_deliveries::staff_channel_id.eq(channel))
+        .select(staff_channel_deliveries::event_type)
+        .load(&mut connection)
+        .await
+        .expect("the deliveries are readable");
+    assert_eq!(announced, vec!["user_report.submitted"; 2]);
+
+    // Each is filed as an issue of its own, and a repeated delivery files
+    // nothing more.
+    let filings = queued::<FileUserReport>(&mut connection).await;
+    assert_eq!(filings.len(), 2, "one filing per report");
+    let tracker = FakeTracker::new(Answer::Accept);
+    let filer = Filer::new(
+        pool.clone(),
+        Arc::<FakeTracker>::clone(&tracker),
+        "the suite",
+    );
+    for filing in &filings {
+        filer
+            .file_user_report(*filing)
+            .await
+            .expect("filing must succeed");
+        filer
+            .file_user_report(*filing)
+            .await
+            .expect("a repeated delivery must succeed");
+    }
+
+    let created = tracker.state().created.clone();
+    assert_eq!(
+        created.len(),
+        2,
+        "two reports, two issues, however often each job ran"
+    );
+    assert_eq!(
+        created[0].title,
+        "[bug] Saving the settings does nothing. I clicked Save twice."
+    );
+    assert_eq!(created[0].labels, vec!["bug".to_owned()]);
+    assert!(
+        created[0]
+            .body
+            .contains(&format!("| Account | `{account}` |"))
+    );
+    assert!(
+        created[0].body.contains(&bug.to_string()),
+        "the id finds a lost filing"
+    );
+    assert_eq!(created[1].labels, vec!["feedback".to_owned()]);
+    assert!(created[1].body.contains("| Account | `Not signed in` |"));
+    for issue in &created {
+        assert!(
+            !issue.body.contains(&email),
+            "an account's address reached an issue"
+        );
+        assert!(
+            !issue.body.contains("example.com"),
+            "an address reached an issue: {}",
+            issue.body
+        );
+    }
+
+    let standing: Vec<(String, Option<i64>)> = user_reports::table
+        .order(user_reports::created_at.asc())
+        .select((user_reports::state, user_reports::issue_number))
+        .load(&mut connection)
+        .await
+        .expect("the reports are readable");
+    assert_eq!(
+        standing,
+        vec![
+            ("filed".to_owned(), Some(101)),
+            ("filed".to_owned(), Some(102))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_report_whose_filing_may_have_happened_adopts_the_issue_it_finds() {
+    let Some((_database, pool)) = database("reporting_flow user report adopt").await else {
+        return;
+    };
+    let mut connection = pool.get().await.expect("a connection");
+
+    let report = anubis::reporting::NewUserReport::new(
+        anubis::reporting::UserReportKind::Bug,
+        "The export button spins forever.",
+    )
+    .expect("a report says something");
+    let id = anubis::reporting::submit_user_report(&mut connection, &report)
+        .await
+        .expect("the report is stored");
+    let filing = queued::<FileUserReport>(&mut connection).await.remove(0);
+
+    // An earlier attempt reached GitHub and died before it recorded anything.
+    diesel::update(user_reports::table.find(id))
+        .set(user_reports::create_unconfirmed.eq(true))
+        .execute(&mut connection)
+        .await
+        .expect("the row is markable");
+
+    let tracker = FakeTracker::new(Answer::Accept);
+    tracker.state().orphan = Some(FiledIssue {
+        number: 88,
+        url: "https://github.com/o/r/issues/88".to_owned(),
+    });
+    Filer::new(
+        pool.clone(),
+        Arc::<FakeTracker>::clone(&tracker),
+        "the suite",
+    )
+    .file_user_report(filing)
+    .await
+    .expect("the retry must succeed");
+
+    assert!(tracker.state().created.is_empty(), "nothing filed twice");
+    let issue: Option<i64> = user_reports::table
+        .find(id)
+        .select(user_reports::issue_number)
+        .first(&mut connection)
+        .await
+        .expect("the report is readable");
+    assert_eq!(issue, Some(88));
+}
+
+#[tokio::test]
+async fn a_tracker_outage_retries_a_report_and_a_refusal_is_recorded() {
+    let Some((_database, pool)) = database("reporting_flow user report outage").await else {
+        return;
+    };
+    let mut connection = pool.get().await.expect("a connection");
+
+    let report = anubis::reporting::NewUserReport::new(
+        anubis::reporting::UserReportKind::Feedback,
+        "More regions, please.",
+    )
+    .expect("a report says something");
+    let id = anubis::reporting::submit_user_report(&mut connection, &report)
+        .await
+        .expect("the report is stored");
+    let filing = queued::<FileUserReport>(&mut connection).await.remove(0);
+
+    let tracker = FakeTracker::new(Answer::Unavailable);
+    let filer = Filer::new(
+        pool.clone(),
+        Arc::<FakeTracker>::clone(&tracker),
+        "the suite",
+    );
+    filer
+        .file_user_report(filing)
+        .await
+        .expect_err("an outage fails the job, which is what retries it");
+
+    tracker.state().answer = Answer::NotConfigured;
+    filer
+        .file_user_report(filing)
+        .await
+        .expect("nothing configured is not a job failure");
+    let (state, failure): (String, Option<String>) = user_reports::table
+        .find(id)
+        .select((user_reports::state, user_reports::failure))
+        .first(&mut connection)
+        .await
+        .expect("the report is readable");
+    assert_eq!(
+        state, "unconfigured",
+        "the report is kept though nothing files it"
+    );
+    assert!(failure.is_some_and(|text| text.contains("No issue tracker")));
+}
+
+#[tokio::test]
+async fn a_stranger_cannot_report_without_a_working_turnstile_and_an_account_still_can() {
+    let Some(database) = TestDatabase::create("reporting_flow turnstile").await else {
+        return;
+    };
+    let pool = database.pool().await;
+    let harness = Harness::boot(&database).await;
+    let log = SiteverifyLog::default();
+    let siteverify = fake_siteverify(Arc::clone(&log)).await;
+    let stranger = json!({
+        "kind": "bug",
+        "message": "The page is blank.",
+        "turnstile_token": GOOD_TOKEN,
+    });
+
+    // No secret stored: strangers are refused, accounts are not.
+    let config = deployment_config();
+    let unset = credentials_store(&pool, &config, &siteverify, None).await;
+    let router = reporting_routes(&pool, &unset, &limiter(), SourceMaps::none(), &siteverify);
+    let (status, body) = post_from(
+        &router,
+        "/reporting/user-reports",
+        &stranger,
+        "198.51.100.30",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "turnstile_unconfigured");
+    let session = register(
+        &harness.router,
+        &format!("member-{}@example.com", Uuid::new_v4()),
+    )
+    .await;
+    let (status, _body) = post_from(
+        &router,
+        "/reporting/user-reports",
+        &stranger,
+        "198.51.100.30",
+        Some(&session),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "an account's report needs no Turnstile"
+    );
+    drop(unset);
+
+    // A secret Cloudflare refuses: strangers are refused, and the credential
+    // is recorded as refused, which is what warns operators.
+    let wrong = credentials_store(&pool, &config, &siteverify, Some("a-pasted-typo")).await;
+    let router = reporting_routes(&pool, &wrong, &limiter(), SourceMaps::none(), &siteverify);
+    let (status, body) = post_from(
+        &router,
+        "/reporting/user-reports",
+        &stranger,
+        "198.51.100.31",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "turnstile_unavailable");
+    let refusal: Option<String> = anubis::schema::credentials::table
+        .filter(anubis::schema::credentials::name.eq(anubis::credentials::TURNSTILE_SECRET_KEY))
+        .select(anubis::schema::credentials::refusal)
+        .first(&mut pool.get().await.expect("a connection"))
+        .await
+        .expect("the credential is stored");
+    assert!(
+        refusal.is_some_and(|words| words.contains("invalid-input-secret")),
+        "Cloudflare's refusal is recorded against the secret",
+    );
+
+    // The credential's own check tells a good secret from a bad one.
+    assert!(matches!(
+        wrong
+            .verify(anubis::credentials::TURNSTILE_SECRET_KEY)
+            .await,
+        Ok(Verdict::Refused(_))
+    ));
 }

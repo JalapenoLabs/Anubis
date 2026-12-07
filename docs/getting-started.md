@@ -680,8 +680,10 @@ Both build stages install from lockfiles, so commit `Cargo.lock` and
 `yarn.lock` before the first build.
 
 The image bakes the deployment shape and none of its secrets:
-`ANUBIS_ENV=production`, `HOST=0.0.0.0`, `PORT=3000`, and
-`SPA_DIR=/app/public`. What the deployment supplies:
+`ANUBIS_ENV=production`, `HOST=0.0.0.0`, `PORT=3000`, `SPA_DIR=/app/public`,
+and `SOURCE_MAPS_DIR=/app/sourcemaps`, where the build's source maps sit
+outside what is served, so an error report's browser stack reads as source.
+What the deployment supplies:
 
 | Variable | Required | Meaning |
 |---|---|---|
@@ -696,8 +698,9 @@ The image bakes the deployment shape and none of its secrets:
 
 Every other secret is a [credential](credentials.md), kept in the database and
 set by an operator at `/operator/credentials`: the mail relay and its sender,
-Stripe's two keys, each sign-in provider's client, and the GitHub token error
-reports are filed with. Each replaces the variable of the same name, and a
+Stripe's two keys, each sign-in provider's client, the GitHub token error
+reports are filed with, and the Cloudflare Turnstile keys a stranger's
+feedback is verified with. Each replaces the variable of the same name, and a
 variable still in the environment seeds the store once, the first time it
 starts, so an existing `.env` keeps working.
 

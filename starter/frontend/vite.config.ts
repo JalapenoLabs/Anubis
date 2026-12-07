@@ -3,12 +3,24 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react-swc'
 import tailwindcss from '@tailwindcss/vite'
+import { anubisSourceMaps } from '@jalapenolabs/anubis/vite'
+
+import { version } from './package.json'
 
 export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    // Source maps for the error reports, written to `sourcemaps/` beside
+    // `dist/` rather than into it, so nothing serves the application's source.
+    // The server reads them from `SOURCE_MAPS_DIR`; see docs/reporting.md.
+    anubisSourceMaps(),
   ],
+  define: {
+    // The version every error report and user report names. Bump it with each
+    // release, beside the backend crate's.
+    'import.meta.env.VITE_APP_VERSION': JSON.stringify(version),
+  },
   server: {
     // `.env` names this origin in APP_URL, and the email links, OAuth redirect
     // URIs, and Stripe returns are all built from it. Silently moving to the
@@ -59,6 +71,8 @@ export default defineConfig({
       '/realtime': 'http://127.0.0.1:3000',
       // The deployment's credentials, for operators, and the public settings.
       '/platform': 'http://127.0.0.1:3000',
+      // A browser's faults, and feedback and bug reports.
+      '/reporting': 'http://127.0.0.1:3000',
     },
   },
 })

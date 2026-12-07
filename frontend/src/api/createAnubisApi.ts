@@ -11,6 +11,7 @@ import { createBillingRoutes } from './routes/billingRoutes'
 import { createNotificationRoutes } from './routes/notificationRoutes'
 import { createOauthRoutes } from './routes/oauthRoutes'
 import { createPublicSettingsRoutes } from './routes/publicSettingsRoutes'
+import { createReportingRoutes } from './routes/reportingRoutes'
 import { createResourceGrantRoutes } from './routes/resourceGrantRoutes'
 import { createTenancyRoutes } from './routes/tenancyRoutes'
 
@@ -61,6 +62,7 @@ export function createAnubisApi(options: AnubisApiOptions = {}) {
     ...createNotificationRoutes(client),
     ...createOauthRoutes(client),
     ...createPublicSettingsRoutes(client),
+    ...createReportingRoutes(client),
     totpQrUrl,
     avatarUrl,
   } as const

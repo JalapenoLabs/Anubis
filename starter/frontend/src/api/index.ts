@@ -5,10 +5,13 @@ import ky from 'ky'
 
 // Misc
 import { createAnubisApi, createAnubisPlatformApi } from '@jalapenolabs/anubis'
+import { errorReporter } from '../reporting'
 
 // The vite dev server proxies the backend routes; in production the backend
-// serves the SPA, so same-origin works everywhere.
-export const api = createAnubisApi()
+// serves the SPA, so same-origin works everywhere. Every client carries the
+// error reporter's hooks, so a 5xx only the browser saw is reported whichever
+// client met it.
+export const api = createAnubisApi({ hooks: errorReporter.hooks })
 
 /**
  * The client for the platform tier's operator routes, such as the credentials.
@@ -17,7 +20,7 @@ export const api = createAnubisApi()
  * application that keeps its operator screens in a separate staff app builds
  * this only there, and its customer build never ships them.
  */
-export const platformApi = createAnubisPlatformApi()
+export const platformApi = createAnubisPlatformApi({ hooks: errorReporter.hooks })
 
 /**
  * The client for the application's own endpoints, mounted under `/account`.
@@ -31,6 +34,7 @@ export const appClient = ky.create({
   // Application outcomes (403, 404, 400) are modeled responses, not retryable
   // transport failures.
   retry: 0,
+  hooks: errorReporter.hooks,
 })
 
 /**
@@ -45,6 +49,7 @@ export const appClient = ky.create({
 export const developersClient = ky.create({
   prefix: '/developers/',
   retry: 0,
+  hooks: errorReporter.hooks,
 })
 
 /** The pagination object every list endpoint returns beside its records. */

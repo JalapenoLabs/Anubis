@@ -31,7 +31,7 @@ Addresses are held to the rules a chat webhook endpoint is: in production a Slac
 | `credential.expiring` | A credential's expiry is 14, 7, or 1 days away | "Stripe Secret key expires in 7 days" |
 | `credential.failed` | A provider refuses a credential for the first time since it last worked | "Error reports GitHub token was refused", with the provider's words |
 | `release.live` | A version of the application goes live for the first time | "Release 1.5.0 is live", with the previous version |
-| `user_report.submitted` | Someone sends feedback or a bug report | Declared ahead of user reports, which are on the roadmap below; nothing emits it yet |
+| `user_report.submitted` | Someone sends [feedback or a bug report](reporting.md#feedback-and-bug-reports), in the transaction that stores it, whether or not a tracker files it | "New bug report" or "New feedback", with what they wrote, the page, the version, and the account's id, never an address |
 
 A channel subscribes only to declared events. The lifecycle events of an application's models (`project.created`) are a team's business, and stay with webhooks.
 
@@ -166,7 +166,6 @@ The starter's `main.rs` shows each line:
 
 ## Roadmap
 
-- **User reports** emit `user_report.submitted` when they arrive with the browser half of error reporting ([#152](https://github.com/JalapenoLabs/Anubis/issues/152)).
 - **Retention**: deliveries accumulate, as webhook deliveries do; pruning belongs with the recurring-schedule work in [jobs.md](jobs.md#roadmap).
 - **Translated messages**: a message is English, written by its renderer, as notifications are.
 - **Reading only what a run needs**: each run reads every delivery its channel has waiting, which costs nothing for bursts of hundreds and grows with the square of one of tens of thousands.

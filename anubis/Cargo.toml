@@ -71,6 +71,7 @@ serde_json = { workspace = true }
 serde_norway = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
+sourcemap = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }

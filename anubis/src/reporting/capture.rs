@@ -28,7 +28,7 @@ use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 
-use super::{FileErrorReport, Report, Reporter};
+use super::{FileErrorReport, FileUserReport, Report, Reporter};
 use crate::http::ApiError;
 use crate::jobs::Job;
 use crate::server::RequestId;
@@ -133,7 +133,10 @@ where
         event.record(&mut fields);
         // The job worker's own lines about a filing job that failed. Reported,
         // they would file issues about failing to file issues.
-        if fields.get(JOB_KIND_FIELD) == Some(FileErrorReport::KIND) {
+        if fields
+            .get(JOB_KIND_FIELD)
+            .is_some_and(|kind| kind == FileErrorReport::KIND || kind == FileUserReport::KIND)
+        {
             return;
         }
 
@@ -355,7 +358,7 @@ mod tests {
 
     use super::{ErrorLayer, Fields, panic_message, render};
     use crate::jobs::Job;
-    use crate::reporting::{FileErrorReport, Reporter, Source};
+    use crate::reporting::{FileErrorReport, FileUserReport, Reporter, Source};
 
     #[test]
     fn an_error_event_is_reported_with_the_request_it_happened_in() {
@@ -384,6 +387,12 @@ mod tests {
                 Level::ERROR,
                 job.kind = FileErrorReport::KIND,
                 "a filing job died",
+            );
+            tracing::event!(
+                target: "anubis::jobs::worker",
+                Level::ERROR,
+                job.kind = FileUserReport::KIND,
+                "a user report's filing job died",
             );
             tracing::warn!(target: "benchmark::grading::routes", "only a warning");
         });

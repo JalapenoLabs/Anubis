@@ -932,3 +932,23 @@ export type StaffChannelChanges = {
   /** `false` pauses it; `true` resumes it and clears the reason it was paused for. */
   active?: boolean
 }
+
+/** Whether a report a person writes is feedback or a bug. */
+export type UserReportKind = 'feedback' | 'bug'
+
+/** A report a person writes, as `sendUserReport` sends it. */
+export type UserReportRequest = {
+  kind: UserReportKind
+  message: string
+  /** The page it was written on; its path only, never its query. */
+  page?: string
+  /** The application's version, as the build stamped it. */
+  version?: string
+  /**
+   * Where someone not signed in would like a reply. Ignored for a signed-in
+   * report, whose reply goes to the account.
+   */
+  email?: string
+  /** The Cloudflare Turnstile widget's token, which someone not signed in must send. */
+  turnstileToken?: string
+}

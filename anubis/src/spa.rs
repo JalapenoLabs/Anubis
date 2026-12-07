@@ -133,6 +133,9 @@ pub const RESERVED_PREFIXES: &[&str] = &[
     // page outside this prefix.
     "/platform",
     "/realtime",
+    // A browser's faults and people's reports, which a browser posts and never
+    // navigates to; the feedback form in front of them is an SPA page.
+    "/reporting",
     "/tenancy",
     "/users",
     // The framework's own Stripe billing receiver lives here, and an

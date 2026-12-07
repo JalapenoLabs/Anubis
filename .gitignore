@@ -4,6 +4,8 @@ target/
 # Node
 node_modules/
 dist/
+# The frontend build's source maps, moved out of dist/ so nothing serves them.
+sourcemaps/
 coverage/
 .vite/
 

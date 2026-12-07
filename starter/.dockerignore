@@ -3,6 +3,7 @@
 # with a Cargo target directory and several node_modules trees in it.
 **/node_modules
 **/dist
+**/sourcemaps
 **/target
 **/coverage
 **/.vite

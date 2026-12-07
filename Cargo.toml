@@ -112,6 +112,10 @@ serde_json = "1"
 serde_norway = "0.9"
 sha1 = "0.11"
 sha2 = "0.11"
+# Reads the frontend build's source maps, so a browser's stack is filed against
+# source files and lines rather than a minified bundle. Sentry's own parser,
+# pure Rust, and the `ram_bundle` feature (React Native) stays off.
+sourcemap = { version = "9", default-features = false }
 time = "0.3"
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }

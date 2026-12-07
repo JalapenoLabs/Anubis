@@ -226,6 +226,7 @@ Allowed requests may carry `Authorization`, `Content-Type` and `X-Reported-Locat
 | `CSP_ALLOWED_SOURCES` | unset | Sources added to the content security policy, per directive |
 | `TRUSTED_PROXY_HEADER` | unset | Forwarding header naming the client address; see [rate limiting](api.md#rate-limiting) |
 | `SPA_DIR` | unset | Directory of built frontend assets; see [architecture](architecture.md#deployment) |
+| `SOURCE_MAPS_DIR` | unset | Directory of the frontend build's source maps, which nothing serves; see [reporting](reporting.md#readable-stacks-without-publishing-source-maps) |
 | `SESSION_STORE` | `postgres` | Where sessions are kept, `postgres` or `redis`; `redis` requires `REDIS_URL`. See [sessions](sessions.md) |
 
 The timeout, the drain window, and the readiness timeout are constants rather than variables. They are properties of the deployment shape the framework targets, and a knob per timeout is a knob nobody tunes correctly and everybody has to understand. The one thing an application may say about the timeout is which routes it does not apply to, and only because an upload's duration is not the server's to bound.

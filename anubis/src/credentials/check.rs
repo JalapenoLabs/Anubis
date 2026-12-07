@@ -6,10 +6,11 @@
 //! records it: when the credential last worked, the provider's words when it
 //! refused, and an expiry the provider stated.
 //!
-//! Three ship with the framework: [`StripeBalance`] reads the account's
-//! balance, [`SmtpLogin`] signs in to the relay, and [`GitHubRepository`]
-//! reads the repository error reports are filed in, picking up the token's
-//! expiry from GitHub's answer.
+//! Four ship with the framework: [`StripeBalance`] reads the account's
+//! balance, [`SmtpLogin`] signs in to the relay, [`GitHubRepository`] reads the
+//! repository error reports are filed in, picking up the token's expiry from
+//! GitHub's answer, and [`TurnstileSecret`] asks Cloudflare whether it
+//! accepts the Turnstile secret.
 
 use std::fmt::{self, Debug, Formatter};
 use std::pin::Pin;
@@ -23,6 +24,7 @@ use super::catalog::REPORTING_GITHUB_REPOSITORY;
 use crate::billing::stripe;
 use crate::config::StripeConfig;
 use crate::reporting::github::{self, Target};
+use crate::reporting::turnstile::{SITEVERIFY_URL, Turnstile};
 use crate::reporting::{clip, redact};
 
 /// How long a check waits on a relay before calling it unreachable.
@@ -223,6 +225,60 @@ impl Check for GitHubRepository {
                     Verdict::Refused(clip(error.message(), MESSAGE_LIMIT))
                 }
                 Err(error) => Verdict::Unavailable(clip(error.message(), MESSAGE_LIMIT)),
+            }
+        })
+    }
+}
+
+/// Asks Cloudflare whether it accepts the Turnstile secret.
+///
+/// Sends a token Cloudflare can never accept, because its answer about the
+/// secret comes first: a good secret is refused for the token, a bad one for
+/// itself. See [`crate::reporting::turnstile`].
+#[derive(Clone)]
+pub struct TurnstileSecret {
+    turnstile: Turnstile,
+}
+
+impl TurnstileSecret {
+    /// Asks Cloudflare itself.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_url(SITEVERIFY_URL)
+    }
+
+    /// Asks the `siteverify` endpoint at `url` instead, such as a test's fake.
+    #[must_use]
+    pub fn with_url(url: &str) -> Self {
+        Self {
+            turnstile: Turnstile::with_url(url),
+        }
+    }
+}
+
+impl Default for TurnstileSecret {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Debug for TurnstileSecret {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnstileSecret")
+            .field("turnstile", &self.turnstile)
+            .finish()
+    }
+}
+
+impl Check for TurnstileSecret {
+    fn check<'a>(&'a self, value: &'a str, _credentials: &'a Credentials) -> CheckFuture<'a> {
+        Box::pin(async move {
+            match self.turnstile.check_secret(value.trim()).await {
+                Verdict::Refused(words) => Verdict::Refused(clip(&words, MESSAGE_LIMIT)),
+                Verdict::Unavailable(words) => {
+                    Verdict::Unavailable(clip(&redact(&words), MESSAGE_LIMIT))
+                }
+                working @ Verdict::Working { .. } => working,
             }
         })
     }

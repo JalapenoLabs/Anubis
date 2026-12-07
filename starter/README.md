@@ -49,8 +49,10 @@ docker run --rm -p 3000:3000 \
   acme-crm
 ```
 
-The image bakes `SPA_DIR`, binds `0.0.0.0:3000`, runs as a non-root user, and
-answers a container healthcheck on `/healthz`. What it does not bake is
+The image bakes `SPA_DIR` and `SOURCE_MAPS_DIR` (the build's source maps,
+moved out of what is served so an error report's browser stack reads as
+source), binds `0.0.0.0:3000`, runs as a non-root user, and answers a
+container healthcheck on `/healthz`. What it does not bake is
 configuration: `DATABASE_URL`, `APP_URL`, and `ANUBIS_SECRET_KEY` are the
 deployment's, and production refuses to boot without them. Both build stages
 install from lockfiles, so commit `Cargo.lock` and `yarn.lock`.
@@ -59,7 +61,8 @@ The `--add-host` line is what lets a container reach a database on the host, the
 compose Postgres above among them. A container on the same compose network
 reaches it by service name instead, with no extra flag.
 
-Without Docker, build the SPA and point `SPA_DIR` at the build output:
+Without Docker, build the SPA and point `SPA_DIR` at the build output and
+`SOURCE_MAPS_DIR` at the maps the build moved beside it:
 
 ```sh
 yarn workspace anubis-starter-frontend build
@@ -69,6 +72,7 @@ APP_URL=https://app.example.com \
 ANUBIS_SECRET_KEY="$(anubis secret generate)" \
 ANUBIS_ENV=production \
 SPA_DIR=starter/frontend/dist \
+SOURCE_MAPS_DIR=starter/frontend/sourcemaps \
 cargo run --release -p anubis-starter
 ```
 

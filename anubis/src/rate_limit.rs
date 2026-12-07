@@ -60,7 +60,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Request};
-use axum::http::{HeaderMap, HeaderName};
+use axum::http::{Extensions, HeaderMap, HeaderName};
 use axum::response::{IntoResponse, Response};
 use tower::{Layer, Service};
 
@@ -125,6 +125,31 @@ const ERROR_REPORTS: u32 = 30;
 
 /// The window [`ERROR_REPORTS`] is spent over.
 const ERROR_REPORT_PERIOD: Duration = Duration::from_hours(1);
+
+/// Faults nobody has seen that one client may introduce per
+/// [`NEW_ERROR_REPORT_PERIOD`].
+///
+/// Charged only for a report whose fingerprint has no row yet, so a client
+/// repeating a known fault never spends it. It sits under the cap on what every
+/// browser together may introduce in the hour
+/// ([`crate::reporting::MAX_NEW_BROWSER_FAULTS`], five), so one address can
+/// never take the whole window: a broken release that shows one visitor more
+/// faults than this is heard through the next visitor.
+const NEW_ERROR_REPORTS: u32 = 3;
+
+/// The window [`NEW_ERROR_REPORTS`] is spent over.
+const NEW_ERROR_REPORT_PERIOD: Duration = Duration::from_hours(1);
+
+/// Feedback and bug reports one client may send per [`USER_REPORT_PERIOD`].
+///
+/// A person writes one, or two when they remember something. Ten an hour
+/// covers an office writing in together, and every report is a row, an issue,
+/// and a post to the staff channels, so this is what keeps the form from being
+/// a way to spam all three.
+const USER_REPORTS: u32 = 10;
+
+/// The window [`USER_REPORTS`] is spent over.
+const USER_REPORT_PERIOD: Duration = Duration::from_hours(1);
 
 /// OAuth clients one client address may register per
 /// [`CLIENT_REGISTRATION_PERIOD`].
@@ -210,6 +235,15 @@ pub enum Budget {
     /// Issue spam: a browser reporting its own failures. See
     /// [`crate::reporting`].
     ErrorReports,
+    /// Table spam: faults nobody has seen that one browser introduces.
+    ///
+    /// Charged by the framework's error report handler, which alone knows
+    /// whether a fingerprint is new, so it is not one for a route of an
+    /// application's own.
+    NewErrorReports,
+    /// Issue spam: feedback and bug reports people write. See
+    /// [`crate::reporting`].
+    UserReports,
     /// Table spam: OAuth Dynamic Client Registration. See
     /// [`crate::oauth_server`].
     ClientRegistration,
@@ -238,6 +272,8 @@ impl Budget {
             Self::EmailPerClient => EMAILS_PER_CLIENT,
             Self::EmailPerRecipient => EMAILS_PER_RECIPIENT,
             Self::ErrorReports => ERROR_REPORTS,
+            Self::NewErrorReports => NEW_ERROR_REPORTS,
+            Self::UserReports => USER_REPORTS,
             Self::ClientRegistration => CLIENT_REGISTRATIONS,
             Self::Authorization => AUTHORIZATIONS,
             Self::UserCodePerClient | Self::UserCodePerAccount => USER_CODE_ENTRIES,
@@ -252,6 +288,8 @@ impl Budget {
             Self::Registration => REGISTRATION_PERIOD,
             Self::EmailPerClient | Self::EmailPerRecipient => EMAIL_PERIOD,
             Self::ErrorReports => ERROR_REPORT_PERIOD,
+            Self::NewErrorReports => NEW_ERROR_REPORT_PERIOD,
+            Self::UserReports => USER_REPORT_PERIOD,
             Self::ClientRegistration => CLIENT_REGISTRATION_PERIOD,
             Self::Authorization => AUTHORIZATION_PERIOD,
             Self::UserCodePerClient | Self::UserCodePerAccount => USER_CODE_PERIOD,
@@ -272,6 +310,8 @@ impl Budget {
             Self::EmailPerClient => "email-client",
             Self::EmailPerRecipient => "email-recipient",
             Self::ErrorReports => "error-reports",
+            Self::NewErrorReports => "new-error-reports",
+            Self::UserReports => "user-reports",
             Self::ClientRegistration => "client-registration",
             Self::Authorization => "authorization",
             Self::UserCodePerClient => "user-code-client",
@@ -368,11 +408,29 @@ impl RateLimiter {
 
     /// Charges one request against `budget`, keyed by the client address.
     fn check_request(&self, budget: Budget, request: &Request) -> Result<(), ApiError> {
+        let client = self.client_address(request.headers(), request.extensions());
+        self.check_client(budget, client)
+    }
+
+    /// Charges one request from `client` against `budget`.
+    ///
+    /// For a handler that decides whether a request is charged only once it
+    /// has read the body, such as an error report whose fingerprint turns out
+    /// to be new: it reads the client from the request's parts with
+    /// [`RateLimiter::client_address`], and charges it here afterwards.
+    ///
+    /// # Errors
+    /// Returns a `429` [`ApiError`] carrying the wait once the budget is spent.
+    pub(crate) fn check_client(
+        &self,
+        budget: Budget,
+        client: Option<IpAddr>,
+    ) -> Result<(), ApiError> {
         if !self.inner.enabled {
             return Ok(());
         }
 
-        let Some(address) = self.client_address(request) else {
+        let Some(address) = client else {
             // Only a composition bug produces a request with no address: the
             // peer address comes from the accept loop, never from the client.
             // Passing it through keeps a misconfigured deployment serving
@@ -398,15 +456,18 @@ impl RateLimiter {
     /// missing or unparsable therefore falls back to the peer, which is the
     /// proxy: limits get stricter, never looser, when a proxy is
     /// misconfigured.
-    fn client_address(&self, request: &Request) -> Option<IpAddr> {
+    pub(crate) fn client_address(
+        &self,
+        headers: &HeaderMap,
+        extensions: &Extensions,
+    ) -> Option<IpAddr> {
         if let Some(header) = &self.inner.trusted_proxy_header
-            && let Some(forwarded) = forwarded_address(request.headers(), header)
+            && let Some(forwarded) = forwarded_address(headers, header)
         {
             return Some(forwarded);
         }
 
-        request
-            .extensions()
+        extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ConnectInfo(peer)| peer.ip())
     }
@@ -739,7 +800,7 @@ mod tests {
         let spoofed = request("198.51.100.11:54321", Some(("x-forwarded-for", "10.0.0.1")));
 
         assert_eq!(
-            limiter.client_address(&spoofed),
+            limiter.client_address(spoofed.headers(), spoofed.extensions()),
             Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11))),
             "an untrusted header must not choose the key",
         );
@@ -758,7 +819,7 @@ mod tests {
             Some(("x-forwarded-for", "1.2.3.4, 203.0.113.5")),
         );
         assert_eq!(
-            limiter.client_address(&forwarded),
+            limiter.client_address(forwarded.headers(), forwarded.extensions()),
             Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))),
             "the last hop is the only trustworthy entry",
         );
@@ -767,7 +828,7 @@ mod tests {
         for value in ["", "not-an-address", "1.2.3.4, bogus"] {
             let broken = request("10.0.0.1:8080", Some(("x-forwarded-for", value)));
             assert_eq!(
-                limiter.client_address(&broken),
+                limiter.client_address(broken.headers(), broken.extensions()),
                 Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
                 "for header value {value:?}",
             );
@@ -775,7 +836,7 @@ mod tests {
 
         let absent = request("10.0.0.1:8080", None);
         assert_eq!(
-            limiter.client_address(&absent),
+            limiter.client_address(absent.headers(), absent.extensions()),
             Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
         );
     }
@@ -788,7 +849,10 @@ mod tests {
             .body(axum::body::Body::empty())
             .expect("must build");
 
-        assert_eq!(limiter.client_address(&request), None);
+        assert_eq!(
+            limiter.client_address(request.headers(), request.extensions()),
+            None
+        );
         for _attempt in 0..Budget::Credentials.quota() * 3 {
             limiter
                 .check_request(Budget::Credentials, &request)
