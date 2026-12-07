@@ -24,6 +24,16 @@ const USER: User = {
   locale: 'en-US',
   createdAt: '2026-01-01T00:00:00Z',
   avatarVersion: null,
+  platformRoles: [],
+  passwordChangeRequired: false,
+}
+
+/** What a plain member may do; the shell draws the same links for any role. */
+const MEMBER_ACCESS = {
+  roles: [],
+  permissions: [],
+  rank: 0,
+  is_administrator: false,
 }
 
 /** Renders the shell with one organization, one team, and an empty inbox. */
@@ -39,12 +49,12 @@ function renderShell() {
         organizations: [{
           id: 'organization-1',
           name: 'Analytical Engines',
-          roles: [ 'admin' ],
+          is_member: true,
+          access: MEMBER_ACCESS,
           teams: [{
             id: 'team-1',
-            organization_id: 'organization-1',
             name: 'Difference Engine',
-            roles: [ 'admin' ],
+            access: MEMBER_ACCESS,
           }],
         }],
       },
