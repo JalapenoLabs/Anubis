@@ -35,6 +35,7 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
+use url::form_urlencoded;
 
 /// Every rule, in the order they are applied.
 ///
@@ -125,9 +126,45 @@ pub fn redact(text: &str) -> String {
         })
 }
 
+/// A URL's query, decoded and masked, as the request span logs it and a
+/// report quotes it.
+///
+/// **Decoded before it is masked**, because a query spells an address's `@`
+/// as `%40` and the email rule would let it pass. Then read as the pairs it
+/// is: a value under a secret's name is masked whole, because decoding turns
+/// `+` into a space and the text rule stops at whitespace, so a password with
+/// a space in it would keep its second word. What is left goes through
+/// [`redact`] for every shape it knows.
+///
+/// A value under any other name is kept, including an OAuth callback's `code`
+/// and `state`: the code is spent by the exchange, is useless without the
+/// client's verifier, and widening the text rules to mask it would move the
+/// fingerprint of every fault whose message names a code.
+pub(crate) fn redact_query(query: &str) -> String {
+    let pairs: Vec<String> = form_urlencoded::parse(query.as_bytes())
+        .map(|(name, value)| {
+            if is_secret_name(&name) {
+                return format!("{name}=[redacted]");
+            }
+            format!("{name}={value}")
+        })
+        .collect();
+    redact(&pairs.join("&"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    use super::{redact, redact_query};
+
+    #[test]
+    fn a_query_is_decoded_before_it_is_masked() {
+        assert_eq!(
+            redact_query("email=a%40b.com&token=x&code=y&password=my+secret+phrase&page=2"),
+            "email=[redacted email]&token=[redacted]&code=y&password=[redacted]&page=2",
+            "an address hidden as %40 and a password with spaces in it are both masked whole",
+        );
+        assert_eq!(redact_query("search=hello+world"), "search=hello world");
+    }
 
     #[test]
     fn an_authorization_header_loses_its_value() {

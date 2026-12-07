@@ -25,16 +25,24 @@
 //! acts for. The extension is put there by the framework alone, never read
 //! from anything a request carries. [`SignedIn`] does not admit it, so a
 //! connected client can never change the person's password.
+//!
+//! A session that resolves records its account's id on the request span, as
+//! the connected client's [`crate::oauth_server::Bearer`] does, so an error
+//! report from later in the request names who it happened to. A dispatched
+//! request needs no record of its own: it runs inside the tool call whose
+//! bearer already made one.
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum_extra::extract::CookieJar;
+use tracing::Span;
 
 use crate::auth::model::User;
 use crate::auth::session::{self, Sessions};
 use crate::db::DbPool;
 use crate::http::ApiError;
 use crate::oauth_server::ConnectedClient;
+use crate::server::ENDUSER_ID_FIELD;
 
 /// The code a `403` carries when the account must change its password first.
 ///
@@ -152,8 +160,12 @@ async fn signed_in_user(parts: &Parts) -> Result<User, ApiError> {
             );
             ApiError::internal()
         })?;
+    let user = user.ok_or_else(not_signed_in)?;
 
-    user.ok_or_else(not_signed_in)
+    // The request span names the account from here on, so a fault later in
+    // the request says who it happened to: the id, never the address.
+    Span::current().record(ENDUSER_ID_FIELD, tracing::field::display(user.id));
+    Ok(user)
 }
 
 fn not_signed_in() -> ApiError {

@@ -18,7 +18,7 @@ Layers, outermost first. The order is the design:
 |---|---|
 | Request id | A fresh UUID per request, in the log span, returned as `x-request-id` |
 | Client origin | The client's address, user agent and the location its browser reported, left on the request for the audit log |
-| Tracing | One event per completed request, inside a span naming the method, path, and id |
+| Tracing | One event per completed request, inside a span naming the method, matched route, path, masked query, id, and account |
 | Security headers | The response policy below |
 | CORS | Only when `CORS_ALLOWED_ORIGINS` names origins; otherwise absent entirely |
 | Compression | Brotli or gzip, when the client accepts one |
@@ -44,7 +44,19 @@ Every request carries a `ClientOrigin` extension (`anubis::server::origin`): the
 
 ### Request logging
 
-One `INFO` event per completed request, `WARN` for a `5xx`, carrying the status and the duration, inside a span carrying the method, the path, and the id. Filtering follows `RUST_LOG` like the rest of [telemetry](architecture.md#backend): `debug` by default in development, `info` elsewhere.
+One `INFO` event per completed request, `WARN` for a `5xx`, carrying the status and the duration, inside a span carrying what the request was. Filtering follows `RUST_LOG` like the rest of [telemetry](architecture.md#backend): `debug` by default in development, `info` elsewhere.
+
+| Span field | What it holds |
+|---|---|
+| `http.request.method` | The method |
+| `http.route` | The route the router matched, such as `/things/{thing_id}`; absent when no route matched |
+| `url.path` | The path as asked for |
+| `url.query` | The query, decoded and then masked as an [error report](reporting.md#redaction) masks text, so `email=a%40b.com` reads `email=[redacted email]` |
+| `request.id` | The request id |
+| `enduser.id` | The account's id, recorded once a session or a connected client's token resolves it; never its address. A route that resolves an account another way records it under `server::ENDUSER_ID_FIELD` |
+| `reporting.source` | The source a request's faults are filed under, recorded by [`reporting::report_as`](reporting.md#sources) |
+
+The last two are declared empty when the request arrives and recorded later, because a field a span did not declare is dropped when recorded. The span is what an [error report](reporting.md#what-a-report-says-about-its-request) copies, which is why it carries the account. A filter that turns `INFO` off for `anubis::server` turns the span off with it, and with it every fact a report would take from the request.
 
 ### Compression
 
