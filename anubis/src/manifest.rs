@@ -538,7 +538,13 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
         path: "/developers/teams/{team_id}/platform-applications/{application_id}/rotate-token",
         area: "developers",
     },
-    // Outgoing webhook subscriptions and their delivery log.
+    // Outgoing webhooks: the events a team may subscribe to, its
+    // subscriptions, a test delivery, and the delivery log.
+    RouteEntry {
+        method: "GET",
+        path: "/developers/teams/{team_id}/webhook-events",
+        area: "developers",
+    },
     RouteEntry {
         method: "GET",
         path: "/developers/teams/{team_id}/webhook-endpoints",
@@ -557,6 +563,11 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "DELETE",
         path: "/developers/teams/{team_id}/webhook-endpoints/{endpoint_id}",
+        area: "developers",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/developers/teams/{team_id}/webhook-endpoints/{endpoint_id}/test",
         area: "developers",
     },
     RouteEntry {

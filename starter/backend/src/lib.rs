@@ -129,6 +129,22 @@ pub fn mcp_tools() -> anubis::mcp::Registry {
     tools
 }
 
+/// The application's outgoing webhook declarations.
+///
+/// Every scaffolded model already publishes `<model>.created`, `.updated`, and
+/// `.destroyed`. An event of the application's own (an order shipped, a
+/// server started) is declared here before anything emits it, with the label
+/// a settings screen shows and, optionally, a renderer for Discord and Slack
+/// endpoints; a product that sells webhooks adds an `EndpointGate` that may
+/// refuse a new endpoint with a `402`. `main.rs` hands the same options to the
+/// Developers routes and to the worker's deliverer. None are declared yet; see
+/// `docs/webhooks.md`.
+#[must_use]
+pub fn webhook_options() -> anubis::webhooks::Options {
+    let events = anubis::webhooks::Events::new();
+    anubis::webhooks::Options::new().events(events)
+}
+
 /// The application's own background jobs, registered on the worker.
 ///
 /// `main.rs` builds the worker with the framework's jobs and hands it here, so
