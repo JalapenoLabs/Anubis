@@ -135,6 +135,8 @@ const Settings = errorReporter.lazyWithReload(() => import('./pages/Settings'))
 </ErrorReportingBoundary>
 ```
 
+An application with ky hooks of its own, such as the legal gate's `legalAcceptanceHook()` (see [legal.md](legal.md)), spreads each of the reporter's lists and adds to it, as the starter's `api/index.ts` does: a list given beside `...errorReporter.hooks` replaces the reporter's, and its `5xx` reports with it.
+
 | Captured | By |
 |---|---|
 | An error nothing caught | `install()`, on `window`'s `error` event |
