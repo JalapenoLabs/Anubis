@@ -62,6 +62,14 @@ Replacing the key without keeping the old one is a one-way door: every value sea
 | Unit and component tests | Vitest, with Testing Library over happy-dom. See [testing.md](testing.md#frontend-tests) |
 | E2E tests | Playwright |
 
+### The application shell
+
+`frontend/src/components/AppShell.tsx` is the signed-in frame: a HeroUI `Navbar`, the breadcrumb trail, the page, and the site footer that every layout carries ([legal.md](legal.md)). It follows HeroUI's collapse pattern. The bar keeps what a phone still needs at a tap, namely the brand, the team switcher, the notification bell, and the account menu; only the page links collapse, into a `NavbarMenu` a `NavbarMenuToggle` opens below `lg`. The menu mounts directly after the bar rather than at the end of the document, so its links follow the bar in tab and reading order, and Escape closes it. The bar, the page column, and the footer narrow together, so the brand, the page heading, and the footer's text share one left edge at every width. The team switcher and the account menu are capped at the screen's width less a gutter, and an entry too long for that (an organization name, the signed-in address) is cut short rather than widening the page.
+
+**Both navigations render from one list.** The shell builds a `navLinks` array of `{ to, label }` and maps it twice, once into `NavbarItem`s the bar shows from `lg` up and once into `NavbarMenuItem`s the menu shows. The `// 🐺 anubis:nav` anchor closes that array, so `anubis scaffold model` adds a screen by inserting a single entry and both surfaces pick it up. An application adding a link by hand writes it in the same array, never in the JSX. A link needing the selected team is pushed after the anchor, because a scaffolded model never needs one and the team-scoped screens come last. A shell that still writes its links as JSX, with the anchor as a JSX comment between them, is refused by `anubis scaffold model` with the move spelled out, because the entry it writes is an object literal.
+
+The breadcrumb trail keeps each separator with the crumb it introduces and cuts a name wider than the screen short; the page heading below it carries the full name.
+
 Route guards preserve where the user was headed. When the auth guard turns a signed-out visitor away, it sends them to `/sign-in?next=<path>`, and the guest guard returns them to that path the moment a session exists. The destination rides in the query string because the flow that needs it most, an invitation link opened from an email, is a cold page load that router state would not survive. Every destination passes through `sanitizeDestination` in the app's `urls.ts`, which accepts root-relative paths only, so the parameter cannot become an open redirect.
 
 ## Packaging

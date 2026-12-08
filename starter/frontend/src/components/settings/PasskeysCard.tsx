@@ -104,7 +104,11 @@ export function PasskeysCard() {
       <p className='compact opacity-70'>{
           t('settings.security.passkeys.subtitle')
         }</p>
-      <div className='relaxed'>
+      {/* `removeWrapper` drops HeroUI's own scroll container along with its
+          card chrome, so the table needs one of its own: without it a narrow
+          viewport clips the last columns against the card's edge, and the row
+          actions in them cannot be reached at all. */}
+      <div className='relaxed overflow-x-auto'>
         <Table
           removeWrapper
           aria-label={t('settings.security.passkeys.title')}
@@ -164,7 +168,11 @@ export function PasskeysCard() {
       </div>
       { isSupported
         ? <form onSubmit={onAdd}>
-            <div className='level items-start'>
+            {/* The name field owns the width it can get, so the button goes
+                under it rather than beside it once there is no room. A wrapping
+                level would put it under the field at every width, because the
+                field asks for the whole row. */}
+            <div className='flex flex-col gap-4 sm:flex-row sm:items-start'>
               <TextField
                 control={form.control}
                 name='name'
@@ -175,7 +183,7 @@ export function PasskeysCard() {
               <Button
                 type='submit'
                 color='primary'
-                className='mt-1 shrink-0'
+                className='self-center sm:mt-1 sm:shrink-0'
                 isDisabled={!form.formState.isValid || form.formState.isSubmitting}
                 isLoading={form.formState.isSubmitting}
               >

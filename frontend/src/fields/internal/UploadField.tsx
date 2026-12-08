@@ -143,7 +143,10 @@ export function UploadField<Values extends FieldValues>(props: Props<Values>) {
     error={uploadError ?? errorMessage}
     className={props.className}
   >
-    <div className='flex items-center gap-3'>
+    {/* A stored file's name is arbitrary and its buttons are not, so the row
+        wraps: on a narrow field the preview, the name, and the two buttons
+        stack instead of pushing the form sideways. */}
+    <div className='flex flex-wrap items-center gap-3'>
       { stored && props.withPreview
         ? <img
             src={stored.url}
@@ -157,7 +160,7 @@ export function UploadField<Values extends FieldValues>(props: Props<Values>) {
             href={stored.url}
             target='_blank'
             rel='noreferrer'
-            className='text-small text-primary underline'
+            className='min-w-0 text-small break-all text-primary underline'
           >{
             stored.name ?? stored.url
           }</a>

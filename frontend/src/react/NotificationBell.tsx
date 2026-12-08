@@ -126,7 +126,9 @@ export function NotificationBell(props: Props) {
         </Badge>
       </Button>
     </PopoverTrigger>
-    <PopoverContent className='w-80 p-0'>
+    {/* 20rem where the screen allows it, and the screen minus a gutter where
+        it does not, so the panel never reaches past the edge it hangs from. */}
+    <PopoverContent className='w-[min(20rem,calc(100vw-2rem))] p-0'>
       <div className='flex w-full items-center justify-between gap-4 px-4 py-3'>
         <span className='font-semibold'>{labels.heading}</span>
         <Button
@@ -168,7 +170,7 @@ export function NotificationBell(props: Props) {
                         className='h-2 w-2 shrink-0 rounded-full bg-danger'
                       />
                   }
-                  <span className='font-medium'>{notification.title}</span>
+                  <span className='min-w-0 font-medium break-words'>{notification.title}</span>
                 </span>
                 { notification.body
                   ? <span className='text-small opacity-70'>{notification.body}</span>

@@ -65,64 +65,70 @@ export function SessionsCard() {
       <p className='compact opacity-70'>{
           t('settings.security.sessions.subtitle')
         }</p>
-      <Table
-        removeWrapper
-        aria-label={t('settings.security.sessions.title')}
-      >
-        <TableHeader>
-          <TableColumn>{
-              t('settings.security.sessions.signedIn')
-            }</TableColumn>
-          <TableColumn>{
-              t('settings.security.sessions.expires')
-            }</TableColumn>
-          <TableColumn>{
-              t('common.actions')
-            }</TableColumn>
-        </TableHeader>
-        <TableBody
-          items={sessions.data ?? []}
-          isLoading={sessions.isLoading}
-          emptyContent={t('common.loading')}
+      {/* `removeWrapper` drops HeroUI's own scroll container along with its
+          card chrome, so the table needs one of its own: without it a narrow
+          viewport clips the last columns against the card's edge, and the row
+          actions in them cannot be reached at all. */}
+      <div className='overflow-x-auto'>
+        <Table
+          removeWrapper
+          aria-label={t('settings.security.sessions.title')}
         >
-          {
-            (session: AuthSession) => (
-              <TableRow key={session.id}>
-                <TableCell>
-                  <div className='level-left'>
-                    <span>{
-                        new Date(session.createdAt).toLocaleString()
-                      }</span>
-                    { session.isCurrent
-                      ? <Chip size='sm' variant='flat' color='success'>{
-                          t('settings.security.sessions.current')
-                        }</Chip>
-                      : null
-                    }
-                  </div>
-                </TableCell>
-                <TableCell>{
-                    new Date(session.expiresAt).toLocaleDateString()
-                  }</TableCell>
-                <TableCell>
-                  <Button
-                    size='sm'
-                    variant='light'
-                    color='danger'
-                    isDisabled={Boolean(revokingId)}
-                    isLoading={revokingId === session.id}
-                    onPress={() => onRevoke(session)}
-                  >
-                    <span>{
-                        t('settings.security.sessions.revoke')
-                      }</span>
-                  </Button>
-                </TableCell>
-              </TableRow>
-            )
-          }
-        </TableBody>
-      </Table>
+          <TableHeader>
+            <TableColumn>{
+                t('settings.security.sessions.signedIn')
+              }</TableColumn>
+            <TableColumn>{
+                t('settings.security.sessions.expires')
+              }</TableColumn>
+            <TableColumn>{
+                t('common.actions')
+              }</TableColumn>
+          </TableHeader>
+          <TableBody
+            items={sessions.data ?? []}
+            isLoading={sessions.isLoading}
+            emptyContent={t('common.loading')}
+          >
+            {
+              (session: AuthSession) => (
+                <TableRow key={session.id}>
+                  <TableCell>
+                    <div className='level-left'>
+                      <span>{
+                          new Date(session.createdAt).toLocaleString()
+                        }</span>
+                      { session.isCurrent
+                        ? <Chip size='sm' variant='flat' color='success'>{
+                            t('settings.security.sessions.current')
+                          }</Chip>
+                        : null
+                      }
+                    </div>
+                  </TableCell>
+                  <TableCell>{
+                      new Date(session.expiresAt).toLocaleDateString()
+                    }</TableCell>
+                  <TableCell>
+                    <Button
+                      size='sm'
+                      variant='light'
+                      color='danger'
+                      isDisabled={Boolean(revokingId)}
+                      isLoading={revokingId === session.id}
+                      onPress={() => onRevoke(session)}
+                    >
+                      <span>{
+                          t('settings.security.sessions.revoke')
+                        }</span>
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              )
+            }
+          </TableBody>
+        </Table>
+      </div>
       { errorMessage
         ? <p className='mt-2 text-danger'>{
             errorMessage

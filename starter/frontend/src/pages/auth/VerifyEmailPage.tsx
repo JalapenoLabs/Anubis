@@ -86,9 +86,9 @@ export function VerifyEmailPage() {
     subtitle=''
   >
     { state === 'verifying'
-      ? <div className='level'>
+      ? <div className='level-left'>
           <Spinner size='sm' />
-          <p className='w-full'>{
+          <p>{
               t('auth.verifyEmail.verifying')
             }</p>
         </div>

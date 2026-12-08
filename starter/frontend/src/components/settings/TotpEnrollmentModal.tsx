@@ -144,7 +144,7 @@ export function TotpEnrollmentModal(props: Props) {
               <p className='relaxed opacity-80'>{
                   t('settings.security.twoFactor.recoveryBody')
                 }</p>
-              <div className='relaxed grid grid-cols-2 gap-2'>
+              <div className='relaxed grid grid-cols-1 gap-2 sm:grid-cols-2'>
                 {
                   recoveryCodes.map((code) => (
                     <Code key={code} className='text-center'>{
@@ -188,7 +188,7 @@ export function TotpEnrollmentModal(props: Props) {
                 <img
                   src={`${api.totpQrUrl()}?enrollment=${startedAt}`}
                   alt={t('settings.security.twoFactor.qrAlt')}
-                  className='h-56 w-56 rounded bg-white p-2'
+                  className='h-auto w-56 max-w-full rounded bg-white p-2'
                 />
               </div>
               <div className='relaxed'>

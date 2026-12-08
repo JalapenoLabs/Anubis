@@ -163,39 +163,45 @@ export function OrganizationRosterCard(props: Props) {
       <p className='compact opacity-70'>{
           t('organization.settings.rosterSubtitle')
         }</p>
-      <Table
-        removeWrapper
-        aria-label={t('organization.settings.rosterTitle')}
-      >
-        <TableHeader columns={columns}>
-          {
-            (column) => (
-              <TableColumn key={column.key}>{
-                  column.label
-                }</TableColumn>
-            )
-          }
-        </TableHeader>
-        <TableBody
-          items={props.members}
-          isLoading={props.isLoading}
-          emptyContent={props.isLoading ? t('common.loading') : t('team.members.empty')}
+      {/* `removeWrapper` drops HeroUI's own scroll container along with its
+          card chrome, so the table needs one of its own: without it a narrow
+          viewport clips the last columns against the card's edge, and the row
+          actions in them cannot be reached at all. */}
+      <div className='overflow-x-auto'>
+        <Table
+          removeWrapper
+          aria-label={t('organization.settings.rosterTitle')}
         >
-          {
-            (member: OrganizationRosterMember) => (
-              <TableRow key={member.membershipId ?? member.invitationId ?? member.email}>
-                {
-                  (columnKey) => (
-                    <TableCell>{
-                        renderCell(member, String(columnKey))
-                      }</TableCell>
-                  )
-                }
-              </TableRow>
-            )
-          }
-        </TableBody>
-      </Table>
+          <TableHeader columns={columns}>
+            {
+              (column) => (
+                <TableColumn key={column.key}>{
+                    column.label
+                  }</TableColumn>
+              )
+            }
+          </TableHeader>
+          <TableBody
+            items={props.members}
+            isLoading={props.isLoading}
+            emptyContent={props.isLoading ? t('common.loading') : t('team.members.empty')}
+          >
+            {
+              (member: OrganizationRosterMember) => (
+                <TableRow key={member.membershipId ?? member.invitationId ?? member.email}>
+                  {
+                    (columnKey) => (
+                      <TableCell>{
+                          renderCell(member, String(columnKey))
+                        }</TableCell>
+                    )
+                  }
+                </TableRow>
+              )
+            }
+          </TableBody>
+        </Table>
+      </div>
       <EditMemberRolesModal
         key={editing?.membershipId ?? 'nobody'}
         email={editing ? editing.email : null}

@@ -20,7 +20,7 @@ export function AuthLayout(props: Props) {
   const { t } = useTranslation()
 
   return <div className='flex min-h-screen flex-col'>
-    <main className='flex flex-1 items-center justify-center p-6'>
+    <main className='flex flex-1 items-center justify-center p-4 sm:p-6'>
       <div className='w-full max-w-md'>
       <div className='relaxed text-center'>
         <h1 className='title'>{
