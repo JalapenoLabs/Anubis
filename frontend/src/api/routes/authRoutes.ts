@@ -54,6 +54,11 @@ export function createAuthRoutes(client: KyInstance) {
           password: registration.password,
           time_zone: registration.timeZone ?? new Intl.DateTimeFormat().resolvedOptions().timeZone,
           locale: registration.locale,
+          legal_acceptances: (registration.legalAcceptances ?? []).map((acceptance) => ({
+            document: acceptance.document,
+            version: acceptance.version,
+            accepted_at: acceptance.acceptedAt,
+          })),
         },
       })
       .json<WireUserEnvelope>()

@@ -472,3 +472,66 @@ async fn a_rolled_back_write_records_nothing() {
         json!({ "old": "before", "new": "after" })
     );
 }
+
+/// The log orders acts by when they were recorded, not by when their
+/// transactions began.
+///
+/// A request that queues behind a lock has already begun its transaction, so
+/// the act it waits for can begin after it and still commit first. Stamped
+/// with the moment each transaction began, the queued request's acts would
+/// sort before the act they waited for, and the log's newest entry would not
+/// describe the state it left. The concurrency suite's
+/// `racing_grant_changes_land_whole_and_record_each_change_once` meets that
+/// only when the scheduler happens to start two racers in one order and lock
+/// them in the other; this test orders them deliberately.
+#[tokio::test]
+async fn acts_are_ordered_by_when_they_were_recorded() {
+    let Some(database) = TestDatabase::create("audit_flow::order").await else {
+        return;
+    };
+    let pool = database.pool().await;
+    let subject = Uuid::new_v4();
+    let event = |label| {
+        Event::new(audit::TEAM_ACCESS_CHANGED, "Team")
+            .subject(subject)
+            .label(label)
+    };
+
+    let mut queued = pool.get().await.expect("a connection");
+    let mut ahead = pool.get().await.expect("a second connection");
+    diesel_async::AsyncConnection::transaction::<(), diesel::result::Error, _>(
+        &mut queued,
+        async |transaction| {
+            // The queued request begins and reads before it acts.
+            audit_events::table
+                .count()
+                .get_result::<i64>(transaction)
+                .await?;
+            // The act it waits for is recorded and commits meanwhile.
+            audit::record(&mut ahead, &Context::system(), &event("waited for")).await?;
+            // Then it acts, twice in one transaction.
+            audit::record(transaction, &Context::system(), &event("first")).await?;
+            audit::record(transaction, &Context::system(), &event("second")).await?;
+            Ok(())
+        },
+    )
+    .await
+    .expect("every act must commit");
+
+    let recorded: Vec<Option<String>> = audit_events::table
+        .filter(audit_events::subject_id.eq(subject))
+        .order(audit_events::created_at.asc())
+        .select(audit_events::subject_label)
+        .load(&mut queued)
+        .await
+        .expect("the log must read");
+    assert_eq!(
+        recorded,
+        [
+            Some("waited for".to_owned()),
+            Some("first".to_owned()),
+            Some("second".to_owned()),
+        ],
+        "each act sorts by when it was written, however early its transaction began",
+    );
+}

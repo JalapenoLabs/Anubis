@@ -217,6 +217,8 @@ where
                 Span::current().record(ENDUSER_ID_FIELD, tracing::field::display(bearer.user.id));
                 crate::auth::refuse_temporary_password(&bearer.user)
                     .map_err(IntoResponse::into_response)?;
+                crate::legal::refuse_pending_documents(&parts.extensions, &bearer.user)
+                    .map_err(IntoResponse::into_response)?;
                 Ok(bearer)
             }
             Ok(None) => Err(Challenge::unauthorized(&server, true).into_response()),

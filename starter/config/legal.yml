@@ -1,0 +1,81 @@
+# The legal documents this application publishes.
+#
+# One file names every document: where it is read, the short addresses that
+# redirect there, the line the /legal directory shows, the version in force,
+# and whether people must accept it. The backend embeds it at compile time and
+# validates it at boot, the same way it treats config/billing.yml, and
+# `anubis legal generate-ts` compiles it for the frontend.
+#
+# Rules the validator enforces:
+#
+#   - Keys and cookie categories are lowercase letters, digits, and
+#     underscores: they are stored on acceptance rows and read by the frontend.
+#   - Slugs and aliases are lowercase words joined by hyphens, and each address
+#     belongs to one document. A document is read at /legal/<slug>; its slug
+#     and aliases also redirect there from the site root, and its aliases do
+#     from under /legal, so /tos lands on /legal/terms-and-conditions.
+#   - A version is the instant the text was published, as an RFC 3339
+#     timestamp. It is what an acceptance records.
+#
+# Publishing a new text is two edits: the page that renders it, and its
+# `version` here. A new version of a document with `requires_acceptance` asks
+# every signed-in person to accept it before they continue. A new version of
+# the cookie policy shows the cookie banner again.
+#
+# Keep the product's name out of this file. Write "our services".
+#
+# The pages in frontend/src/pages/legal/documents/ hold placeholders. Replace
+# each with your own document, reviewed by a lawyer, before you serve anyone.
+# See docs/legal.md in the framework repository.
+
+documents:
+  - key: terms_and_conditions
+    title: Terms and Conditions
+    slug: terms-and-conditions
+    aliases:
+      - tos
+      - terms
+      - terms-of-service
+      - terms-of-services
+      - terms-and-service
+      - terms-of-use
+      - terms-and-condition
+      - terms-conditions
+      - user-agreement
+    summary: The agreement that governs your access to and use of our services.
+    version: 2026-12-07T00:00:00Z
+    requires_acceptance: true
+
+  - key: privacy_notice
+    title: Privacy Notice
+    slug: privacy-notice
+    aliases:
+      - privacy
+      - privacy-policy
+      - privacy-policies
+      - privacy-notices
+      - privacy-statement
+    summary: How and why we collect, use, and share your personal information.
+    version: 2026-12-07T00:00:00Z
+    requires_acceptance: true
+
+  - key: cookie_policy
+    title: Cookie Policy
+    slug: cookie-policy
+    aliases:
+      - cookies
+      - cookie
+      - cookie-policies
+      - cookies-policy
+      - cookie-notice
+    summary: How we use cookies and similar technologies, and how you can control them.
+    version: 2026-12-07T00:00:00Z
+
+# The consent categories the cookie banner asks about. Strictly necessary
+# cookies (the session, this choice itself) need no consent and are never
+# listed. Name only the categories this application really uses, and load each
+# category's scripts only once `useCookieConsent().allows(category)` is true.
+cookies:
+  policy: cookie_policy
+  categories:
+    - analytics

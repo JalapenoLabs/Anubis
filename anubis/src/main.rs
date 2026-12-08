@@ -2,8 +2,8 @@
 //!
 //! The CLI is the front door to the framework: stamping new applications,
 //! scaffolding models and fields, ejecting a framework component into an
-//! application that wants to own it, and compiling `roles.yml` and
-//! `billing.yml` for the frontend. The repository's `docs/scaffolding.md`
+//! application that wants to own it, and compiling `roles.yml`,
+//! `billing.yml`, and `legal.yml` for the frontend. The repository's `docs/scaffolding.md`
 //! states what each command produces.
 
 use std::path::PathBuf;
@@ -71,6 +71,11 @@ enum Command {
     Billing {
         #[command(subcommand)]
         command: BillingCommand,
+    },
+    /// Compile the application's legal.yml for the frontend.
+    Legal {
+        #[command(subcommand)]
+        command: LegalCommand,
     },
     /// Export the framework's OpenAPI 3.1 document as JSON.
     Openapi {
@@ -209,6 +214,23 @@ enum BillingCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum LegalCommand {
+    /// Generate the TypeScript legal catalog from legal.yml.
+    ///
+    /// The legal pages, the footer, the cookie banner, and the sign-up switch
+    /// read the documents from this file rather than from an endpoint, because
+    /// the catalog was compiled into the same build.
+    GenerateTs {
+        /// Path to the legal file.
+        #[arg(long, default_value = "config/legal.yml")]
+        file: PathBuf,
+        /// Path the generated module is written to.
+        #[arg(long, default_value = "frontend/src/legal.generated.ts")]
+        out: PathBuf,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -276,6 +298,9 @@ fn main() -> ExitCode {
         Command::Billing {
             command: BillingCommand::GenerateTs { file, out },
         } => run_billing_generate_ts(&file, &out),
+        Command::Legal {
+            command: LegalCommand::GenerateTs { file, out },
+        } => run_legal_generate_ts(&file, &out),
         Command::Openapi { out } => run_openapi(out.as_deref()),
         Command::Client {
             command: ClientCommand::GenerateTs { from, out },
@@ -367,6 +392,32 @@ fn run_billing_generate_ts(file: &PathBuf, out: &std::path::Path) -> ExitCode {
     };
 
     if let Err(error) = std::fs::write(out, plans.to_typescript()) {
+        eprintln!("error: failed to write {}: {error}", out.display());
+        return ExitCode::FAILURE;
+    }
+    println!("wrote {}", out.display());
+    ExitCode::SUCCESS
+}
+
+/// Renders the legal catalog the frontend's pages, banner, and footer read.
+fn run_legal_generate_ts(file: &PathBuf, out: &std::path::Path) -> ExitCode {
+    let yaml = match std::fs::read_to_string(file) {
+        Ok(yaml) => yaml,
+        Err(error) => {
+            eprintln!("error: failed to read {}: {error}", file.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let documents = match anubis::legal::DocumentSet::from_yaml(&yaml) {
+        Ok(documents) => documents,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(error) = std::fs::write(out, documents.to_typescript()) {
         eprintln!("error: failed to write {}: {error}", out.display());
         return ExitCode::FAILURE;
     }

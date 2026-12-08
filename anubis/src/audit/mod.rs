@@ -168,6 +168,14 @@ pub const AVATAR_REFUSED: &str = "avatar.refused";
 /// fact the new session was created with that a reader needs, so it is written
 /// as the field that moved from nothing to that value.
 pub const SESSION_CREATED: &str = "session.created";
+/// An account accepted a version of a legal document.
+///
+/// Recorded once per document, with the registration that created the account
+/// or from the acceptance modal. The label is the document's title, and the
+/// change set carries one field, `version`, from the version accepted before
+/// (null for the first) to the one accepted now. The evidence itself is the
+/// `legal_acceptances` row written beside it; see `docs/legal.md`.
+pub const LEGAL_DOCUMENT_ACCEPTED: &str = "legal_document.accepted";
 /// A person approved a client on the consent screen, creating a grant.
 ///
 /// Recorded alike for a client that was redirected to the screen and for a
@@ -323,10 +331,10 @@ pub async fn record(
 mod tests {
     use super::{
         ACCOUNT_DELETED, AVATAR_REFUSED, AVATAR_REMOVED, AVATAR_UPLOADED, INVITATION_RESENT,
-        MEMBER_ROLE_CHANGED, OAUTH_CODE_REUSED, OAUTH_GRANTED, OAUTH_REFRESH_REUSED, OAUTH_REVOKED,
-        ORGANIZATION_RENAMED, PASSWORD_CHANGED, PASSWORD_TEMPORARY_SET, SESSION_CREATED,
-        SUBSCRIPTION_CANCELED, SUBSCRIPTION_ITEMS_CHANGED, TEAM_RENAMED,
-        WALLET_AUTO_RECHARGE_CHANGED, WALLET_AUTO_RECHARGE_FAILED, WALLET_RECHARGED,
+        LEGAL_DOCUMENT_ACCEPTED, MEMBER_ROLE_CHANGED, OAUTH_CODE_REUSED, OAUTH_GRANTED,
+        OAUTH_REFRESH_REUSED, OAUTH_REVOKED, ORGANIZATION_RENAMED, PASSWORD_CHANGED,
+        PASSWORD_TEMPORARY_SET, SESSION_CREATED, SUBSCRIPTION_CANCELED, SUBSCRIPTION_ITEMS_CHANGED,
+        TEAM_RENAMED, WALLET_AUTO_RECHARGE_CHANGED, WALLET_AUTO_RECHARGE_FAILED, WALLET_RECHARGED,
         WALLET_REFUND_REVERSED, WALLET_REFUNDED, WALLET_TOPPED_UP,
     };
 
@@ -341,6 +349,7 @@ mod tests {
             PASSWORD_CHANGED,
             ACCOUNT_DELETED,
             SESSION_CREATED,
+            LEGAL_DOCUMENT_ACCEPTED,
             INVITATION_RESENT,
             PASSWORD_TEMPORARY_SET,
             OAUTH_GRANTED,
