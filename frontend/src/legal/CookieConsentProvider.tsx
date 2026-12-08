@@ -81,14 +81,11 @@ const DEFAULT_GPC_CATEGORIES: readonly string[] = [ 'marketing' ]
  * script from running.
  */
 export function CookieConsentProvider(props: Props) {
-  const api = useAnubisApi()
-  const { user } = useCurrentUser()
   const storageKey = props.storageKey ?? DEFAULT_COOKIE_CONSENT_KEY
   const gpcCategories = props.globalPrivacyControlCategories ?? DEFAULT_GPC_CATEGORIES
 
   const [ stored, setStored ] = useState<StoredCookieConsent | null>(() => readCookieConsent(storageKey))
   const [ isPreferencesOpen, setIsPreferencesOpen ] = useState(false)
-  const isRecording = useRef(false)
 
   const isEnabled = props.policyVersion !== null
   const consent = props.policyVersion && isCurrentDecision(stored, props.policyVersion)
@@ -139,29 +136,10 @@ export function CookieConsentProvider(props: Props) {
     decide('custom', categories)
   }, [ decide ])
 
-  // Ties the decision to the account once there is one; see the docs above.
-  useEffect(() => {
-    if (!user || !consent || consent.recordedAt || isRecording.current) {
-      return
-    }
-    isRecording.current = true
-    api.recordCookieConsent(consent)
-      .then((recorded) => {
-        const next = {
-          ...consent,
-          recordedAt: recorded.createdAt,
-        }
-        writeCookieConsent(storageKey, next)
-        setStored(next)
-      })
-      .catch((error: unknown) => {
-        // Left unrecorded, so the next page load tries again.
-        console.warn('Recording the cookie decision against the account failed', error)
-      })
-      .finally(() => {
-        isRecording.current = false
-      })
-  }, [ api, consent, storageKey, user ])
+  const onRecorded = useCallback((recorded: StoredCookieConsent) => {
+    writeCookieConsent(storageKey, recorded)
+    setStored(recorded)
+  }, [ storageKey ])
 
   const value = useMemo<CookieConsentContextValue>(() => ({
     isEnabled,
@@ -177,9 +155,48 @@ export function CookieConsentProvider(props: Props) {
     closePreferences: () => setIsPreferencesOpen(false),
   }), [ acceptAll, consent, isEnabled, isPreferencesOpen, props.categories, rejectAll, save ])
 
-  return <CookieConsentContext.Provider value={value}>{
-    props.children
-  }</CookieConsentContext.Provider>
+  return <CookieConsentContext.Provider value={value}>
+    {/* Only a decision the server has not recorded needs to know who is signed in */}
+    { consent && !consent.recordedAt
+      ? <ConsentRecorder consent={consent} onRecorded={onRecorded} />
+      : null
+    }
+    { props.children }
+  </CookieConsentContext.Provider>
+}
+
+type ConsentRecorderProps = {
+  consent: StoredCookieConsent
+  onRecorded: (recorded: StoredCookieConsent) => void
+}
+
+/** Sends an unrecorded decision to the server once someone is signed in; see the provider's docs. */
+function ConsentRecorder(props: ConsentRecorderProps) {
+  const api = useAnubisApi()
+  const { user } = useCurrentUser()
+  const isRecording = useRef(false)
+  const { consent, onRecorded } = props
+
+  useEffect(() => {
+    if (!user || isRecording.current) {
+      return
+    }
+    isRecording.current = true
+    api.recordCookieConsent(consent)
+      .then((recorded) => onRecorded({
+        ...consent,
+        recordedAt: recorded.createdAt,
+      }))
+      .catch((error: unknown) => {
+        // Left unrecorded, so the next page load tries again.
+        console.warn('Recording the cookie decision against the account failed', error)
+      })
+      .finally(() => {
+        isRecording.current = false
+      })
+  }, [ api, consent, onRecorded, user ])
+
+  return null
 }
 
 /**

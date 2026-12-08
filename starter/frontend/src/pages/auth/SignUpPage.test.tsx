@@ -4,8 +4,8 @@
 import { SignUpPage } from './SignUpPage'
 
 // Utility
-import { describe, expect, it, vi } from 'vitest'
-import { screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
 // Misc
@@ -44,6 +44,10 @@ async function fillCredentials() {
 }
 
 describe('SignUpPage', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
   it('should keep sign-up closed until the person agrees to the legal documents', async () => {
     stubRegistration()
     renderWithProviders(<SignUpPage />, '/sign-up')
@@ -85,12 +89,17 @@ describe('SignUpPage', () => {
 
   it('should open a document from the switch without agreeing to it', async () => {
     stubRegistration()
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
     renderWithProviders(<SignUpPage />, '/sign-up')
 
-    const terms = screen.getByRole('link', { name: 'Terms and Conditions' })
+    // Scoped to the switch: the site footer links the same document.
+    const agreement = screen.getByRole('switch').closest('label')
+    expect(agreement).not.toBeNull()
+    const terms = within(agreement as HTMLElement).getByRole('link', { name: 'Terms and Conditions' })
     expect(terms.getAttribute('href')).toBe('/legal/terms-and-conditions')
     await userEvent.click(terms)
 
     expect((screen.getByRole('switch') as HTMLInputElement).checked).toBe(false)
+    expect(open).toHaveBeenCalledWith('/legal/terms-and-conditions', '_blank', 'noopener,noreferrer')
   })
 })
