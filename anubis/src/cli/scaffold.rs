@@ -529,9 +529,9 @@ fn update_anchors(
         return Err(format!(
             "{}: the navigation still lists its links as JSX around `{}`, and a scaffold now \
              adds one entry to a `navLinks` array the shell renders into both the bar and the \
-             collapsed mobile menu. Move the links into that array, close it with `// {}`, and \
-             render it as the starter's AppShell.tsx does (docs/architecture.md, \
-             \"The application shell\"); then run this again.",
+             collapsed mobile menu. Move the links into that array, closed by `// {}`, then run \
+             this again. The steps: https://github.com/JalapenoLabs/Anubis/blob/main/docs/\
+             scaffolding.md#a-shell-that-writes-its-links-as-jsx",
             display(&relative),
             anchor::JSX_NAV,
             anchor::NAV,

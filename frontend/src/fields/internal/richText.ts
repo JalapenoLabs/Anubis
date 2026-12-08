@@ -26,7 +26,8 @@ export const RICH_TEXT_PROSE = [
   '[&_code]:font-mono [&_code]:text-small',
   '[&_a]:text-primary [&_a]:underline',
   '[&_hr]:my-4 [&_hr]:border-default-200',
-  // A pasted image and a pasted table both arrive at their natural width,
+  // The editor writes neither, but stored markup can arrive another way (the
+  // API takes any), and an image or a table renders at its natural width,
   // which on a phone is wider than the screen. The image scales down; the
   // table keeps its columns and scrolls inside its own box.
   '[&_img]:h-auto [&_img]:max-w-full',

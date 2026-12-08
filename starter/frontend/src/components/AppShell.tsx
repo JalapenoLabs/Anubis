@@ -2,7 +2,7 @@
 
 import type { Breadcrumb } from './Breadcrumbs'
 import type { User } from '@jalapenolabs/anubis'
-import type { ReactNode } from 'react'
+import type { KeyboardEvent, ReactNode } from 'react'
 
 // Core
 import { useState } from 'react'
@@ -99,6 +99,7 @@ export function AppShell(props: Props) {
   const { memberships, current, selectTeam } = useTeamContext()
   const [ isCreatingOrganization, setIsCreatingOrganization ] = useState(false)
   const [ isMenuOpen, setIsMenuOpen ] = useState(false)
+  const [ menuContainer, setMenuContainer ] = useState<HTMLDivElement | null>(null)
 
   // Operators reach the deployment's own settings from the account menu; the
   // server still asks on every route.
@@ -178,6 +179,16 @@ export function AppShell(props: Props) {
     selectTeam(action)
   }
 
+  // The collapsed menu is the bar's own panel, so Escape closes it from
+  // anywhere in the bar or the menu. The shell's dropdowns close themselves on
+  // Escape and stop it there, so this never closes the menu behind one.
+  function onNavbarKeyDown(event: KeyboardEvent) {
+    if (event.key !== 'Escape' || !isMenuOpen) {
+      return
+    }
+    setIsMenuOpen(false)
+  }
+
   async function onSignOut() {
     try {
       await api.logout()
@@ -200,6 +211,7 @@ export function AppShell(props: Props) {
       classNames={{ wrapper: 'px-4 sm:px-6' }}
       isMenuOpen={isMenuOpen}
       onMenuOpenChange={setIsMenuOpen}
+      onKeyDown={onNavbarKeyDown}
     >
       {/* The bar keeps what a phone still needs at a tap: the brand, the team
           the session is scoped to, notifications, and the account menu. Only
@@ -218,8 +230,8 @@ export function AppShell(props: Props) {
           }</Link>
         <Dropdown placement='bottom-start' classNames={{ content: MENU_WIDTH }}>
           <DropdownTrigger>
-            <Button size='sm' variant='flat' className='max-w-36'>
-              <span className='truncate'>{
+            <Button size='sm' variant='flat' className='max-w-36 sm:max-w-60'>
+              <span className='truncate' title={current?.team.name}>{
                   current
                     ? current.team.name
                     : t('team.switcher.noTeams')
@@ -354,7 +366,7 @@ export function AppShell(props: Props) {
           </Dropdown>
         </NavbarItem>
       </NavbarContent>
-      <NavbarMenu>
+      <NavbarMenu portalContainer={menuContainer ?? undefined}>
         {
           navLinks.map((link) => (
             <NavbarMenuItem key={link.to}>
@@ -370,6 +382,14 @@ export function AppShell(props: Props) {
         }
       </NavbarMenu>
     </Navbar>
+    {/* Where the collapsed menu mounts. HeroUI portals it to the end of the
+        document by default, which puts every control of the page it covers
+        ahead of its links in tab and reading order. Here the links follow the
+        bar directly. The menu is fixed to the viewport, so where it sits in
+        the document changes the order and nothing about the layout; inside the
+        navbar would not work, because the bar's backdrop blur makes it the
+        box a fixed child is placed against. */}
+    <div ref={setMenuContainer} />
     <main className='container mx-auto max-w-5xl p-4 sm:p-6'>
       { props.breadcrumbs?.length
         ? <div className='relaxed'>

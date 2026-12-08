@@ -67,7 +67,16 @@ The vocabulary comes in two halves. **Model anchors** sit in files the whole app
 | `// 🐺 anubis:child-imports` | every show page | imports of child section components |
 | `{/* 🐺 anubis:children */}` | every show page | child section elements |
 
-The navigation anchor closes the shell's `navLinks` array, which the bar and the collapsed mobile menu both render from. A shell that writes its links as JSX instead, with `{/* 🐺 anubis:nav */}` between `NavbarItem` elements, is refused by name: the entry a scaffold writes is an object literal, and moving the links into the array is a one-time edit. See [architecture.md](architecture.md#the-application-shell).
+The navigation anchor closes the shell's `navLinks` array, which the bar and the collapsed mobile menu both render from.
+
+#### A shell that writes its links as JSX
+
+A shell can list its links as JSX instead, with `{/* 🐺 anubis:nav */}` between `NavbarItem` elements. The entry a scaffold writes is an object literal, so `scaffold model` refuses that shell by name, before writing anything, and links here. Moving the links into the array is a one-time edit to `frontend/src/components/AppShell.tsx`:
+
+1. Declare `const navLinks: { to: string, label: string }[]` holding the links the bar lists, and close it with `// 🐺 anubis:nav` where the JSX comment was. A link that needs the selected team is pushed onto the array after it.
+2. Render the array twice: into `NavbarItem`s with `className='hidden lg:flex'` in the bar, and into `NavbarMenuItem`s inside a `NavbarMenu`, opened by a `NavbarMenuToggle` with `className='lg:hidden'` at the start of the bar.
+
+The starter's [`AppShell.tsx`](../starter/frontend/src/components/AppShell.tsx) is the shape to copy, and [architecture.md](architecture.md#the-application-shell) says why it is built that way.
 
 #### Field anchors
 

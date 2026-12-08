@@ -1090,6 +1090,10 @@ fn a_shell_with_jsx_navigation_is_refused_by_name() {
         message.contains("navLinks"),
         "the message must name the array the links move into: {message}",
     );
+    assert!(
+        message.contains("docs/scaffolding.md#a-shell-that-writes-its-links-as-jsx"),
+        "the message must link the steps, which a stamped application has no copy of: {message}",
+    );
 
     // The run is planned before it writes, so nothing landed anywhere.
     assert_eq!(

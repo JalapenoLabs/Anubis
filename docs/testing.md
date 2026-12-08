@@ -46,7 +46,7 @@ Component tests answer their own fetches. End-to-end tests answer nothing: Playw
 
 | File | What it is |
 |---|---|
-| `playwright.config.ts` | Chromium project, base URL, artifacts on failure |
+| `playwright.config.ts` | Desktop and phone Chromium projects, base URL, artifacts on failure |
 | `e2e/support/app.ts` | Sign-up, sign-in, the locale strings, and the form locator |
 | `e2e/global-setup.ts` | Waits for the stack, and says how to start it when it never arrives |
 | `e2e/*.spec.ts` | One narrative each |
@@ -74,7 +74,7 @@ Or `yarn e2e` from the repository root, which starts all three, runs the specs, 
 
 `E2E_BASE_URL` points the specs somewhere else, which is what CI sets and what running them against a deployed environment needs. Vite runs with `strictPort`, so 5173 being taken is an error rather than a quiet move to 5174: `APP_URL` names that origin, and every email link, OAuth redirect, and Stripe return is built from it.
 
-The suite is Chromium only. Cross-browser coverage is a Playwright project matrix, and adding one is a decision about runner minutes rather than about test code: every spec is written against roles and labels, so they run unchanged on the day the matrix grows.
+The suite is Chromium only. Cross-browser coverage is a Playwright project matrix, and adding one is a decision about runner minutes rather than about test code: every spec is written against roles and labels, so they run unchanged on the day the matrix grows. A second project, `phone`, runs `phone.spec.ts` alone in Chromium's iPhone 13 emulation: the collapsed navigation, and every screen a new account reaches laid out no wider than the screen.
 
 There is no Playwright `webServer` block. A run of this application is three processes and `webServer` starts one command, so a block that started Vite alone would report a healthy server while everything it proxies answered nothing. `global-setup.ts` polls `GET /healthz` through the base URL instead, which is one request that proves both halves, and fails with the command to run when the stack never comes up.
 

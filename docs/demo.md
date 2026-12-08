@@ -350,11 +350,9 @@ The demo is honest or it is worthless. Say what ships:
   link is refused by name, because
   [a depth is a living template](scaffolding.md#three-levels-of-ownership)
   rather than a flag.
-- **No admin panel, no user impersonation, no onboarding wizard, no in-app
-  notifications, no audit log, no drag-and-drop ordering.** Bullet Train has
-  them; Anubis does not, yet.
+- **No admin panel, no user impersonation, no onboarding wizard, no
+  drag-and-drop ordering.** Bullet Train has them; Anubis does not, yet.
 - **One look.** Tailwind and HeroUI, no theme engine and no dark-mode toggle.
-- **The navigation is a desktop navbar.** A mobile menu is follow-up work.
 - **English only** ships, though every scaffolded string is already extracted
   into a per-model locale file.
 - **The packages are not published yet.** Applications depend on the framework

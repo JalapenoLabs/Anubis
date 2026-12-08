@@ -132,6 +132,41 @@ describe('AppShell', () => {
     })
   })
 
+  it('should place the menu links directly after the bar, ahead of the page', async () => {
+    const user = userEvent.setup()
+    renderShell()
+
+    await user.click(screen.getByRole('button', { name: 'Open the navigation menu' }))
+    await waitFor(() => {
+      expect(screen.getAllByRole('link', { name: 'Creative Concepts' })).toHaveLength(2)
+    })
+
+    // Tab and a screen reader both walk the document in order, so the links
+    // the menu shows must come before the page it covers, not after it.
+    const [ , menuLink ] = screen.getAllByRole('link', { name: 'Creative Concepts' })
+    const accountMenu = screen.getByRole('button', { name: 'Account menu' })
+    const page = screen.getByRole('main')
+    expect(accountMenu.compareDocumentPosition(menuLink) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(menuLink.compareDocumentPosition(page) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('should close the menu on Escape', async () => {
+    const user = userEvent.setup()
+    renderShell()
+
+    await user.click(screen.getByRole('button', { name: 'Open the navigation menu' }))
+    await waitFor(() => {
+      expect(screen.getAllByRole('link', { name: 'Creative Concepts' })).toHaveLength(2)
+    })
+
+    await user.keyboard('{Escape}')
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('link', { name: 'Creative Concepts' })).toHaveLength(1)
+    })
+    expect(screen.getByRole('button', { name: 'Open the navigation menu' })).toBeDefined()
+  })
+
   it('should keep notifications and the account menu in the bar', async () => {
     const user = userEvent.setup()
     renderShell()
