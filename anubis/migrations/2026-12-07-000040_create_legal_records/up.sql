@@ -9,8 +9,15 @@
 --
 -- `accepted_at` and `decided_at` are the browser's clock, the moment the person
 -- acted. `created_at` is the database's own, read as the row is written.
+--
+-- The acceptances table is `legal_document_acceptances`, not the shorter
+-- `legal_acceptances`: an application that recorded consent before the
+-- framework did is likely to own that name already, and a framework table
+-- created under it would stop the application's boot.
+-- 2026-12-08-000042_rename_legal_acceptances renames a `legal_acceptances` of
+-- this table's shape to it, and leaves a table of any other shape alone.
 
-CREATE TABLE legal_acceptances (
+CREATE TABLE legal_document_acceptances (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID REFERENCES users(id) ON DELETE SET NULL,
     email TEXT NOT NULL,
@@ -23,8 +30,8 @@ CREATE TABLE legal_acceptances (
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 
-CREATE INDEX legal_acceptances_user_document_idx
-    ON legal_acceptances (user_id, document, document_version);
+CREATE INDEX legal_document_acceptances_user_document_idx
+    ON legal_document_acceptances (user_id, document, document_version);
 
 CREATE TABLE cookie_consents (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

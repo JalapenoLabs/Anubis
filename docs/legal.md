@@ -8,7 +8,7 @@ The design follows one argument. People who later say "I never agreed to that" l
 
 - `config/legal.yml`, compiled to a typed `DocumentSet` and validated at boot exactly as `billing.yml` is, and optional exactly as `billing.yml` is: an application without the file has no documents, no gate, and no banner.
 - `anubis legal generate-ts`, rendering the catalog into `legal.generated.ts` for the frontend, drift-gated in CI like the other generators.
-- Two append-only tables, `legal_acceptances` and `cookie_consents`, and a projection on `users` the gate reads for free.
+- Two append-only tables, `legal_document_acceptances` and `cookie_consents`, and a projection on `users` the gate reads for free.
 - The gate: `403` with the code `legal_acceptance_required` on every session-authenticated route until the person has accepted the current version of every document that requires acceptance.
 - Two session endpoints under `/account/legal`, acceptance carried by `POST /auth/register`, and the pending documents on `GET /auth/me`.
 - Permanent redirects from short and misspelled addresses, `robots.txt`, and `sitemap.xml`, served by the SPA layer.
@@ -66,7 +66,7 @@ File order is presentation order: the badge navigation, the directory and the fo
 
 ## The records
 
-### legal_acceptances
+### legal_document_acceptances
 
 | Column | What it holds |
 |---|---|
@@ -85,6 +85,8 @@ One row per document per version, never one row for "the legal stuff": the terms
 
 **The rows outlive the account.** Deleting an account nulls `user_id` and leaves the copied email standing, exactly as the audit log keeps `actor_name`, because the evidence is most needed after the relationship has ended. An application whose privacy notice promises otherwise deletes them in its own account-deletion hook.
 
+**The name leaves `legal_acceptances` to the application.** An application that recorded consent before adopting this module is likely to own a `legal_acceptances` table already, and a framework migration creating one under the same name would stop its boot. Migration `000042` renames a `legal_acceptances` only when it has this table's shape (`email`, `document_version` and `source`, with no `legal_document_acceptances` beside it), along with the index and constraints named after it, so an application's own table of that name is never touched. An application moving its own records onto this module copies them in with a migration of its own, and the evidence an account already gave is never lost to the move.
+
 ### cookie_consents
 
 | Column | What it holds |
@@ -100,7 +102,7 @@ A visitor chooses before they have an account, so the decision lives in the brow
 
 ### The projection on users
 
-`users.accepted_legal_versions` is a JSON object from document key to the newest version the person accepted. It is written in the same transaction as the acceptance rows and read by the gate. The gate runs on every authenticated request, and the session lookup already loads the user row, so reading the projection costs nothing where a query against `legal_acceptances` would cost one per request. The rows remain the evidence; the projection is only the answer to "is anything pending".
+`users.accepted_legal_versions` is a JSON object from document key to the newest version the person accepted. It is written in the same transaction as the acceptance rows and read by the gate. The gate runs on every authenticated request, and the session lookup already loads the user row, so reading the projection costs nothing where a query against `legal_document_acceptances` would cost one per request. The rows remain the evidence; the projection is only the answer to "is anything pending".
 
 ## The gate
 

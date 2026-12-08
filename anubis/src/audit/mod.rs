@@ -174,7 +174,7 @@ pub const SESSION_CREATED: &str = "session.created";
 /// or from the acceptance modal. The label is the document's title, and the
 /// change set carries one field, `version`, from the version accepted before
 /// (null for the first) to the one accepted now. The evidence itself is the
-/// `legal_acceptances` row written beside it; see `docs/legal.md`.
+/// `legal_document_acceptances` row written beside it; see `docs/legal.md`.
 pub const LEGAL_DOCUMENT_ACCEPTED: &str = "legal_document.accepted";
 /// A person approved a client on the consent screen, creating a grant.
 ///
