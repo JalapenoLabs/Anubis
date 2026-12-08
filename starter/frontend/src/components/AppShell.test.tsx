@@ -26,6 +26,7 @@ const USER: User = {
   avatarVersion: null,
   platformRoles: [],
   passwordChangeRequired: false,
+  pendingLegalDocuments: [],
 }
 
 /** What a plain member may do; the shell draws the same links for any role. */

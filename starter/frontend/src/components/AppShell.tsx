@@ -35,6 +35,7 @@ import {
 } from '@heroui/react'
 import { NotificationBell } from '@jalapenolabs/anubis'
 import { Breadcrumbs } from './Breadcrumbs'
+import { SiteFooter } from './SiteFooter'
 import { CreateOrganizationModal } from './tenancy/CreateOrganizationModal'
 
 // Misc
@@ -199,7 +200,7 @@ export function AppShell(props: Props) {
     await refresh()
   }
 
-  return <div className='min-h-screen'>
+  return <div className='flex min-h-screen flex-col'>
     {/* `lg` is 1024px, which is `max-w-5xl` on the content below, and both
         carry the same inner padding, narrowing together on a phone. The brand
         and the page heading therefore share one left edge at every width; a
@@ -390,7 +391,7 @@ export function AppShell(props: Props) {
         navbar would not work, because the bar's backdrop blur makes it the
         box a fixed child is placed against. */}
     <div ref={setMenuContainer} />
-    <main className='container mx-auto max-w-5xl p-4 sm:p-6'>
+    <main className='container mx-auto w-full max-w-5xl flex-1 p-4 sm:p-6'>
       { props.breadcrumbs?.length
         ? <div className='relaxed'>
             <Breadcrumbs items={props.breadcrumbs} />
@@ -399,6 +400,7 @@ export function AppShell(props: Props) {
       }
       {props.children}
     </main>
+    <SiteFooter />
     <CreateOrganizationModal
       isOpen={isCreatingOrganization}
       onClose={() => setIsCreatingOrganization(false)}

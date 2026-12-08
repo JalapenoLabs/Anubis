@@ -80,6 +80,14 @@ jobs:
             --out starter/frontend/src/plans.generated.ts
           git diff --exit-code starter/frontend/src/plans.generated.ts
 
+      # The generated TypeScript legal catalog must match legal.yml.
+      - name: Legal drift check
+        run: |
+          cargo run --quiet --bin anubis -- legal generate-ts \
+            --file starter/config/legal.yml \
+            --out starter/frontend/src/legal.generated.ts
+          git diff --exit-code starter/frontend/src/legal.generated.ts
+
       # The generated TypeScript client must match the OpenAPI document.
       - name: Client drift check
         run: |

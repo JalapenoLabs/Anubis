@@ -29,6 +29,7 @@ const INVITEE: User = {
   avatarVersion: null,
   platformRoles: [ 'operator' ],
   passwordChangeRequired: false,
+  pendingLegalDocuments: [],
 }
 
 const PREVIEW = {

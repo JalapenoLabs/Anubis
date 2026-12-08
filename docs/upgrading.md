@@ -110,9 +110,10 @@ In order, one run:
    moves the two lockfiles. The package spec is the published crate name, not
    the `anubis` the manifest writes.
 5. Re-runs every generator the application carries: the permissions module
-   from `config/roles.yml`, the plan catalog from `config/billing.yml` when
-   there is one, and the API client from the document the application's own
-   binary exports. These are the three files CI checks for drift, so the run
+   from `config/roles.yml`, the plan catalog from `config/billing.yml` and the
+   legal catalog from `config/legal.yml` when there are those, and the API
+   client from the document the application's own binary exports. These are
+   the four files CI checks for drift, so the run
    ends with them matching the framework that will compile them.
 6. Prints the release notes URL.
 
@@ -163,6 +164,7 @@ own CI workflow run them:
 ```sh
 anubis roles generate-ts --file config/roles.yml --out frontend/src/roles.generated.ts
 anubis billing generate-ts --file config/billing.yml --out frontend/src/plans.generated.ts
+anubis legal generate-ts --file config/legal.yml --out frontend/src/legal.generated.ts
 cargo run --quiet -p <app> -- openapi > openapi.json
 anubis client generate-ts --from openapi.json --out frontend/src/api/v1.generated.ts
 ```

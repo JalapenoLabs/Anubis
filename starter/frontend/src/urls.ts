@@ -11,6 +11,15 @@ export const UrlTree = {
   /** Where the emailed link confirming a new address lands. */
   confirmEmailChange: '/change-email',
   settings: '/settings',
+  /**
+   * The directory of legal documents, public to everyone.
+   *
+   * Short and misspelled addresses (`/tos`, `/privacy`) redirect to the
+   * documents under it: on the server with a 308 in production, and in the
+   * router during development. See docs/legal.md in the framework.
+   */
+  legal: '/legal',
+  legalDocument: '/legal/:slug',
   settingsProfile: '/settings/profile',
   settingsSecurity: '/settings/security',
   teamSettings: '/teams/:teamId/settings',
@@ -254,6 +263,11 @@ export function getTangibleThingUrl(tangibleThingId: string): string {
 
 export function getGranularDetailUrl(granularDetailId: string): string {
   return UrlTree.granularDetail.replace(':granularDetailId', granularDetailId)
+}
+
+/** Where a legal document is read, from its slug in `legal.generated.ts`. */
+export function getLegalDocumentUrl(slug: string): string {
+  return UrlTree.legalDocument.replace(':slug', slug)
 }
 
 // 🐺 anubis:url-factories

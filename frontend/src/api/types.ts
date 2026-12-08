@@ -44,6 +44,76 @@ export type User = {
    * straight to the screen that changes it.
    */
   passwordChangeRequired: boolean
+  /**
+   * The legal documents the account must accept before anything else.
+   *
+   * Reported by `me` alone, and empty everywhere else and for an application
+   * without `config/legal.yml`. While it is not, every route the legal gate
+   * covers answers `403` with the code `LEGAL_ACCEPTANCE_REQUIRED`, so a shell
+   * reads this to open `LegalAcceptanceModal`.
+   */
+  pendingLegalDocuments: readonly PendingLegalDocument[]
+}
+
+/** A legal document the account must accept, at the version it must accept. */
+export type PendingLegalDocument = {
+  /** The document's key in `config/legal.yml`. */
+  key: string
+  title: string
+  /** Where it is read: `/legal/<slug>`. */
+  slug: string
+  /** The version to accept, sent back unchanged. */
+  version: string
+}
+
+/**
+ * One acceptance: a document, the version the person was shown, and when.
+ *
+ * `version` must be the one in force; an older one is refused with
+ * `LEGAL_VERSION_OUTDATED` rather than recorded.
+ */
+export type LegalAcceptance = {
+  document: string
+  version: string
+  /** ISO 8601, by the browser's clock: the moment the person acted. */
+  acceptedAt: string
+}
+
+/** What a cookie consent decision was. */
+export type CookieDecision = 'accept_all' | 'reject_all' | 'custom'
+
+/** A cookie consent decision, as the browser holds it and the server records it. */
+export type CookieConsentRecord = {
+  decision: CookieDecision
+  /** One boolean per configured category. */
+  categories: Readonly<Record<string, boolean>>
+  /** The cookie policy version the banner was showing. */
+  policyVersion: string
+  /** ISO 8601, by the browser's clock: the moment the person chose. */
+  decidedAt: string
+}
+
+/** A recorded cookie consent decision, as the server answers it. */
+export type RecordedCookieConsent = {
+  id: string
+  createdAt: string
+}
+
+/**
+ * One document of an application's legal catalog.
+ *
+ * The shape `legal.generated.ts` writes for every entry of `LegalDocuments`,
+ * which is what the legal components take as `documents`.
+ */
+export type LegalCatalogDocument = {
+  key: string
+  title: string
+  slug: string
+  aliases: readonly string[]
+  summary: string
+  /** The version in force: the ISO 8601 instant it was published, in UTC. */
+  version: string
+  requiresAcceptance: boolean
 }
 
 export type UserEnvelope = {
@@ -90,6 +160,14 @@ export type Credentials = {
 export type Registration = Credentials & {
   timeZone?: string
   locale?: string
+  /**
+   * The documents the person agreed to on the sign-up form.
+   *
+   * Required when the application publishes documents that require
+   * acceptance: `buildLegalAcceptances` makes them from the catalog the
+   * moment the person turns `LegalAgreementSwitch` on.
+   */
+  legalAcceptances?: readonly LegalAcceptance[]
 }
 
 /**
@@ -726,6 +804,7 @@ export type WireUser = {
   avatar_version: string | null
   platform_roles: readonly string[]
   password_change_required: boolean
+  pending_legal_documents?: readonly PendingLegalDocument[]
 }
 
 export type WireUserEnvelope = {
@@ -756,6 +835,9 @@ export function toUser(wire: WireUser): User {
     platformRoles: wire.platform_roles ?? [],
     // A backend from before temporary passwords never requires a change.
     passwordChangeRequired: wire.password_change_required ?? false,
+    // Only `me` reports pending documents, and a backend without the legal
+    // module reports none: both read as nothing to accept.
+    pendingLegalDocuments: wire.pending_legal_documents ?? [],
   }
 }
 
