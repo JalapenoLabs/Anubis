@@ -35,6 +35,7 @@ import {
 } from '@heroui/react'
 import { NotificationBell } from '@jalapenolabs/anubis'
 import { Breadcrumbs } from './Breadcrumbs'
+import { FeedbackModal } from './FeedbackModal'
 import { SiteFooter } from './SiteFooter'
 import { CreateOrganizationModal } from './tenancy/CreateOrganizationModal'
 
@@ -99,6 +100,7 @@ export function AppShell(props: Props) {
   const { refresh } = useCurrentUser()
   const { memberships, current, selectTeam } = useTeamContext()
   const [ isCreatingOrganization, setIsCreatingOrganization ] = useState(false)
+  const [ isSendingFeedback, setIsSendingFeedback ] = useState(false)
   const [ isMenuOpen, setIsMenuOpen ] = useState(false)
   const [ menuContainer, setMenuContainer ] = useState<HTMLDivElement | null>(null)
 
@@ -360,6 +362,9 @@ export function AppShell(props: Props) {
                     }</DropdownItem>
                 : null
               }
+              <DropdownItem key='feedback' onPress={() => setIsSendingFeedback(true)}>{
+                  t('feedback.menuItem')
+                }</DropdownItem>
               <DropdownItem key='sign-out' color='danger' onPress={onSignOut}>{
                   t('common.signOut')
                 }</DropdownItem>
@@ -404,6 +409,10 @@ export function AppShell(props: Props) {
     <CreateOrganizationModal
       isOpen={isCreatingOrganization}
       onClose={() => setIsCreatingOrganization(false)}
+    />
+    <FeedbackModal
+      isOpen={isSendingFeedback}
+      onClose={() => setIsSendingFeedback(false)}
     />
   </div>
 }

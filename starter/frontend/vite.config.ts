@@ -3,11 +3,21 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react-swc'
 import tailwindcss from '@tailwindcss/vite'
+import { anubisBuild } from '@jalapenolabs/anubis/vite'
+
+import { version } from './package.json'
 
 export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    // Names the build every error report and user report carries, from the
+    // package's version: bump it with each release, beside the backend
+    // crate's. Its source maps are written to `sourcemaps/` beside `dist/`,
+    // with the build's name, rather than into it, so nothing serves the
+    // application's source. The server reads them from `SOURCE_MAPS_DIR`; see
+    // docs/reporting.md.
+    anubisBuild({ build: version }),
   ],
   server: {
     // `.env` names this origin in APP_URL, and the email links, OAuth redirect
@@ -59,6 +69,8 @@ export default defineConfig({
       '/realtime': 'http://127.0.0.1:3000',
       // The deployment's credentials, for operators, and the public settings.
       '/platform': 'http://127.0.0.1:3000',
+      // A browser's faults, and feedback and bug reports.
+      '/reporting': 'http://127.0.0.1:3000',
     },
   },
 })

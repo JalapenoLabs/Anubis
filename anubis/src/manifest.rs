@@ -3,9 +3,9 @@
 //! Axum routers cannot be introspected after construction, so the framework
 //! keeps this manifest alongside them: one entry per route the framework
 //! mounts, exactly as a starter application composes them (`/auth`,
-//! `/tenancy`, `/billing`, `/developers`, `/api/v1`, the framework's own
-//! receiver under `/webhooks`, the public avatar route, and the probes
-//! [`crate::server::harden`] adds).
+//! `/tenancy`, `/billing`, `/developers`, `/api/v1`, `/reporting`, the
+//! framework's own receiver under `/webhooks`, the public avatar route, and
+//! the probes [`crate::server::harden`] adds).
 //!
 //! Drift cannot happen silently: a unit test in this module composes the real
 //! routers and sends a request for every entry, so a route that is renamed,
@@ -528,6 +528,17 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
         path: "/webhooks/stripe-billing",
         area: "billing",
     },
+    // A browser's faults, and feedback and bug reports people write.
+    RouteEntry {
+        method: "POST",
+        path: "/reporting/errors",
+        area: "reporting",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/reporting/user-reports",
+        area: "reporting",
+    },
     // The deployment's credentials, for its operators, and the public settings.
     RouteEntry {
         method: "GET",
@@ -778,6 +789,13 @@ plans:
                 "/webhooks",
                 crate::billing::webhook_router(pool.clone(), &credentials),
             )
+            .nest("/reporting", {
+                let intake =
+                    crate::reporting::Intake::builder(pool.clone(), &credentials, &rate_limit)
+                        .build();
+                crate::reporting::errors_router(intake.clone())
+                    .merge(crate::reporting::user_reports_router(intake))
+            })
             .nest("/platform", crate::credentials::router(credentials.clone()))
             .nest(
                 "/platform",

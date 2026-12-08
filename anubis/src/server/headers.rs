@@ -384,6 +384,11 @@ fn cors_layer(config: &CorsConfig) -> Option<CorsLayer> {
                 header::CONTENT_TYPE,
                 super::origin::REPORTED_LOCATION_HEADER,
             ])
+            // The request id is the one response header a cross-origin caller
+            // has to read: it ties a failure the caller saw to the server's
+            // log line, and it is how the browser's error reporter knows the
+            // application answered a 5xx itself rather than a proxy.
+            .expose_headers([super::X_REQUEST_ID])
             .max_age(PREFLIGHT_MAX_AGE),
     )
 }

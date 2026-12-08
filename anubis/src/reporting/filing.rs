@@ -1,4 +1,5 @@
-//! The job that turns a counted fault into an issue, and the seam it files to.
+//! The jobs that turn a counted fault, or a person's report, into an issue, and
+//! the seam both file to.
 //!
 //! [`super::record`] decides, under the row's lock, that a fingerprint needs
 //! an issue or a recheck, and enqueues a [`FileErrorReport`] in the same
@@ -26,6 +27,10 @@
 //!
 //! A refusal is not retried by the queue, because a revoked token refuses all
 //! five attempts and each one is a call that changes nothing. An outage is.
+//!
+//! A person's report ([`FileUserReport`]) follows the same table, with
+//! `filed` for `open`, and its job tries for hours rather than a minute,
+//! because no later occurrence will file it again.
 
 use std::fmt::{self, Debug, Display, Formatter};
 use std::pin::Pin;
@@ -35,8 +40,9 @@ use diesel_async::AsyncConnection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::issue::{self, Opening, recurrence_comment};
+use super::issue::{self, Opening, UserReportOpening, recurrence_comment};
 use super::store::{self, FilingRow, State};
+use super::user_reports::{self, FileUserReport, UserReportState};
 use crate::db::DbPool;
 use crate::jobs::{BoxError, Job};
 use crate::staff_channels;
@@ -495,6 +501,112 @@ impl Filer {
                 "the recurrence count could not be recorded: {{error.message}}",
             );
         }
+    }
+
+    /// Runs one [`FileUserReport`]. Register this as the job's handler.
+    ///
+    /// # Errors
+    /// Fails, so the queue retries, when the tracker is unavailable or the
+    /// database is. Everything else, including a refusal, is recorded on the
+    /// report's row and succeeds.
+    pub async fn file_user_report(&self, job: FileUserReport) -> Result<(), BoxError> {
+        let mut connection = self.pool.get().await?;
+        let Some(row) = user_reports::load(&mut connection, job.id).await? else {
+            tracing::warn!(
+                report.id = %job.id,
+                "a filing job named a user report with no row, so nothing was filed",
+            );
+            return Ok(());
+        };
+        // No connection is held while the tracker is asked.
+        drop(connection);
+        // Filed, or refused, by an earlier delivery of this same job.
+        if !row.is_queued() {
+            return Ok(());
+        }
+
+        // The id is in every such issue's body, so an earlier attempt that may
+        // have created one is found by it rather than filed twice.
+        let marker = job.id.to_string();
+        let adopted = if row.create_unconfirmed {
+            match self.tracker.find_open(&marker).await {
+                Ok(found) => found,
+                Err(error) => return self.user_report_unfiled(job.id, &error).await,
+            }
+        } else {
+            None
+        };
+
+        let filed = if let Some(found) = adopted {
+            tracing::warn!(
+                issue.number = found.number,
+                report.id = %job.id,
+                "adopted issue {{issue.number}}, which an earlier attempt filed without recording",
+            );
+            found
+        } else {
+            let mut connection = self.pool.get().await?;
+            user_reports::mark_attempted(&mut connection, job.id).await?;
+            drop(connection);
+
+            let kind = row.kind();
+            let new_issue = NewIssue {
+                title: issue::user_report_title(kind, &row.message),
+                body: issue::user_report_body(&UserReportOpening {
+                    id: job.id,
+                    kind,
+                    message: &row.message,
+                    page: row.page.as_deref(),
+                    build: row.build.as_deref(),
+                    browser: row.browser.as_deref(),
+                    account_id: row.user_id,
+                    product: &self.product,
+                }),
+                labels: vec![kind.as_str().to_owned()],
+            };
+            match self.tracker.create(&new_issue).await {
+                Ok(created) => created,
+                Err(error) => return self.user_report_unfiled(job.id, &error).await,
+            }
+        };
+
+        let mut connection = self.pool.get().await?;
+        user_reports::record_filed(&mut connection, job.id, filed.number, &filed.url).await?;
+        tracing::info!(
+            issue.number = filed.number,
+            issue.url = %filed.url,
+            report.id = %job.id,
+            "filed issue {{issue.number}} for user report {{report.id}}",
+        );
+        Ok(())
+    }
+
+    /// Records a report that produced no issue, or fails the job to retry it.
+    async fn user_report_unfiled(
+        &self,
+        id: uuid::Uuid,
+        error: &TrackerError,
+    ) -> Result<(), BoxError> {
+        if error.is_unavailable() {
+            return Err(Box::new(error.clone()));
+        }
+
+        let state = if error.is_not_configured() {
+            UserReportState::Unconfigured
+        } else {
+            UserReportState::Failed
+        };
+        let mut connection = self.pool.get().await?;
+        user_reports::mark(&mut connection, id, state, error.message()).await?;
+
+        if error.is_refused() {
+            tracing::warn!(
+                report.id = %id,
+                error.message = %error,
+                "the issue tracker refused user report {{report.id}}: {{error.message}}",
+            );
+        }
+        Ok(())
     }
 
     /// Records a filing that produced no issue, or fails the job to retry it.

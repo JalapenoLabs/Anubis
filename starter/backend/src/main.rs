@@ -41,6 +41,12 @@ static GLOBAL: MiMalloc = MiMalloc;
 /// without a database.
 const EXPORT_OPENAPI: &str = "openapi";
 
+/// The query parameters whose values a browser's error report keeps: the ones
+/// the frontend navigates with (`urls.ts`), which reproduce a fault. Every
+/// other value, a reset token or a device's code among them, is masked. The
+/// frontend's reporter keeps the same; this copy is the one that counts.
+const KEPT_QUERY_PARAMETERS: [&str; 3] = ["next", "error", "result"];
+
 #[tokio::main]
 #[expect(
     clippy::too_many_lines,
@@ -113,6 +119,24 @@ async fn main() {
     // charges is the one an invitation charges, because two limiters would be
     // two budgets and one inbox would take both.
     let rate_limit = anubis::rate_limit::RateLimiter::new(&config.rate_limit);
+
+    // The routes a browser reports its own faults through, and people their
+    // feedback and bug reports. A browser's stack is mapped back to source
+    // through the build's maps when SOURCE_MAPS_DIR names them, and a report
+    // from someone not signed in passes Cloudflare Turnstile with the secret
+    // the credentials store holds. See docs/reporting.md.
+    let intake = reporting::Intake::builder(pool.clone(), &credentials, &rate_limit)
+        .source_maps(source_maps(&config))
+        .server_build(env!("CARGO_PKG_VERSION"))
+        .kept_query_parameters(KEPT_QUERY_PARAMETERS);
+    // The framework's policy (`script-src 'self'`) governs the page only when
+    // this process serves it; behind Vite's development server, which runs
+    // inline script of its own, a frame at the page's path is the page's.
+    let intake = if config.spa_dir.is_some() {
+        intake.inline_script_forbidden().build()
+    } else {
+        intake.build()
+    };
 
     // The application's own webhook events and its say over new endpoints,
     // shared by the Developers routes and the worker's deliverer so an event
@@ -219,6 +243,13 @@ async fn main() {
             anubis::staff_channels::router(staff_channels.clone()),
         )
         .merge(connected_clients(&pool, &config, &rate_limit))
+        // A browser's faults at /reporting/errors, and feedback and bug
+        // reports at /reporting/user-reports. An application with a feedback
+        // system of its own mounts the first alone.
+        .nest(
+            "/reporting",
+            reporting::errors_router(intake.clone()).merge(reporting::user_reports_router(intake)),
+        )
         // Incoming webhooks from third parties. Unauthenticated on purpose,
         // and mounted outside /account so no guard ever asks a provider for a
         // session it does not have.
@@ -379,6 +410,19 @@ fn behind_the_spa(app: Router, config: &AppConfig, documents: &DocumentSet) -> R
     app.fallback_service(assets.into_service())
 }
 
+/// The frontend build's source maps, when this process is told where they are.
+///
+/// # Panics
+/// Panics when `SOURCE_MAPS_DIR` names a directory that cannot be read, which
+/// is a deployment that shipped without its build's maps.
+fn source_maps(config: &AppConfig) -> reporting::SourceMaps {
+    let Some(directory) = &config.source_maps_dir else {
+        return reporting::SourceMaps::none();
+    };
+    reporting::SourceMaps::open(directory)
+        .expect("SOURCE_MAPS_DIR must point at the frontend build's source maps (yarn build)")
+}
+
 /// Records the version this process was built with, posting `release.live` the first time.
 ///
 /// Only the first boot of a version announces it, so instances booting
@@ -408,12 +452,12 @@ async fn announce_release(pool: &db::DbPool) {
 /// Builds the background job worker this process runs.
 ///
 /// Registering a job is the whole of the wiring: it subscribes the worker to
-/// that job's queue and captures whatever the handler needs. Eight jobs are
+/// that job's queue and captures whatever the handler needs. Nine jobs are
 /// the framework's own: outgoing webhook delivery, the notification ping, the
 /// two halves of the Stripe subscription lifecycle, the wallet's
-/// auto-recharge, the daily credentials check, filing error reports, and
-/// posting to the staff channels. The application's are registered by
-/// `register_jobs`, which is where a scaffolded job lands.
+/// auto-recharge, the daily credentials check, filing error reports and user
+/// reports, and posting to the staff channels. The application's are
+/// registered by `register_jobs`, which is where a scaffolded job lands.
 fn worker(
     pool: &anubis::db::DbPool,
     plans: PlanSet,
@@ -434,6 +478,7 @@ fn worker(
     let checked = credentials.clone();
     let tracker = reporting::github::GitHub::new(Arc::new(credentials.clone()));
     let filer = reporting::Filer::new(pool.clone(), Arc::new(tracker), "Anubis starter");
+    let user_report_filer = filer.clone();
 
     let worker = anubis::jobs::Worker::builder(pool.clone())
         .register(move |job: anubis::webhooks::DeliverWebhook| {
@@ -470,6 +515,11 @@ fn worker(
         .register(move |job: reporting::FileErrorReport| {
             let filer = filer.clone();
             async move { filer.file(job).await }
+        })
+        // And every feedback or bug report becomes an issue of its own.
+        .register(move |job: reporting::FileUserReport| {
+            let filer = user_report_filer.clone();
+            async move { filer.file_user_report(job).await }
         })
         // An event a staff channel subscribes to becomes a Slack or Discord
         // message, paced to the service and a burst folded into one summary.

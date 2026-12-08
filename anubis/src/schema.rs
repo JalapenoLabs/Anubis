@@ -580,7 +580,30 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    /// Feedback and bug reports people write, each filed as an issue of its
+    /// own. See `anubis::reporting::user_reports`.
+    user_reports (id) {
+        id -> Uuid,
+        kind -> Text,
+        message -> Text,
+        page -> Nullable<Text>,
+        build -> Nullable<Text>,
+        browser -> Nullable<Text>,
+        user_id -> Nullable<Uuid>,
+        reply_email -> Nullable<Text>,
+        state -> Text,
+        issue_number -> Nullable<Int8>,
+        issue_url -> Nullable<Text>,
+        failure -> Nullable<Text>,
+        create_unconfirmed -> Bool,
+        created_at -> Timestamptz,
+        filed_at -> Nullable<Timestamptz>,
+    }
+}
+
 diesel::joinable!(sessions -> users (user_id));
+diesel::joinable!(user_reports -> users (user_id));
 diesel::joinable!(user_avatars -> users (user_id));
 diesel::joinable!(user_mfa -> users (user_id));
 diesel::joinable!(user_recovery_codes -> users (user_id));

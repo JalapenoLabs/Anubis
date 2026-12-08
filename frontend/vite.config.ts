@@ -31,18 +31,22 @@ export default defineConfig({
   ],
   build: {
     lib: {
-      entry: 'src/index.ts',
-      name: 'Anubis',
+      // Two entries: the browser package, and the Vite plugins an application's
+      // `vite.config.ts` imports from `@jalapenolabs/anubis/vite`.
+      entry: {
+        index: 'src/index.ts',
+        vite: 'src/vite.ts',
+      },
       formats: [ 'es', 'cjs' ],
-      fileName: (format) => {
+      fileName: (format, entryName) => {
         if (format === 'cjs') {
-          return 'index.cjs'
+          return `${entryName}.cjs`
         }
-        return 'index.js'
+        return `${entryName}.js`
       },
     },
     rollupOptions: {
-      external: (id) => bundledElsewhere.some(
+      external: (id) => id.startsWith('node:') || bundledElsewhere.some(
         (name) => id === name || id.startsWith(`${name}/`),
       ),
     },

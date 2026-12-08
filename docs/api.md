@@ -129,6 +129,9 @@ Tokens are attempt-limited individually, but the endpoints that accept them woul
 | `GET /oauth/authorize`, `POST /oauth/device_authorization` | 30 per hour, one balance across both | Client address |
 | `POST /oauth/device_verification` | 30 per hour | Client address |
 | `POST /oauth/device_verification` | 30 per hour | Signed-in account |
+| `POST /reporting/errors` | 30 per hour | Client address |
+| `POST /reporting/errors`, for a fault nobody has seen | 3 per hour, or the intake's own | Client address |
+| `POST /reporting/user-reports` | 10 per hour | Client address |
 
 Each budget is a burst followed by a steady refill: ten credential attempts are available at once, then one more every six seconds. The confirm endpoints are absent on purpose, because guessing a 256-bit token is not an attack a budget improves on. The invitation endpoints carry one anyway, because accepting hashes a password, which is the cost a stranger must not get at network speed.
 

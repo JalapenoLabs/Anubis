@@ -11,7 +11,7 @@
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
-use super::check::{Check, GitHubRepository, SmtpLogin, StripeBalance};
+use super::check::{Check, GitHubRepository, SmtpLogin, StripeBalance, TurnstileSecret};
 use crate::auth::oauth::known_providers;
 use crate::config;
 
@@ -41,6 +41,12 @@ pub const REPORTING_GITHUB_TOKEN: &str = "REPORTING_GITHUB_TOKEN";
 
 /// The `owner/name` repository error reports are filed in.
 pub const REPORTING_GITHUB_REPOSITORY: &str = "REPORTING_GITHUB_REPOSITORY";
+
+/// The Cloudflare Turnstile widget's site key, which browsers render it with.
+pub const TURNSTILE_SITE_KEY: &str = "TURNSTILE_SITE_KEY";
+
+/// The secret a report from someone not signed in is verified with.
+pub const TURNSTILE_SECRET_KEY: &str = "TURNSTILE_SECRET_KEY";
 
 /// The longest a credential's name may be, which the table also enforces.
 const MAX_NAME_LENGTH: usize = 128;
@@ -261,9 +267,11 @@ impl Catalog {
     /// The framework's own credentials.
     ///
     /// Stripe's two secrets, the SMTP relay and its sender, the DKIM signing
-    /// trio, each known sign-in provider's client, and the GitHub token and
-    /// repository error reports are filed with. Stripe's key, the relay, and
-    /// the GitHub token each carry a check.
+    /// trio, each known sign-in provider's client, the GitHub token and
+    /// repository error reports are filed with, and the Cloudflare Turnstile
+    /// keys a report from someone not signed in is verified with. Stripe's
+    /// key, the relay, the GitHub token, and the Turnstile secret each carry a
+    /// check.
     #[must_use]
     pub fn framework() -> Self {
         let mut catalog = Self::new()
@@ -317,6 +325,15 @@ impl Catalog {
             .define(
                 Definition::secret(REPORTING_GITHUB_TOKEN, "Error reports", "GitHub token")
                     .check(GitHubRepository::new()),
+            )
+            .define(Definition::public_setting(
+                TURNSTILE_SITE_KEY,
+                "Turnstile",
+                "Site key",
+            ))
+            .define(
+                Definition::secret(TURNSTILE_SECRET_KEY, "Turnstile", "Secret key")
+                    .check(TurnstileSecret::new()),
             )
     }
 
@@ -506,6 +523,8 @@ mod tests {
                 "GOOGLE_OAUTH_ISSUER",
                 "REPORTING_GITHUB_REPOSITORY",
                 "REPORTING_GITHUB_TOKEN",
+                "TURNSTILE_SITE_KEY",
+                "TURNSTILE_SECRET_KEY",
             ]
         );
         let secrets: Vec<&str> = catalog
@@ -522,7 +541,13 @@ mod tests {
                 "DKIM_PRIVATE_KEY",
                 "GOOGLE_OAUTH_CLIENT_SECRET",
                 "REPORTING_GITHUB_TOKEN",
+                "TURNSTILE_SECRET_KEY",
             ]
+        );
+        assert_eq!(
+            catalog.get("TURNSTILE_SITE_KEY").map(Definition::kind),
+            Some(Kind::PublicSetting),
+            "browsers render the widget with the site key, so it is served to them",
         );
     }
 

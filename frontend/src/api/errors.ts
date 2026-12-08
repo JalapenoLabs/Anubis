@@ -58,6 +58,31 @@ export const LEGAL_ACCEPTANCE_REQUIRED = 'legal_acceptance_required'
 export const LEGAL_VERSION_OUTDATED = 'legal_version_outdated'
 
 /**
+ * The code a report from someone not signed in carries when it sent no
+ * Turnstile token: render the widget and send its token.
+ */
+export const TURNSTILE_REQUIRED = 'turnstile_required'
+
+/**
+ * The code a report carries when Cloudflare refused its Turnstile token:
+ * reset the widget, which hands out a fresh token, and let the person try
+ * again.
+ */
+export const TURNSTILE_FAILED = 'turnstile_failed'
+
+/**
+ * The code a `503` carries when the Turnstile token could not be verified
+ * right now. Nothing was stored; the same report may go through in a minute.
+ */
+export const TURNSTILE_UNAVAILABLE = 'turnstile_unavailable'
+
+/**
+ * The code a `503` carries while the deployment has no Turnstile secret, so
+ * only signed-in accounts may send a report. Offer to sign in.
+ */
+export const TURNSTILE_UNCONFIGURED = 'turnstile_unconfigured'
+
+/**
  * Extracts the backend's user-safe error message from a failed request.
  *
  * Anubis endpoints answer errors as `{"message": "..."}`, which ky pre-parses

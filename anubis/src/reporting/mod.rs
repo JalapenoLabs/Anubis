@@ -7,6 +7,10 @@
 //! in the `error_reports` table, and a fingerprint becomes **one** issue in the
 //! tracker the application configured, however often it recurs.
 //!
+//! People write in through the same tracker: feedback and bug reports, kept in
+//! `user_reports` and each filed as an issue of its own (see
+//! [`submit_user_report`]).
+//!
 //! # The pieces
 //!
 //! | Piece | What it does |
@@ -18,6 +22,10 @@
 //! | [`Filer`] | Runs [`FileErrorReport`] jobs against a [`Tracker`]. Register it on a [`crate::jobs::Worker`]. |
 //! | [`Tracker`] | The seam: where issues go. [`github::GitHub`] is one implementation. |
 //! | [`ErrorLayer`], [`install_panic_hook`], [`instrument`] | Capture: `ERROR` events, panics, and `500`s nobody logged. |
+//! | [`errors_router`], [`user_reports_router`], [`Intake`] | `POST /reporting/errors` for a browser's faults and `POST /reporting/user-reports` for people's reports, mountable apart. |
+//! | [`SourceMaps`] | The frontend build's source maps, which map a browser's stack back to source before it is fingerprinted. |
+//! | [`turnstile::Turnstile`] | Verifies the Cloudflare Turnstile token a report from someone not signed in carries. |
+//! | [`submit_user_report`], [`FileUserReport`] | Stores a person's report and files it, through the same [`Tracker`]. |
 //!
 //! # Wiring an application
 //!
@@ -30,12 +38,30 @@
 //! tokio::spawn(inbox.run(pool.clone(), shutdown));
 //! let app = anubis::reporting::instrument(app, reporter.clone());
 //!
+//! // ...the routes browsers and people report through:
+//! let intake = Intake::builder(pool.clone(), &credentials, &rate_limit)
+//!     .source_maps(SourceMaps::open(&source_maps_dir)?)
+//!     .build();
+//! let app = app.nest(
+//!     "/reporting",
+//!     anubis::reporting::errors_router(intake.clone())
+//!         .merge(anubis::reporting::user_reports_router(intake)),
+//! );
+//!
 //! // ...and on the job worker, in one process only:
 //! let filer = Filer::new(pool.clone(), Arc::new(GitHub::new(credentials)), "My product");
-//! worker.register(move |job: FileErrorReport| {
-//!     let filer = filer.clone();
-//!     async move { filer.file(job).await }
-//! })
+//! worker
+//!     .register({
+//!         let filer = filer.clone();
+//!         move |job: FileErrorReport| {
+//!             let filer = filer.clone();
+//!             async move { filer.file(job).await }
+//!         }
+//!     })
+//!     .register(move |job: FileUserReport| {
+//!         let filer = filer.clone();
+//!         async move { filer.file_user_report(job).await }
+//!     })
 //! ```
 //!
 //! # Never in the way
@@ -69,16 +95,21 @@
 //!
 //! Everything in this module logs under the `anubis::reporting` target, and
 //! [`ErrorLayer`] ignores that target and the job worker's lines about
-//! [`FileErrorReport`]. Without that, a tracker outage would file issues about
-//! failing to file issues.
+//! [`FileErrorReport`] and [`FileUserReport`]. Without that, a tracker outage
+//! would file issues about failing to file issues.
 
+mod browser;
 mod capture;
 mod filing;
 mod fingerprint;
 pub mod github;
 mod issue;
 mod redact;
+mod routes;
+mod source_maps;
 mod store;
+pub mod turnstile;
+mod user_reports;
 
 use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
@@ -107,8 +138,23 @@ pub(crate) use redact::is_secret_name;
 // The request span logs a query only as this masks it.
 pub(crate) use redact::redact_query;
 #[doc(inline)]
+pub use routes::{
+    DEFAULT_NEW_BROWSER_FAULTS, DEFAULT_NEW_FAULTS_PER_CLIENT, Intake, IntakeBuilder,
+    TURNSTILE_FAILED, TURNSTILE_REQUIRED, TURNSTILE_UNAVAILABLE, TURNSTILE_UNCONFIGURED,
+    errors_router, user_reports_router,
+};
+#[doc(inline)]
+pub use source_maps::{
+    MAX_FRAMES_PER_REPORT, MAX_PARSED_MAPS, MAX_SCRIPTS_PER_REPORT, PARSE_WAIT, SourceMaps,
+};
+#[doc(inline)]
 pub use store::{
     ErrorReport, MAX_ISSUES_PER_WINDOW, Outcome, State, new_since, recent, record, seen,
+};
+#[doc(inline)]
+pub use user_reports::{
+    FileUserReport, InvalidUserReport, NewUserReport, USER_REPORT_LIMIT, UserReport,
+    UserReportKind, UserReportState, recent_user_reports, submit_user_report,
 };
 
 /// Longest summary a report keeps, in characters.
@@ -292,7 +338,7 @@ impl Report {
     /// fingerprint. The signature defaults to the summary.
     #[must_use]
     pub fn new(source: Source, kind: &'static str, summary: impl AsRef<str>) -> Self {
-        let summary = clip(&redact(summary.as_ref()), SUMMARY_LIMIT);
+        let summary = kept(summary.as_ref(), SUMMARY_LIMIT);
         Self {
             source,
             kind,
@@ -312,7 +358,7 @@ impl Report {
     /// normalized before hashing, so ids and numbers in it do no harm.
     #[must_use]
     pub fn signature(mut self, signature: impl AsRef<str>) -> Self {
-        self.signature = clip(&redact(signature.as_ref()), SIGNATURE_LIMIT);
+        self.signature = kept(signature.as_ref(), SIGNATURE_LIMIT);
         self
     }
 
@@ -325,7 +371,7 @@ impl Report {
     /// apart. Most faults have no subject.
     #[must_use]
     pub fn about(mut self, subject: impl AsRef<str>) -> Self {
-        self.subject = clip(&redact(subject.as_ref()), FACT_LIMIT);
+        self.subject = kept(subject.as_ref(), FACT_LIMIT);
         self
     }
 
@@ -337,7 +383,7 @@ impl Report {
         if self.facts.len() < MAX_FACTS {
             self.facts.push(Fact {
                 label: label.into(),
-                value: clip(&redact(value.as_ref()), FACT_LIMIT),
+                value: kept(value.as_ref(), FACT_LIMIT),
             });
         }
         self
@@ -346,7 +392,7 @@ impl Report {
     /// Sets the text quoted verbatim in the issue, such as a stack.
     #[must_use]
     pub fn detail(mut self, detail: impl AsRef<str>) -> Self {
-        self.detail = clip(&redact(detail.as_ref()), DETAIL_LIMIT);
+        self.detail = kept(detail.as_ref(), DETAIL_LIMIT);
         self
     }
 
@@ -414,6 +460,15 @@ impl Report {
         }
         self
     }
+}
+
+/// `text` as a report keeps it: redacted, clipped to `limit`, and storable.
+///
+/// Postgres refuses U+0000 in both `TEXT` and `JSONB`, so a NUL a failure
+/// carried (a binary body parsed as JSON quotes one) would fail the insert
+/// and lose the report. It becomes U+FFFD, which says something was there.
+fn kept(text: &str, limit: usize) -> String {
+    clip(&redact(text), limit).replace('\0', "\u{FFFD}")
 }
 
 /// Hands reports to the database without ever making the caller wait.

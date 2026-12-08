@@ -30,7 +30,7 @@ Everything Bullet Train does at runtime through Rails reflection, Anubis does at
 | Outgoing email | SMTP via `lettre` (tokio + rustls, no native TLS) | One `Mailer` service with log, test, and SMTP backends; `Mailer::from_credentials` delivers through the relay an operator stored, and the log while there is none. See [email.md](email.md) |
 | Observability | tracing | Structured events with named properties |
 | Staff channels | Postgres rows, posted by a background job, addresses sealed in the credentials store | Slack and Discord channels an operator points the deployment's events at, each choosing its own from a registry the framework and the application declare into; paced to each service, a burst folded into one summary, every message redacted. See [staff-channels.md](staff-channels.md) |
-| Error reporting | `error_reports` rows, filed by a background job | Every `ERROR` event, panic, and unexplained `500` becomes a redacted report counted against a fingerprint, and each fingerprint is filed once as an issue through a tracker the application configures; GitHub ships. See [reporting.md](reporting.md) |
+| Error reporting | `error_reports` and `user_reports` rows, filed by background jobs | Every `ERROR` event, panic, and unexplained `500`, and every fault a browser posts to `/reporting/errors` (its stack mapped back to source through maps nothing serves), becomes a redacted report counted against a fingerprint, and each fingerprint is filed once as an issue through a tracker the application configures; GitHub ships. Feedback and bug reports people write are filed as issues of their own, strangers' behind Cloudflare Turnstile. See [reporting.md](reporting.md) |
 | Errors | Canonical error structs in the framework library; `eyre`/`anyhow` style results allowed in generated application code | Follows the Rust guidelines in force at Jalapeno Labs |
 
 ### Migrations at boot
@@ -118,11 +118,11 @@ Everything the server sends is compressed on the way out, brotli or gzip by nego
 
 ### The image
 
-Every application ships a `Dockerfile`, stamped alongside it by `anubis new`. Three stages: the Rust build, the frontend build, and a runtime that holds the binary, the bundle, and nothing else.
+Every application ships a `Dockerfile`, stamped alongside it by `anubis new`. Three stages: the Rust build, the frontend build, and a runtime that holds the binary, the bundle and its source maps, and nothing else.
 
-That runtime is Debian slim, and it needs no libraries, because the binary needs none. Diesel speaks the Postgres wire protocol in Rust rather than through `libpq`, TLS is rustls with its root certificates compiled in rather than OpenSSL against a system trust store, and the migrations and `config/*.yml` are compiled into the binary too. What remains to copy is one executable and one directory of static files, run as a non-root user, with a healthcheck on `/healthz` and `SIGTERM` reaching the server as PID 1.
+That runtime is Debian slim, and it needs no libraries, because the binary needs none. Diesel speaks the Postgres wire protocol in Rust rather than through `libpq`, TLS is rustls with its root certificates compiled in rather than OpenSSL against a system trust store, and the migrations and `config/*.yml` are compiled into the binary too. What remains to copy is one executable, one directory of static files, and the build's source maps beside it rather than in it, run as a non-root user, with a healthcheck on `/healthz` and `SIGTERM` reaching the server as PID 1.
 
-The starter measures 122MB: 79MB of Debian, 29MB of binary, 14MB of curl for the healthcheck, and 1MB of frontend bundle. Distroless would take off perhaps 50MB along with the shell an incident wants and the only client a container healthcheck could run, which is the trade this base declines.
+The starter measures about 128MB: 79MB of Debian, 29MB of binary, 14MB of curl for the healthcheck, 1MB of frontend bundle, and 6MB of the bundle's source maps, which nothing serves and error reports read. Distroless would take off perhaps 50MB along with the shell an incident wants and the only client a container healthcheck could run, which is the trade this base declines.
 
 The two build stages pin their toolchains to the versions the rest of the repository pins, and a test fails the build when a bump misses one. Both use BuildKit cache mounts, the Rust stage for the crate registry and the target directory, the Node stage for Yarn's global cache. A source-only change then recompiles one crate instead of the whole graph, and a dependency bump re-fetches one package instead of a thousand. A runner with a cold cache pays the full build, which is the honest trade against the dummy-crate trick and its stale fingerprints.
 

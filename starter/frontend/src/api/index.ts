@@ -1,20 +1,33 @@
 // Copyright © 2026 Jalapeno Labs
 
+import type { Options } from 'ky'
+
 // Utility
 import ky from 'ky'
 
 // Misc
-import { createAnubisApi, createAnubisPlatformApi, legalAcceptanceHook } from '@jalapenolabs/anubis'
+import {
+  CLIENT_TIMEOUT,
+  createAnubisApi,
+  createAnubisPlatformApi,
+  legalAcceptanceHook,
+  untimedUploads,
+} from '@jalapenolabs/anubis'
+import { errorReporter } from '../reporting'
 
 /**
  * Hooks every client below shares.
  *
- * The legal gate can answer any authenticated request once a new version of a
- * document is published, so every client refreshes the current user when it
- * does, which opens the acceptance modal. See docs/legal.md in the framework.
+ * The error reporter's, so a 5xx only the browser saw, or a request that never
+ * got an answer, is reported whichever client met it. And the legal gate's,
+ * which can answer any authenticated request once a new version of a document
+ * is published: every client refreshes the current user when it does, which
+ * opens the acceptance modal. Both read an answer, so both sit in
+ * `afterResponse`. See docs/reporting.md and docs/legal.md in the framework.
  */
 const hooks = {
-  afterResponse: [ legalAcceptanceHook() ],
+  ...errorReporter.hooks,
+  afterResponse: [ ...errorReporter.hooks.afterResponse, legalAcceptanceHook() ],
 }
 
 // The vite dev server proxies the backend routes; in production the backend
@@ -31,6 +44,24 @@ export const api = createAnubisApi({ hooks })
 export const platformApi = createAnubisPlatformApi({ hooks })
 
 /**
+ * What the application's own clients share with the framework's: its wait for
+ * an answer, under the server's own and past the holds a healthy request
+ * meets, an upload left to take as long as its bytes do, and the hooks above.
+ * ky's own ten seconds would report requests the server was about to answer
+ * as faults.
+ */
+const clientDefaults = {
+  // Application outcomes (403, 404, 400) are modeled responses, not retryable
+  // transport failures.
+  retry: 0,
+  timeout: CLIENT_TIMEOUT,
+  hooks: {
+    ...hooks,
+    init: [ untimedUploads, ...hooks.init ],
+  },
+} satisfies Options
+
+/**
  * The client for the application's own endpoints, mounted under `/account`.
  *
  * Sessions ride on the HttpOnly cookie the framework sets, so no token is
@@ -38,11 +69,8 @@ export const platformApi = createAnubisPlatformApi({ hooks })
  * and `anubis scaffold model` writes a new one per model it generates.
  */
 export const appClient = ky.create({
+  ...clientDefaults,
   prefix: '/account/',
-  // Application outcomes (403, 404, 400) are modeled responses, not retryable
-  // transport failures.
-  retry: 0,
-  hooks,
 })
 
 /**
@@ -55,9 +83,8 @@ export const appClient = ky.create({
  * application's own models.
  */
 export const developersClient = ky.create({
+  ...clientDefaults,
   prefix: '/developers/',
-  retry: 0,
-  hooks,
 })
 
 /** The pagination object every list endpoint returns beside its records. */

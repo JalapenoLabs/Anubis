@@ -8,13 +8,24 @@ import { BrowserRouter } from 'react-router'
 // UI
 import { HeroUIProvider } from '@heroui/react'
 import { App } from './App'
+import { CrashScreen } from './components/CrashScreen'
 
 // Misc
-import { AnubisProvider, CookieConsentProvider, RealtimeClient, RealtimeProvider } from '@jalapenolabs/anubis'
+import {
+  AnubisProvider,
+  CookieConsentProvider,
+  ErrorReportingBoundary,
+  RealtimeClient,
+  RealtimeProvider,
+} from '@jalapenolabs/anubis'
 import { api } from './api'
 import { COOKIE_POLICY_KEY, CookieCategories, LegalDocuments } from './legal.generated'
+import { errorReporter } from './reporting'
 import './i18n'
 import './styles.css'
+
+// Before anything renders, so an error thrown while the app starts is heard.
+errorReporter.install()
 
 // One connection for the whole application, opened lazily: nothing connects
 // until a component subscribes, so a signed-out page costs no socket. The
@@ -34,13 +45,18 @@ createRoot(rootElement).render(
   <StrictMode>
     <BrowserRouter>
       <HeroUIProvider>
-        <AnubisProvider api={api}>
-          <RealtimeProvider client={realtime}>
-            <CookieConsentProvider policyVersion={cookiePolicyVersion} categories={CookieCategories}>
-              <App />
-            </CookieConsentProvider>
-          </RealtimeProvider>
-        </AnubisProvider>
+        <ErrorReportingBoundary
+          reporter={errorReporter}
+          fallback={<CrashScreen />}
+        >
+          <AnubisProvider api={api}>
+            <RealtimeProvider client={realtime}>
+              <CookieConsentProvider policyVersion={cookiePolicyVersion} categories={CookieCategories}>
+                <App />
+              </CookieConsentProvider>
+            </RealtimeProvider>
+          </AnubisProvider>
+        </ErrorReportingBoundary>
       </HeroUIProvider>
     </BrowserRouter>
   </StrictMode>,

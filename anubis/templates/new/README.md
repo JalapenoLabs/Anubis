@@ -41,13 +41,15 @@ docker run --rm -p 3000:3000 \
 ```
 
 Three stages build it and none of them ships: the Rust toolchain, the Node
-toolchain, and a runtime holding the binary, the frontend bundle, and nothing
-else. Migrations and `config/*.yml` are compiled into the binary, TLS roots
+toolchain, and a runtime holding the binary, the frontend bundle and its source
+maps, and nothing else. Migrations and `config/*.yml` are compiled into the binary, TLS roots
 come with it, and Postgres is spoken in Rust, so the image installs no
 libraries at all.
 
-The image bakes `SPA_DIR`, binds `0.0.0.0:3000`, runs as a non-root user, and
-answers a container healthcheck on `/healthz`. What it does not bake is
+The image bakes `SPA_DIR` and `SOURCE_MAPS_DIR` (the build's source maps,
+moved out of what is served so an error report's browser stack reads as
+source), binds `0.0.0.0:3000`, runs as a non-root user, and answers a
+container healthcheck on `/healthz`. What it does not bake is
 configuration: `DATABASE_URL`, `APP_URL`, and `ANUBIS_SECRET_KEY` belong to the
 deployment, and production refuses to boot without them. `--add-host` is what
 lets the container reach a database on the host, the compose Postgres among

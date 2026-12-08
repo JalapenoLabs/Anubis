@@ -84,10 +84,10 @@ RUN yarn workspace anubis-starter-frontend build
 # Debian slim rather than distroless. The binary links glibc and nothing else:
 # rustls carries its own root certificates and diesel-async speaks the Postgres
 # protocol in Rust, so there is no libssl and no libpq to install. The image
-# lands around 122MB, of which 79MB is this base, 29MB the binary, 14MB the curl
-# below, and the rest the frontend bundle. Distroless would save perhaps 50MB and
-# take with it both the shell an incident wants and the only client a container
-# healthcheck could run.
+# lands around 128MB, of which 79MB is this base, 29MB the binary, 14MB the curl
+# below, and the rest the frontend bundle and its source maps. Distroless would
+# save perhaps 50MB and take with it both the shell an incident wants and the
+# only client a container healthcheck could run.
 FROM debian:trixie-slim AS runtime
 
 RUN apt-get update \
@@ -98,6 +98,10 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=backend /usr/local/bin/anubis-starter /usr/local/bin/anubis-starter
 COPY --from=frontend /src/frontend/dist /app/public
+# The bundle's source maps, which the build moves out of `dist` so nothing
+# serves them. The server reads them to map a browser's stack back to source
+# before an error report is filed.
+COPY --from=frontend /src/frontend/sourcemaps /app/sourcemaps
 
 # The deployment shape, not the deployment's secrets: DATABASE_URL, APP_URL,
 # and ANUBIS_SECRET_KEY are supplied at run time, and production refuses to boot
@@ -107,7 +111,8 @@ COPY --from=frontend /src/frontend/dist /app/public
 ENV ANUBIS_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \
-    SPA_DIR=/app/public
+    SPA_DIR=/app/public \
+    SOURCE_MAPS_DIR=/app/sourcemaps
 
 USER app
 EXPOSE 3000

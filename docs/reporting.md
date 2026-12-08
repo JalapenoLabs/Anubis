@@ -2,6 +2,8 @@
 
 `anubis::reporting` turns an application's own failures into issues in a tracker, **one issue per fault** however often the fault recurs. A `500`, a panic, an `ERROR` log line, a browser that crashed rendering a page, and a background task that fell over all become a `Report`; every report is counted against a fingerprint in the `error_reports` table; and a fingerprint is filed once, by a durable job, through a `Tracker` the application configures. GitHub issues is the tracker the framework ships.
 
+People write in through the same tracker: feedback and bug reports, kept in `user_reports` and each filed as an issue of its own (see [Feedback and bug reports](#feedback-and-bug-reports)).
+
 Nothing here can make a failure worse. Reporting a fault never blocks, never fails the request that hit it, and never calls the tracker on a request path.
 
 ## The pieces
@@ -16,6 +18,10 @@ Nothing here can make a failure worse. Reporting a fault never blocks, never fai
 | `github::GitHub` | The GitHub implementation, over the REST API, asking a `Credentials` for its token on every call. |
 | `ErrorLayer`, `install_panic_hook`, `instrument` | Capture: every `ERROR` event, every panic, and every `500` that logged no cause. |
 | `report_as` | Files the faults of a router's requests under another source, as the MCP endpoints are. |
+| `errors_router`, `user_reports_router`, `Intake` | The routes browsers and people report through, under `/reporting`, mountable apart. |
+| `SourceMaps` | The frontend build's source maps, which turn a browser's stack back into source before it is fingerprinted. |
+| `turnstile::Turnstile` | Verifies the Cloudflare Turnstile token a report from someone not signed in carries. |
+| `submit_user_report`, `FileUserReport` | Stores a person's report and files it as an issue of its own. |
 
 ## Wiring an application
 
@@ -37,12 +43,31 @@ let reporter = reporter
 tokio::spawn(inbox.run(pool.clone(), shutdown));
 let app = reporting::instrument(app, reporter.clone());
 
+// The routes a browser reports its faults through, and people their reports.
+// An application with a feedback system of its own mounts the first alone.
+let intake = reporting::Intake::builder(pool.clone(), &credentials, &rate_limit)
+    .source_maps(reporting::SourceMaps::open(&source_maps_dir)?)
+    .server_build(&build)
+    .kept_query_parameters(["tab", "next"])
+    .inline_script_forbidden()
+    .build();
+let app = app.nest(
+    "/reporting",
+    reporting::errors_router(intake.clone()).merge(reporting::user_reports_router(intake)),
+);
+
 // On the job worker of the one process that files.
 let filer = Filer::new(pool.clone(), Arc::new(reporting::github::GitHub::new(credentials)), "My product");
-worker.register(move |job: FileErrorReport| {
-    let filer = filer.clone();
-    async move { filer.file(job).await }
-})
+let user_report_filer = filer.clone();
+worker
+    .register(move |job: FileErrorReport| {
+        let filer = filer.clone();
+        async move { filer.file(job).await }
+    })
+    .register(move |job: FileUserReport| {
+        let filer = user_report_filer.clone();
+        async move { filer.file_user_report(job).await }
+    })
 ```
 
 An application route that serves connected clients rather than browsers files its faults with the MCP endpoint's by passing through `reporting::report_as(router, Source::Mcp)` before it is merged.
@@ -72,7 +97,167 @@ A reporter has one source, the process's. A request can name another: `reporting
 - **A `500` nobody logged.** `instrument` remembers which requests logged an error and reports a `500` itself only when none did, under the matched route rather than the path. It also answers a panicking handler with the framework's `500` rather than a dropped connection.
 - **Anything an application reports itself**, with `Reporter::report` or `record`.
 
-The layer ignores the `anubis::reporting` target and the job worker's lines about `FileErrorReport`, so a tracker outage never files issues about failing to file issues.
+The layer ignores the `anubis::reporting` target and the job worker's lines about `FileErrorReport` and `FileUserReport`, so a tracker outage never files issues about failing to file issues.
+
+## A browser's faults
+
+The browser half is two pieces: the error reporter in `@jalapenolabs/anubis`, and `POST /reporting/errors`, which records what it sends as `Source::Browser` reports, filed like any other.
+
+### In the browser
+
+```ts
+import {
+  CLIENT_TIMEOUT,
+  ErrorReportingBoundary,
+  createAnubisApi,
+  createErrorReporter,
+  untimedUploads,
+} from '@jalapenolabs/anubis'
+
+export const errorReporter = createErrorReporter({
+  build: import.meta.env.ANUBIS_BUILD ?? 'development',
+  keptQueryParameters: [ 'tab', 'next' ],
+  routes: [ '/contests/:slug' ],
+  inlineScriptForbidden: import.meta.env.PROD,
+})
+errorReporter.install()
+
+export const api = createAnubisApi({ hooks: errorReporter.hooks })
+const appClient = ky.create({
+  prefix: '/account/',
+  timeout: CLIENT_TIMEOUT,
+  hooks: { ...errorReporter.hooks, init: [ untimedUploads, ...errorReporter.hooks.init ] },
+})
+const Settings = errorReporter.lazyWithReload(() => import('./pages/Settings'))
+
+<ErrorReportingBoundary reporter={errorReporter} fallback={<CrashScreen />}>
+  <App />
+</ErrorReportingBoundary>
+```
+
+An application with ky hooks of its own, such as the legal gate's `legalAcceptanceHook()` (see [legal.md](legal.md)), spreads each of the reporter's lists and adds to it, as the starter's `api/index.ts` does: a list given beside `...errorReporter.hooks` replaces the reporter's, and its `5xx` reports with it.
+
+| Captured | By |
+|---|---|
+| An error nothing caught | `install()`, on `window`'s `error` event |
+| A rejected promise nothing handled | `install()`, on `unhandledrejection` |
+| A render that failed | `ErrorReportingBoundary`, with React's component stack |
+| An API call answered with a `5xx` no application answered | `hooks`, ky's `afterResponse` on every client it is given |
+| API calls that never got an answer | `hooks`, ky's `init` (when each was sent) and `beforeError` |
+
+Each report carries the page's path and its query with every value masked but those of `keptQueryParameters` (the parameters the application navigates with, which reproduce a fault; a reset link or a consent request carries a token in the rest), the build the bundle was stamped with, and the error's message and stack, from which every URL's query is dropped, an absolute URL's or a path's. A part with no `=` is masked whole, since it can be a token passed as the whole query, and a kept value that is itself a URL keeps its path alone: `next=/claim-invitation?token=..` is filed as `next=%2Fclaim-invitation`. `tests/fixtures/reporting/masking.json` holds the cases both sides run. A page load sends each fault once and at most `maxPerPageLoad` reports (ten by default, `MAX_REPORTS_PER_PAGE_LOAD`, a third of the endpoint's hourly budget), with `fetch`'s `keepalive` so a report outlives a page that is closing. Sending never throws and never retries. Left out before anything is sent, by the rules the server applies again (below):
+
+- Whatever is no fault of the application's: the browser talking, code injected into the page, an embedded browser's bridge, and a refusal the page forgot to catch.
+- **A `5xx` carrying `x-request-id`.** The application answered it, so its server either reported the cause itself or answered on purpose (billing switched off, load shed); a browser issue would be the same fault twice, or a fault that is none. A `5xx` without one is something only the browser saw: a proxy's `502`, a gateway's `504`. Cross-origin, CORS exposes the header so the rule holds there too. This assumes the server stamps the header on every answer, error paths included, which `server::harden` does.
+- A rejected ky error, known by ky's own words: an `HTTPError` (a `4xx` is the caller's refusal, and a `5xx` the request hook decided on) and a `NetworkError` or `TimeoutError` (the connection watch's to decide on). A `TimeoutError` a plain `fetch` met is filed: no hook saw it.
+- Anything to the reporting routes themselves, and whatever the application's own `ignore` option says.
+
+A failed request is filed by its route: the first of `routes` its path matches (`/contests/:slug`), or its path, whose digits and ids the server folds. Without a pattern, a slug makes each path its own fault.
+
+### Requests that never got an answer
+
+A request that got no answer (a dropped connection, a gateway that never answered, a cold start that outlasted the wait) is invisible to the server, which answered nothing and so filed nothing. The reporter's connection watch holds each such failure for two seconds and decides when that window closes, with everything the page went through meanwhile, because most of them are the page's life rather than a fault:
+
+| Rule | Why |
+|---|---|
+| Failures in one window are one report. One alone is `browser.connection`, by its route and whether it timed out or lost its connection; two or more are one `browser.connection.lost`, fingerprinted on its kind alone, saying how many of each and listing the first eight routes | A laptop waking up fails every request it had in flight |
+| A lost connection within two seconds either side of `pagehide`, `beforeunload`, the tab being hidden, or going offline or online is left out, and nothing at all is reported while `navigator.onLine` is false | Firefox reports a request a leaving page abandoned as the same network error a real failure gives, sometimes before `pagehide`, which is why the window decides and not the failure |
+| A timeout is left out when its whole wait saw a lifecycle event, the tab hidden, or a heartbeat (one a second, on `performance.now()`) more than five seconds late | A hidden tab does not keep its timers, and a stopped page (a debugger, a sandbox scanning a link, a suspended machine) fires every overdue timer at once when it runs again. A lost connection is still reported in both cases |
+| A read sent within two seconds of showing a tab hidden for five minutes or more is left out, however it fails | Such a tab re-requests everything at once, often before the network under it is back. The absence is measured on `Date.now()`, which a sleeping machine still advances; the request is judged by when it was sent. Writes, and anything sent later, are reported, because nothing else would |
+
+The framework client waits `CLIENT_TIMEOUT` (25 seconds) for an answer: under the server's 30-second request timeout, so the two never give up on one request together, and past the two holds a healthy request meets (Chrome pinging an HTTP/2 connection idle for ten seconds before reusing it, and a cold start holding requests until its instance is ready), which ky's default ten seconds would report as faults that never were. `untimedUploads`, an `init` hook the framework client runs first, lets a request whose body is a file wait as long as its bytes take; an application's own clients take both.
+
+### After a deploy
+
+A tab still running the previous build asks for a lazy route's chunk the deploy removed, and every open tab would file it after every deploy. `errorReporter.lazyWithReload(load)` is React's `lazy` with that handled: a chunk that fails to load reloads the page once onto the deployed build and reports nothing while it does, remembering for the session which build reloaded so it cannot loop. A chunk that fails again on a build that already reloaded is reported: the deploy really lacks the file. One that fails where no reload can help (offline, or with the site's storage blocked) is shown by the error boundary and not reported.
+
+The server drops a chunk failure whose report names a build other than the one it serves, read from beside the source maps (below), because tabs and crawlers replay older bundles: a crawler fetching a page's previous build is the common case. A report from a bundle that named no build, or to a server that knows none, is filed.
+
+### On the server
+
+`errors_router` serves `POST /reporting/errors`, which takes a report from any browser, signed in or not, under the `ErrorReports` budget (thirty an hour per client) and a 64 KiB body. It answers `202` whether the report was counted, filed, or left out: a browser does nothing with the difference, and a stranger probing which faults exist learns nothing from it.
+
+**Every rule holds on the server too.** The endpoint is public and a tab still running last month's bundle sends whatever that bundle says, so before a stack is mapped or anything is counted, the server leaves out what is no fault of the application's. The browser's copy only saves the request; `anubis/tests/fixtures/reporting/verdicts.json` holds the cases both copies run.
+
+| A report | Then |
+|---|---|
+| `Script error.` with no stack, or a `ResizeObserver loop` notice | Left out: the browser talking |
+| At least one injected frame, and none of the application's | Left out |
+| An injected frame beside one of the application's | Filed: injected code can break the application's |
+| No frame, or no stack | Filed: nothing places it outside the application's code |
+| A rejection that is exactly `Object Not Found Matching Id:<n>, MethodName:<name>, ParamCount:<n>`, named `Error` or nothing, with no stack | Left out: CefSharp, the Chromium .NET desktop applications embed (and email security scanners open links in), rejecting a call to an object its host tore down. Anything else carrying those words is filed |
+| A rejection that is ky's `HTTPError`, `NetworkError`, or `TimeoutError`, by ky's own words | Left out |
+| A chunk that failed to load, naming a build other than the deployed one | Left out |
+
+A frame is injected when its scheme is any browser extension's (`[a-z][a-z0-9+.-]*-extension://`, which covers `ms-browser-extension://` with the rest), read from the stack and the component stack alike. Where the deployment declares `IntakeBuilder::inline_script_forbidden` (and the browser `inlineScriptForbidden`), a frame located at **the page's own path** is injected too: under a content security policy that runs script from files alone (no `'unsafe-inline'`, nonce, or hash), code there is something else's, a cookie-banner autoclicker or an automation tool. It is matched by the page's path alone, so a report from a page the visitor reached after the injection is still filed, which is the safe direction. Declare it only where the framework's own policy governs the page, as the starter does when its server serves the single-page application; it is off by default.
+
+| Kind | Fingerprinted on |
+|---|---|
+| `browser.error`, `browser.rejection`, `browser.render` | The message and the first three frames of the stack, **after** the stack is mapped back to source and written one way whichever browser sent it |
+| `browser.request` | The method and the route the application named, or the path, normalized, so a route over many ids is one fault and the `5xx` statuses one family |
+| `browser.connection` | The method, the route or path, and whether it timed out or lost its connection |
+| `browser.connection.lost` | Its kind alone |
+
+**What an issue says about a browser's report.** A report must be enough to act on without asking anybody:
+
+| Fact | From |
+|---|---|
+| Page | The page's path and its query, every value masked but `kept_query_parameters`' |
+| Route, Query | A failed request's route pattern and masked query |
+| Build | The bundle's build |
+| Server build | `IntakeBuilder::server_build`, the build the server runs, beside which a stale tab's bundle stands out |
+| Browser | The request's `User-Agent`, the one thing here the page did not write |
+| Account | The signed-in account's id, the label every report naming an account uses. Never an address |
+| Request id | The report's own request, which finds its log lines |
+| Received, Instance started | When the report arrived, and when the receiving instance came up: a lost connection received seconds after its instance started is about a cold start, which nothing else records |
+
+The server masks the page's and a request's query with its own list (`IntakeBuilder::kept_query_parameters`), which is the one that counts: a stale or foreign bundle cannot skip it. A message, a stack, and every signature stay query-free. These are a browser report's own facts; a server's `Build` and `Revision` reach a report through `Reporter::with_fact`, which a browser's report, recorded straight through `record`, does not pass, so `Server build` is how it names the server's.
+
+**A fault nobody has seen is bounded twice.** Every new fingerprint is a row and may become an issue, and the hourly ceiling of ten issues is shared with the server's own faults, so a stranger inventing stacks must not be able to take it. A known fault is always counted. A new one is recorded only while every browser together has introduced fewer than `new_browser_faults_per_hour` this hour (`DEFAULT_NEW_BROWSER_FAULTS`, five, read with `new_since`) and then only while its client has introduced fewer than `new_faults_per_client_per_hour` (`DEFAULT_NEW_FAULTS_PER_CLIENT`, three, charged to `Budget::NewErrorReports`), so a report the window turns away never spends its client's share. Both are decided, and the report recorded, under an advisory lock, so reports arriving together cannot all pass one count. By default the window is half the ceiling and the server keeps the other half; an application raising it to the ceiling or past gives that up, which the intake warns about at boot, and a client's share above the window is refused at boot. A genuine breakage with more distinct faults than the window is heard in the next hour. The window is one pool for every browser, which is its cost: anybody who fills it with invented faults each hour keeps a real breakage that hour from being filed (its occurrences are still answered `202`, and logged as dropped). An application that would rather hear every signed-in account's faults raises the window, and pays for it in issue slots.
+
+### Readable stacks without publishing source maps
+
+A minified frame names `index-1a2b3c.js`, line 1, column 48213, and a function called `Xe`: nothing anyone can read, and a new fingerprint with every build. So the build keeps its maps and the server reads them:
+
+1. `anubisBuild({ build })` from `@jalapenolabs/anubis/vite` names the build after the release and when it was built (`0.1.0+lx3k9a2b`), so two deploys of one release are two builds however rarely the version is bumped, and defines it as `import.meta.env.ANUBIS_BUILD` for the reporter, sets `build.sourcemap` to `'hidden'` (the bundle names no map, so a browser never asks for one), then moves every `.map` the build wrote out of `dist/` into `sourcemaps/` beside it, keeping its relative path, and writes the build's name there as `build.txt`. Nothing serves that directory, so the application's source is never published with its bundle. Once every plugin has written, it searches `dist/` again and **fails the build** if a map is there, so a later step adding one back is caught at build time.
+2. The server is told where they are with `SOURCE_MAPS_DIR`, and `SourceMaps::open` indexes them once at boot by the name of the script each describes, and reads `build.txt` as the deployed build. A frame is looked up by its script's **file name**, in that index only, so nothing a browser sends becomes a path on the server, and an extension's frame is never looked up.
+3. Each frame the maps know is rewritten as `at src/pages/Settings.tsx:42:7` before the report is fingerprinted. A mapped frame names no function: the name a map holds at a position is the identifier written there (`Error`, for a `throw new Error(..)`), not the function the frame is in. Only a source's path, line, and column leave a map; its `sourcesContent` stays on the server.
+
+A frame the maps cannot place (a browser still running the previous deploy's bundle, a deployment without `SOURCE_MAPS_DIR`) is filed as the browser sent it, its function name left out of the fingerprint because a minified name changes with every build, and so is a bundle's build hash wherever a signature still names one (`index-Dosbp4Bq.js`, base64 rather than the hex normalizing masks), a lazy chunk that failed to load included.
+
+Parsing a map is the one costly thing here, and the stack is a stranger's, so every bound is on what one report may ask for, past which its frames are filed as sent: at most three scripts (`MAX_SCRIPTS_PER_REPORT`) and thirty frames (`MAX_FRAMES_PER_REPORT`), its stack and component stack together. Maps are parsed **one at a time for the whole process**, on the blocking pool password hashing shares, so concurrent reports can never park it; a report waits at most two seconds (`PARSE_WAIT`) for its turn. At most 32 parsed maps are kept (`MAX_PARSED_MAPS`), the least recently used let go first, and a parser that panics leaves its script's frames as sent.
+
+In development Vite serves unbundled modules, so the stacks are already readable and nothing is mapped.
+
+## Feedback and bug reports
+
+`user_reports_router` serves `POST /reporting/user-reports`, which takes what a person writes: `{ "kind": "feedback" | "bug", "message", "page", "build", "email", "turnstile_token" }`, the page's query masked as a fault report's is, at most 5,000 characters of message (`USER_REPORT_LIMIT`), under the `UserReports` budget (ten an hour per client). It answers `202` with the report's id. In `@jalapenolabs/anubis` it is `api.sendUserReport(..)`; the starter's account menu opens a form for it.
+
+| Who sends it | Then |
+|---|---|
+| A signed-in account | The report is the account's, and a reply goes to the account's own address. No Turnstile |
+| Someone not signed in | The report must carry a Cloudflare Turnstile token, verified with the `TURNSTILE_SECRET_KEY` the credentials store holds before anything is stored. `email`, when given, is where a reply goes |
+
+Every refusal carries a code a form branches on: `turnstile_required` (`400`, no token), `turnstile_failed` (`400`, Cloudflare refused the token), `turnstile_unavailable` (`503`, Cloudflare could not be asked or refused the secret itself), and `turnstile_unconfigured` (`503`, no secret is stored, so only accounts may report). **Turnstile fails closed**: whatever stops a token being verified refuses the report, and a signed-in report never depends on it. An account still on an operator's temporary password reports as someone not signed in, so the form stays the way such a person says they are stuck.
+
+| Where | What it holds |
+|---|---|
+| `user_reports` | What they wrote, as they wrote it; the page, the build, and the browser; the account, or the address someone not signed in left |
+| The issue | What they wrote, redacted, in a block that cannot be closed early; the page, the build, the browser; the account's id. **Never an address** |
+| The staff channels | `user_report.submitted`, with the message, the page, the build, and the account's id, redacted as every message is. `IntakeBuilder::announce_user_reports_without_message` (or `NewUserReport::announced_without_message`) leaves the message out, for channels that go to a third party that keeps what it is sent, or are read by agents; the issue still quotes it |
+
+`submit_user_report` stores a report, queues its `FileUserReport`, and emits `user_report.submitted`, in one transaction, and is a library call too: an application with a form of its own calls it after its own checks. Each report becomes an issue of its own, labelled `bug` or `feedback`; nothing is deduplicated, because two people writing about one problem have told the team two things. Filing runs on its own `user_reports` queue, so a worker wired before user reports existed leaves them waiting rather than dead-lettering them, and follows a fault's rules, with `filed` for `open`: nothing configured is `unconfigured` (the report is kept, and was announced, but is not filed later: a person's report has no next occurrence to file it, so an operator reads what arrived before the tracker was configured with `recent_user_reports`), a refusal is `failed` with the tracker's words, and an outage fails the job, which tries twenty times, about seven hours, because no later occurrence will file the report again. A job that runs out sits in `dead_jobs` with its row still `queued`. The job marks the row `create_unconfirmed` before it asks, and a later attempt searches for an open issue carrying the report's id before creating, as a fault's filing searches for its fingerprint. `recent_user_reports` reads the latest for an operator's screen.
+
+### Turnstile
+
+| Credential | Kind | What |
+|---|---|---|
+| `TURNSTILE_SITE_KEY` | Public setting | The widget's site key, served to browsers at `/platform/public-settings` |
+| `TURNSTILE_SECRET_KEY` | Secret | What a token is verified with. Its check asks Cloudflare with a token that can never pass: a good secret is refused for the token, a bad one for itself |
+
+A secret Cloudflare refuses in use is recorded against the credential, which warns operators the first time, exactly as a refused GitHub token is. Cloudflare's [test keys](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) (`1x0000000000000000000000000000000AA` always passes) stand in during development.
+
+A page rendering the widget loads Cloudflare's script and frame, which the content security policy refuses until the deployment names them: `CSP_ALLOWED_SOURCES="script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com"` (see [server.md](server.md#extending-it)). The starter's form is for signed-in accounts and renders no widget.
 
 ## What a report says about its request
 
@@ -139,10 +324,16 @@ A request's query is decoded before it is masked, because a query spells an addr
 
 A fine-grained personal access token scoped to one repository with **Issues: read and write** is all `GitHub` needs. Every request pins API version `2022-11-28`. A `401`, a `404`, a `410`, and a `403` without a spent rate limit are refusals, in words an operator can act on; a `5xx`, a `429`, and a rate-limited `403` are outages the queue retries. Only a refusal of the token itself (the `401` and the `403`) is recorded against it through `Credentials::record`, with every write GitHub accepts, naming the token used so a token replaced in between is neither blamed nor credited. `GitHub::with_api_root` points it at GitHub Enterprise or at a test's fake.
 
-## The rate limit budget
+## The rate limit budgets
 
-`rate_limit::Budget::ErrorReports`, thirty an hour per client, is for an endpoint a browser reports through without a session. Bounding how many new fingerprints a stranger may introduce is the application's decision; `reporting::seen` and `reporting::new_since` are what it is decided with.
+| Budget | Per client | On |
+|---|---|---|
+| `ErrorReports` | 30 an hour | `POST /reporting/errors` |
+| `NewErrorReports` | 3 an hour, or the intake's `new_faults_per_client_per_hour` | A browser fault nobody has seen, charged by the handler alone |
+| `UserReports` | 10 an hour | `POST /reporting/user-reports` |
+
+An application serving an endpoint of its own for browser reports bounds new fingerprints the same way, with `reporting::seen` and `reporting::new_since`.
 
 ## Migrations
 
-`error_reports` is a framework table, applied by `run_pending_migrations`. The framework's migrations and an application's share one version table, so a framework migration's version must never equal any application migration's version.
+`error_reports` and `user_reports` are framework tables, applied by `run_pending_migrations`. The framework's migrations and an application's share one version table, so a framework migration's version must never equal any application migration's version.

@@ -83,6 +83,8 @@ export type {
   TotpEnrollment,
   User,
   UserEnvelope,
+  UserReportKind,
+  UserReportRequest,
   WalletEntriesPage,
   WalletEntry,
   WalletEntryKind,
@@ -148,6 +150,14 @@ export type {
   StreamFrame,
 } from './realtime/protocol'
 export type { RealtimeClientOptions } from './realtime/RealtimeClient'
+export type {
+  BrowserErrorKind,
+  BrowserErrorReport,
+  ErrorReporter,
+  ErrorReporterOptions,
+  FailedRequest,
+} from './reporting/createErrorReporter'
+export type { NoAnswer, UnansweredRequest } from './reporting/connectionWatch'
 
 // Fields
 export { BooleanField } from './fields/BooleanField'
@@ -190,6 +200,15 @@ export { RealtimeProvider, useOptionalRealtime, useRealtime } from './react/Real
 export { useChannel } from './react/useChannel'
 export { useEventStream } from './react/useEventStream'
 
+// Error and user reports
+export { ErrorReportingBoundary } from './reporting/ErrorReportingBoundary'
+export {
+  MAX_REPORTS_PER_PAGE_LOAD,
+  createErrorReporter,
+} from './reporting/createErrorReporter'
+export { CHUNK_FAILURE } from './reporting/lazyWithReload'
+export { CLIENT_TIMEOUT, untimedUploads } from './api/frameworkClient'
+
 // Notifications
 export { NotificationBell } from './react/NotificationBell'
 export { NOTIFICATIONS_PAGE_SIZE, useNotifications } from './react/useNotifications'
@@ -218,6 +237,10 @@ export {
   LEGAL_ACCEPTANCE_REQUIRED,
   LEGAL_VERSION_OUTDATED,
   PASSWORD_CHANGE_REQUIRED,
+  TURNSTILE_FAILED,
+  TURNSTILE_REQUIRED,
+  TURNSTILE_UNAVAILABLE,
+  TURNSTILE_UNCONFIGURED,
   getApiErrorCode,
   getApiErrorMessage,
   getRetryAfterSeconds,

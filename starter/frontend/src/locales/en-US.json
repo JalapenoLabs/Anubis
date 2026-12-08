@@ -848,5 +848,31 @@
     "signUp": {
       "agreementRequired": "Agree to the documents above to create your account"
     }
+  },
+  "crash": {
+    "title": "Something went wrong",
+    "body": "This page hit an error, and the team has been told.",
+    "reload": "Reload the page"
+  },
+  "feedback": {
+    "menuItem": "Send feedback",
+    "title": "Send feedback",
+    "kindLabel": "What is this about?",
+    "kinds": {
+      "feedback": "Feedback",
+      "bug": "Report a bug"
+    },
+    "messageLabel": {
+      "feedback": "What's on your mind?",
+      "bug": "What went wrong?"
+    },
+    "send": "Send",
+    "signedOut": "Your session ended. Your report is saved here for when you are back.",
+    "signIn": "Sign in again",
+    "sent": {
+      "feedback": "Thank you. The team has your feedback.",
+      "bug": "Thank you. The team has your report."
+    },
+    "done": "Done"
   }
 }

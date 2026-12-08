@@ -223,7 +223,7 @@ CORS_ALLOWED_ORIGINS=https://app.example.com,https://admin.example.com
 
 Each entry must be a bare `scheme://host[:port]`: no path, no query, no credentials, and no wildcard. Entries are validated and normalized at startup, so a typo fails the boot rather than the first cross-origin call. `https://*.example.com` is rejected rather than stored, because CORS has no notion of subdomain matching and a rule that can never match is worse than an error.
 
-Allowed requests may carry `Authorization`, `Content-Type` and `X-Reported-Location` (see [client origin](#client-origin)), and use the standard methods. Preflights are cached for ten minutes.
+Allowed requests may carry `Authorization`, `Content-Type` and `X-Reported-Location` (see [client origin](#client-origin)), use the standard methods, and may read `x-request-id`, which ties a failure to the server's log line and tells the browser's error reporter which `5xx` the application answered itself. Preflights are cached for ten minutes.
 
 **Credentials are never allowed.** The cross-origin consumer this exists for is the public `/api/v1` surface, which authenticates with a bearer token the caller attaches deliberately. Session cookies stay same-origin, where `SameSite=Lax` already keeps them. That also removes the classic footgun in one stroke: there is no combination of settings here that pairs credentials with a permissive origin, because there are neither credentials nor a wildcard.
 
@@ -238,6 +238,7 @@ Allowed requests may carry `Authorization`, `Content-Type` and `X-Reported-Locat
 | `CSP_ALLOWED_SOURCES` | unset | Sources added to the content security policy, per directive |
 | `TRUSTED_PROXY_HEADER` | unset | Forwarding header naming the client address; see [rate limiting](api.md#rate-limiting) |
 | `SPA_DIR` | unset | Directory of built frontend assets; see [architecture](architecture.md#deployment) |
+| `SOURCE_MAPS_DIR` | unset | Directory of the frontend build's source maps, which nothing serves; see [reporting](reporting.md#readable-stacks-without-publishing-source-maps) |
 | `SESSION_STORE` | `postgres` | Where sessions are kept, `postgres` or `redis`; `redis` requires `REDIS_URL`. See [sessions](sessions.md) |
 
 The timeout, the drain window, and the readiness timeout are constants rather than variables. They are properties of the deployment shape the framework targets, and a knob per timeout is a knob nobody tunes correctly and everybody has to understand. The one thing an application may say about the timeout is which routes it does not apply to, and only because an upload's duration is not the server's to bound.

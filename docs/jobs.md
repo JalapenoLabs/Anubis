@@ -91,6 +91,7 @@ Both tables are ordinary Postgres tables and are meant to be queried:
 | `anubis::billing::RechargeWallet` | `billing` | Charges a wallet's saved card for its armed auto-recharge, reading Stripe back first so a lost answer is never charged twice. See [billing.md](billing.md#auto-recharge) |
 | `anubis::credentials::CheckCredentials` | `credentials` | The daily pass: checks every stored credential that declares a check, warns operators about expiries, and queues the next pass a day later. See [credentials.md](credentials.md#checks-and-expiry) |
 | `anubis::reporting::FileErrorReport` | `error_reports` | Files one fault as an issue in the configured tracker. See [reporting.md](reporting.md) |
+| `anubis::reporting::FileUserReport` | `user_reports` | Files one person's feedback or bug report as an issue of its own, trying for about seven hours through a tracker outage. See [reporting.md](reporting.md#feedback-and-bug-reports) |
 | `anubis::staff_channels::DeliverStaffChannel` | `staff_channels` | Posts one message to one staff channel, paced to its service and a burst folded into one summary, then queues the channel's next run. See [staff-channels.md](staff-channels.md#delivery) |
 | `anubis::notifications::PingRecipient` | `notifications` | Publishes the realtime ping that tells one recipient's browsers to refetch their inbox, after the transaction that wrote the notification committed. See [notifications.md](notifications.md#realtime) |
 

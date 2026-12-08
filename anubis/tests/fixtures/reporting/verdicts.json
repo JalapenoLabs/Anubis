@@ -1,0 +1,241 @@
+{
+  "about": "Which browser reports are filed and which are left out as no fault of the application's. The server (anubis::reporting::browser) and the browser's reporter (@jalapenolabs/anubis) both run every case, so the two copies of each rule cannot drift. The deployment forbids inline script and runs build 1.4.0. A server_only case needs what only the server knows: the deployed build.",
+  "deployment": {
+    "inline_script_forbidden": true,
+    "deployed_build": "1.4.0"
+  },
+  "cases": [
+    {
+      "name": "an ordinary error in the application's code",
+      "filed": true,
+      "report": {
+        "kind": "error",
+        "message": "TypeError: x is undefined",
+        "stack": "TypeError: x is undefined\n    at Xe (https://app.example.com/assets/index-Dosbp4Bq.js:1:4821)",
+        "page": "/dashboard"
+      }
+    },
+    {
+      "name": "an error with no stack, which nothing places outside the application",
+      "filed": true,
+      "report": { "kind": "rejection", "message": "boom", "page": "/dashboard" }
+    },
+    {
+      "name": "a cross-origin script error the browser stripped",
+      "filed": false,
+      "report": { "kind": "error", "message": "Script error.", "page": "/dashboard" }
+    },
+    {
+      "name": "a ResizeObserver notice",
+      "filed": false,
+      "report": {
+        "kind": "error",
+        "message": "ResizeObserver loop completed with undelivered notifications.",
+        "page": "/dashboard"
+      }
+    },
+    {
+      "name": "a Chrome extension's frames alone",
+      "filed": false,
+      "report": {
+        "kind": "error",
+        "message": "TypeError: Cannot read properties of null",
+        "stack": "TypeError: Cannot read properties of null\n    at c (chrome-extension://abcdefghijklmnop/content.js:10:5)\n    at chrome-extension://abcdefghijklmnop/content.js:2:1",
+        "page": "/dashboard"
+      }
+    },
+    {
+      "name": "a legacy Edge extension's frame, a scheme no list names",
+      "filed": false,
+      "report": {
+        "kind": "error",
+        "message": "Error: boom",
+        "stack": "Error: boom\n    at ms-browser-extension://abc/script.js:1:2",
+        "page": "/dashboard"
+      }
+    },
+    {
+      "name": "a Firefox extension's frame",
+      "filed": false,
+      "report": {
+        "kind": "rejection",
+        "message": "Error: boom",
+        "stack": "c@moz-extension://0f9e8d7c/content.js:10:5",
+        "page": "/dashboard"
+      }
+    },
+    {
+      "name": "an extension's frame beside the application's, which injected code can break",
+      "filed": true,
+      "report": {
+        "kind": "error",
+        "message": "TypeError: x is undefined",
+        "stack": "TypeError: x is undefined\n    at c (chrome-extension://abcdefghijklmnop/content.js:10:5)\n    at Xe (https://app.example.com/assets/index-Dosbp4Bq.js:1:4821)",
+        "page": "/dashboard"
+      }
+    },
+    {
+      "name": "an extension's frame found only in the component stack",
+      "filed": false,
+      "report": {
+        "kind": "render",
+        "message": "Error: boom",
+        "component_stack": "\n    at Widget (chrome-extension://abcdefghijklmnop/widget.js:3:7)",
+        "page": "/dashboard"
+      }
+    },
+    {
+      "name": "script injected inline, located at the page's own path",
+      "filed": false,
+      "report": {
+        "kind": "error",
+        "message": "TypeError: document.querySelector(...) is null",
+        "stack": "TypeError: document.querySelector(...) is null\n    at https://app.example.com/settings/profile:12:5",
+        "page": "/settings/profile?tab=security"
+      }
+    },
+    {
+      "name": "script injected inline on the root page",
+      "filed": false,
+      "report": {
+        "kind": "error",
+        "message": "Error: boom",
+        "stack": "Error: boom\n    at https://app.example.com/:3:9",
+        "page": "/"
+      }
+    },
+    {
+      "name": "a frame at another page's path, where the visitor navigated after the injection",
+      "filed": true,
+      "report": {
+        "kind": "error",
+        "message": "Error: boom",
+        "stack": "Error: boom\n    at https://app.example.com/settings/profile:12:5",
+        "page": "/dashboard"
+      }
+    },
+    {
+      "name": "an inline frame beside the application's",
+      "filed": true,
+      "report": {
+        "kind": "error",
+        "message": "Error: boom",
+        "stack": "Error: boom\n    at https://app.example.com/dashboard:12:5\n    at Xe (https://app.example.com/assets/index-Dosbp4Bq.js:1:4821)",
+        "page": "/dashboard"
+      }
+    },
+    {
+      "name": "CefSharp's bridge rejecting, named nothing",
+      "filed": false,
+      "report": {
+        "kind": "rejection",
+        "message": "Object Not Found Matching Id:3, MethodName:update, ParamCount:4",
+        "page": "/sign-in"
+      }
+    },
+    {
+      "name": "CefSharp's bridge rejecting, named Error",
+      "filed": false,
+      "report": {
+        "kind": "rejection",
+        "message": "Error: Object Not Found Matching Id:11, MethodName:$refresh_1, ParamCount:0",
+        "page": "/sign-in"
+      }
+    },
+    {
+      "name": "CefSharp's words with a stack, which are something else",
+      "filed": true,
+      "report": {
+        "kind": "rejection",
+        "message": "Error: Object Not Found Matching Id:3, MethodName:update, ParamCount:4",
+        "stack": "Error: Object Not Found Matching Id:3, MethodName:update, ParamCount:4\n    at Xe (https://app.example.com/assets/index-Dosbp4Bq.js:1:4821)",
+        "page": "/sign-in"
+      }
+    },
+    {
+      "name": "CefSharp's words inside a longer message",
+      "filed": true,
+      "report": {
+        "kind": "rejection",
+        "message": "Error: retrying after Object Not Found Matching Id:3, MethodName:update, ParamCount:4",
+        "page": "/sign-in"
+      }
+    },
+    {
+      "name": "CefSharp's words thrown rather than rejected",
+      "filed": true,
+      "report": {
+        "kind": "error",
+        "message": "Object Not Found Matching Id:3, MethodName:update, ParamCount:4",
+        "page": "/sign-in"
+      }
+    },
+    {
+      "name": "a 4xx the page forgot to catch",
+      "filed": false,
+      "report": {
+        "kind": "rejection",
+        "message": "HTTPError: Request failed with status code 404 Not Found: GET https://app.example.com/account/teams/42",
+        "stack": "HTTPError: Request failed with status code 404 Not Found: GET https://app.example.com/account/teams/42\n    at Xe (https://app.example.com/assets/index-Dosbp4Bq.js:1:4821)",
+        "page": "/teams/42"
+      }
+    },
+    {
+      "name": "a lost connection the page forgot to catch, which the connection report decides on",
+      "filed": false,
+      "report": {
+        "kind": "rejection",
+        "message": "NetworkError: Request failed due to a network error: GET https://app.example.com/account/teams",
+        "page": "/teams"
+      }
+    },
+    {
+      "name": "a ky timeout the page forgot to catch",
+      "filed": false,
+      "report": {
+        "kind": "rejection",
+        "message": "TimeoutError: Request timed out: GET https://app.example.com/account/slow",
+        "page": "/teams"
+      }
+    },
+    {
+      "name": "a timeout a plain fetch met, which no request report saw",
+      "filed": true,
+      "report": {
+        "kind": "rejection",
+        "message": "TimeoutError: signal timed out",
+        "page": "/teams"
+      }
+    },
+    {
+      "name": "a chunk from the build before the deployed one",
+      "filed": false,
+      "server_only": true,
+      "report": {
+        "kind": "rejection",
+        "message": "TypeError: Failed to fetch dynamically imported module: https://app.example.com/assets/Settings-BxR3kL9q.js",
+        "page": "/settings",
+        "build": "1.3.0"
+      }
+    },
+    {
+      "name": "a chunk the deployed build itself lacks",
+      "filed": true,
+      "report": {
+        "kind": "rejection",
+        "message": "TypeError: Failed to fetch dynamically imported module: https://app.example.com/assets/Settings-BxR3kL9q.js",
+        "page": "/settings",
+        "build": "1.4.0"
+      }
+    },
+    {
+      "name": "a chunk from a bundle that never named its build",
+      "filed": true,
+      "report": {
+        "kind": "rejection",
+        "message": "TypeError: error loading dynamically imported module: https://app.example.com/assets/Settings-BxR3kL9q.js",
+        "page": "/settings"
+      }
+    }
+  ]
+}
