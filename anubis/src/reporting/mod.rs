@@ -83,7 +83,7 @@ mod store;
 use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -91,7 +91,7 @@ use tokio::sync::mpsc;
 use crate::db::DbPool;
 
 #[doc(inline)]
-pub use capture::{ErrorLayer, install_panic_hook, instrument};
+pub use capture::{ErrorLayer, install_panic_hook, instrument, report_as};
 #[doc(inline)]
 pub use filing::{
     FileErrorReport, FiledIssue, Filer, NewIssue, Tracker, TrackerError, TrackerFuture,
@@ -104,6 +104,8 @@ pub use issue::{clip, title};
 pub use redact::redact;
 // The staff channels mask a structured payload's secret-named values with it.
 pub(crate) use redact::is_secret_name;
+// The request span logs a query only as this masks it.
+pub(crate) use redact::redact_query;
 #[doc(inline)]
 pub use store::{
     ErrorReport, MAX_ISSUES_PER_WINDOW, Outcome, State, new_since, recent, record, seen,
@@ -137,6 +139,18 @@ pub const MAX_FACTS: usize = 20;
 /// more would keep text nobody can see.
 pub const DETAIL_LIMIT: usize = 8_000;
 
+/// Most facts a [`Reporter`] adds to every report it files.
+///
+/// A reporter's facts are always kept, so they take their room from each
+/// report's own: five leaves a report fifteen rows of its own, which is more
+/// than any one fault needs. The build and the deployment's revision are the
+/// two an application is expected to add.
+pub const MAX_REPORTER_FACTS: usize = 5;
+
+/// The request span field naming the source a request's faults are filed
+/// under, when its routes named one through [`report_as`].
+pub(crate) const SOURCE_FIELD: &str = "reporting.source";
+
 /// How many reports a [`Reporter`] holds before it starts dropping them.
 ///
 /// The channel between a panic hook or a log line and the database. A thousand
@@ -155,9 +169,15 @@ const MAX_FLAGGED_REQUESTS: usize = 4_096;
 /// Which part of the application noticed.
 ///
 /// An enum rather than a string because it is half of every fingerprint, and a
-/// typo would silently split one fault into two.
+/// typo would silently split one fault into two. **A stored name never
+/// changes**: it is hashed into every fingerprint recorded under it, so
+/// renaming one would file every open fault from that source again.
+///
+/// Non-exhaustive, because an application grows new halves: match it with a
+/// wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Source {
     /// The process serving requests, including its background jobs.
     Server,
@@ -165,9 +185,25 @@ pub enum Source {
     Browser,
     /// A process doing background work of its own, such as a rating worker.
     Worker,
+    /// A request to an MCP endpoint: a connected client acting for a person,
+    /// rather than the person's browser. [`crate::mcp::router`] marks its
+    /// requests so through [`report_as`].
+    Mcp,
+    /// A proxy carrying a sandboxed process's outbound requests, such as the
+    /// one between a rating worker's model and the model's vendor.
+    Egress,
 }
 
 impl Source {
+    /// Every source.
+    const ALL: [Self; 5] = [
+        Self::Server,
+        Self::Browser,
+        Self::Worker,
+        Self::Mcp,
+        Self::Egress,
+    ];
+
     /// The name stored on the row and shown in an issue title.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -175,7 +211,16 @@ impl Source {
             Self::Server => "server",
             Self::Browser => "browser",
             Self::Worker => "worker",
+            Self::Mcp => "mcp",
+            Self::Egress => "egress",
         }
+    }
+
+    /// The source a stored name stands for, or `None` for a name no source
+    /// has.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|source| source.as_str() == name)
     }
 }
 
@@ -349,6 +394,26 @@ impl Report {
             detail: self.detail.clone(),
         }
     }
+
+    /// Appends a reporter's facts, which are kept whatever the report holds.
+    ///
+    /// The report's own last facts give way when it is full, because a
+    /// reporter's are what every report from it must carry (the build it ran),
+    /// and what gives way is the tail an event's fields fill. Room is made for
+    /// all of them first, so a label the report states itself is still there
+    /// afterwards: **the report's own fact wins**, because a report that names
+    /// a build knows which build it means, as a browser's report names its
+    /// bundle's rather than the server's.
+    fn stamped(mut self, reporter_facts: &[Fact]) -> Self {
+        self.facts
+            .truncate(MAX_FACTS.saturating_sub(reporter_facts.len()));
+        for fact in reporter_facts {
+            if !self.facts.iter().any(|own| own.label == fact.label) {
+                self.facts.push(fact.clone());
+            }
+        }
+        self
+    }
 }
 
 /// Hands reports to the database without ever making the caller wait.
@@ -356,7 +421,8 @@ impl Report {
 /// For code that cannot await or must not fail: a panic hook, a tracing layer,
 /// a worker deep inside a pass. [`Reporter::report`] pushes onto a bounded
 /// channel and returns; an [`Inbox`] drains it into [`record`]. Cheap to clone,
-/// and every clone feeds the same inbox.
+/// and every clone feeds the same inbox and carries the same
+/// [facts](Reporter::with_fact).
 #[derive(Clone)]
 pub struct Reporter {
     inner: Arc<Inner>,
@@ -371,6 +437,21 @@ struct Inner {
     /// Requests that logged an error, so a `500` they answer is not reported
     /// a second time. See [`instrument`].
     flagged: Mutex<HashSet<String>>,
+    /// Added to every report filed through any clone. See
+    /// [`Reporter::with_fact`].
+    facts: RwLock<Vec<Fact>>,
+}
+
+impl Inner {
+    fn new(source: Source, sender: Option<mpsc::Sender<Report>>) -> Self {
+        Self {
+            source,
+            sender,
+            dropped: AtomicU64::new(0),
+            flagged: Mutex::new(HashSet::new()),
+            facts: RwLock::new(Vec::new()),
+        }
+    }
 }
 
 impl Reporter {
@@ -383,12 +464,7 @@ impl Reporter {
     pub fn new(source: Source) -> (Self, Inbox) {
         let (sender, receiver) = mpsc::channel(INBOX_CAPACITY);
         let reporter = Self {
-            inner: Arc::new(Inner {
-                source,
-                sender: Some(sender),
-                dropped: AtomicU64::new(0),
-                flagged: Mutex::new(HashSet::new()),
-            }),
+            inner: Arc::new(Inner::new(source, Some(sender))),
         };
 
         (reporter.clone(), Inbox { receiver, reporter })
@@ -398,13 +474,74 @@ impl Reporter {
     #[must_use]
     pub fn disabled(source: Source) -> Self {
         Self {
-            inner: Arc::new(Inner {
-                source,
-                sender: None,
-                dropped: AtomicU64::new(0),
-                flagged: Mutex::new(HashSet::new()),
-            }),
+            inner: Arc::new(Inner::new(source, None)),
         }
+    }
+
+    /// Adds a labelled value to every report this reporter files.
+    ///
+    /// For what is true of the whole process rather than of one fault, such as
+    /// the build it runs and the revision it was deployed as, so that a report
+    /// the framework builds itself (an `ERROR` line, a panic, an unexplained
+    /// `500`) carries it too:
+    ///
+    /// ```
+    /// use anubis::reporting::{Reporter, Source};
+    ///
+    /// let (reporter, _inbox) = Reporter::new(Source::Server);
+    /// let reporter = reporter
+    ///     .with_fact("Build", "8fefac2")
+    ///     .with_fact("Revision", "benchmark-00042-xyz");
+    /// # drop(reporter);
+    /// ```
+    ///
+    /// **The facts are held by the reporter, not by this handle**, so every
+    /// clone carries them, including the clones already handed to
+    /// [`ErrorLayer`] and [`install_panic_hook`]. Capture can be installed first
+    /// thing, as it should be, and the build stamped once it has been read. A
+    /// second fact under the same label replaces the first, and a report that
+    /// states a fact under the same label itself keeps its own.
+    ///
+    /// A reporter's facts come after a report's own and are always kept: when
+    /// a report is full, its own last facts give way. At most
+    /// [`MAX_REPORTER_FACTS`]; past that a new label is dropped, with a
+    /// warning. A report recorded straight through [`record`] never passes
+    /// through a reporter, so it carries only the facts it was built with.
+    #[must_use]
+    pub fn with_fact(self, label: impl Into<String>, value: impl AsRef<str>) -> Self {
+        let fact = Fact {
+            label: label.into(),
+            value: clip(&redact(value.as_ref()), FACT_LIMIT),
+        };
+
+        // Decided under the lock and told after it, because a subscriber that
+        // reports what it logs would take the same lock to stamp the report.
+        let refused = {
+            let mut facts = self
+                .inner
+                .facts
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(held) = facts.iter_mut().find(|held| held.label == fact.label) {
+                held.value = fact.value;
+                None
+            } else if facts.len() < MAX_REPORTER_FACTS {
+                facts.push(fact);
+                None
+            } else {
+                Some(fact.label)
+            }
+        };
+
+        if let Some(label) = refused {
+            tracing::warn!(
+                reporting.fact = %label,
+                reporting.limit = MAX_REPORTER_FACTS,
+                "a reporter holds at most {{reporting.limit}} facts, so {{reporting.fact}} \
+                 was not added",
+            );
+        }
+        self
     }
 
     /// The source this process reports as.
@@ -419,11 +556,20 @@ impl Reporter {
     /// it; the inbox says how many it lost once it catches up. It does not log
     /// here, because this is called from inside a tracing layer and a panic
     /// hook, and a log line from either is a report about a report.
+    ///
+    /// The reporter's [facts](Reporter::with_fact) are added on the way.
     pub fn report(&self, report: Report) {
         let Some(sender) = &self.inner.sender else {
             return;
         };
 
+        let report = report.stamped(
+            &self
+                .inner
+                .facts
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         if sender.try_send(report).is_err() {
             self.inner.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -523,5 +669,128 @@ impl Inbox {
                 "an error report could not be recorded: {{error.message}}",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Fact, MAX_FACTS, MAX_REPORTER_FACTS, Report, Reporter, Source};
+
+    fn labelled(facts: &[Fact]) -> Vec<(&str, &str)> {
+        facts
+            .iter()
+            .map(|fact| (fact.label.as_str(), fact.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn every_source_reads_back_from_the_name_it_is_stored_under() {
+        // The three names faults were already counted under stay as they were:
+        // each is hashed into every fingerprint recorded with it.
+        assert_eq!(Source::Server.as_str(), "server");
+        assert_eq!(Source::Browser.as_str(), "browser");
+        assert_eq!(Source::Worker.as_str(), "worker");
+        assert_eq!(Source::Mcp.as_str(), "mcp");
+        assert_eq!(Source::Egress.as_str(), "egress");
+
+        for source in Source::ALL {
+            assert_eq!(Source::parse(source.as_str()), Some(source));
+        }
+        assert_eq!(Source::parse("Server"), None);
+        assert_eq!(Source::parse("api"), None);
+    }
+
+    #[test]
+    fn a_fact_added_later_reaches_every_clone_already_handed_out() {
+        let (reporter, mut inbox) = Reporter::new(Source::Server);
+        // What the tracing layer and the panic hook hold, taken at boot.
+        let captured = reporter.clone();
+        let _reporter = reporter
+            .with_fact("Build", "0000000")
+            .with_fact("Revision", "benchmark-00041")
+            .with_fact("Build", "8fefac2");
+
+        captured.report(Report::new(Source::Server, "panic", "boom").fact("Thread", "main"));
+
+        let report = inbox.receiver.try_recv().expect("the report is queued");
+        assert_eq!(
+            labelled(report.facts()),
+            [
+                ("Thread", "main"),
+                ("Build", "8fefac2"),
+                ("Revision", "benchmark-00041"),
+            ],
+            "a later fact under the same label replaces the first",
+        );
+    }
+
+    #[test]
+    fn a_reporter_holds_a_bounded_number_of_facts() {
+        let (reporter, mut inbox) = Reporter::new(Source::Worker);
+        let reporter = (0..=MAX_REPORTER_FACTS).fold(reporter, |reporter, index| {
+            reporter.with_fact(format!("Fact {index}"), "value")
+        });
+
+        reporter.report(Report::new(Source::Worker, "panic", "boom"));
+
+        let report = inbox.receiver.try_recv().expect("the report is queued");
+        assert_eq!(report.facts().len(), MAX_REPORTER_FACTS);
+    }
+
+    #[test]
+    fn a_reporters_facts_are_kept_when_a_report_is_full() {
+        let (reporter, mut inbox) = Reporter::new(Source::Server);
+        let reporter = reporter.with_fact("Build", "8fefac2");
+        let full = (0..MAX_FACTS).fold(
+            Report::new(Source::Server, "panic", "boom"),
+            |report, index| report.fact(format!("Field {index}"), "value"),
+        );
+
+        reporter.report(full);
+
+        let report = inbox.receiver.try_recv().expect("the report is queued");
+        let facts = labelled(report.facts());
+        assert_eq!(facts.len(), MAX_FACTS);
+        assert_eq!(facts.last(), Some(&("Build", "8fefac2")));
+        assert_eq!(
+            facts[MAX_FACTS - 2],
+            ("Field 18", "value"),
+            "the report's own last fact gave way, not its first",
+        );
+    }
+
+    #[test]
+    fn a_report_that_states_a_fact_itself_keeps_its_own() {
+        let (reporter, mut inbox) = Reporter::new(Source::Server);
+        let reporter = reporter
+            .with_fact("Build", "8fefac2")
+            .with_fact("Revision", "benchmark-00042");
+
+        // A browser's report names its bundle's build, which is not the
+        // server's.
+        reporter.report(
+            Report::new(Source::Browser, "browser.uncaught", "boom").fact("Build", "abc1234"),
+        );
+
+        let report = inbox.receiver.try_recv().expect("the report is queued");
+        assert_eq!(
+            labelled(report.facts()),
+            [("Build", "abc1234"), ("Revision", "benchmark-00042")],
+            "one row per label, the report's own first",
+        );
+    }
+
+    #[test]
+    fn a_reporters_fact_is_masked_like_any_other() {
+        let (reporter, mut inbox) = Reporter::new(Source::Server);
+        let reporter = reporter.with_fact("Deployed by", "ada@example.com");
+
+        reporter.report(Report::new(Source::Server, "panic", "boom"));
+
+        let report = inbox.receiver.try_recv().expect("the report is queued");
+        assert_eq!(
+            labelled(report.facts()),
+            [("Deployed by", "[redacted email]")]
+        );
     }
 }

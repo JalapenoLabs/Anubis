@@ -32,6 +32,12 @@ const DETAIL_LIMIT: usize = 8_000;
 /// full, and the comment is there to say how often, not to repeat it.
 const COMMENT_DETAIL_LIMIT: usize = 2_000;
 
+/// How an issue and its comments state a moment.
+///
+/// UTC, because the logs a reader matches it against are, and to the minute,
+/// because the request id is what finds the exact line.
+const MOMENT: &str = "%Y-%m-%d %H:%M UTC";
+
 /// The issue title: which half of the application, then what happened.
 #[must_use]
 pub fn title(source: Source, summary: &str) -> String {
@@ -52,6 +58,9 @@ pub(super) struct Opening<'a> {
     pub fingerprint: &'a str,
     pub occurrences: i64,
     pub sample: &'a Sample,
+    /// When the occurrence `sample` quotes happened: the row's
+    /// `last_seen_at`, which the upsert that stores a sample moves with it.
+    pub sampled_at: DateTime<Utc>,
     /// The product that filed it, named in the footer.
     pub product: &'a str,
     /// The closed issue this one replaces, when the fault came back.
@@ -74,6 +83,14 @@ pub(super) fn body(opening: &Opening<'_>) -> String {
     // Writing into a String cannot fail, so every result below is discarded
     // rather than propagated through a function that has nothing to report.
     let _ = writeln!(body, "{}\n", inline_code(&sample.summary));
+    // The sample is the latest occurrence rather than the first, so the body
+    // says which one it quotes: that moment is what a reader looks up in the
+    // logs.
+    let _ = writeln!(
+        body,
+        "The occurrence quoted here happened at {}.\n",
+        opening.sampled_at.format(MOMENT),
+    );
 
     if let Some(previous) = opening.recurrence_of {
         let _ = writeln!(
@@ -118,7 +135,7 @@ pub(super) fn recurrence_comment(
         comment,
         "Seen {since_reported} more {times} since this issue was last updated, {occurrences} \
          in all, most recently at {}.\n",
-        last_seen_at.format("%Y-%m-%d %H:%M UTC"),
+        last_seen_at.format(MOMENT),
     );
     let _ = writeln!(comment, "The latest occurrence:\n");
     let _ = writeln!(comment, "{}\n", inline_code(&sample.summary));
@@ -213,7 +230,7 @@ pub fn clip(value: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone, Utc};
+    use chrono::{DateTime, TimeZone, Utc};
 
     use super::{Opening, TITLE_LIMIT, body, clip, recurrence_comment, title};
     use crate::reporting::{Fact, Sample, Source};
@@ -229,6 +246,14 @@ mod tests {
         }
     }
 
+    /// When the quoted occurrence happened, to the second, which the body
+    /// states to the minute.
+    fn sampled_at() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 10, 6, 9, 30, 12)
+            .single()
+            .expect("a valid instant")
+    }
+
     fn render(sample: &Sample) -> String {
         body(&Opening {
             source: Source::Server,
@@ -236,6 +261,7 @@ mod tests {
             fingerprint: "abc123",
             occurrences: 4,
             sample,
+            sampled_at: sampled_at(),
             product: "the benchmark",
             recurrence_of: None,
         })
@@ -280,11 +306,25 @@ mod tests {
             fingerprint: "abc123",
             occurrences: 9,
             sample: &sample,
+            sampled_at: sampled_at(),
             product: "the benchmark",
             recurrence_of: Some(41),
         });
 
         assert!(body.contains("came back after #41 was closed"));
+    }
+
+    #[test]
+    fn the_body_says_when_the_occurrence_it_quotes_happened() {
+        let body = render(&sample("boom"));
+        let mut lines = body.lines().filter(|line| !line.is_empty());
+
+        assert_eq!(lines.next(), Some("`boom`"));
+        assert_eq!(
+            lines.next(),
+            Some("The occurrence quoted here happened at 2026-10-06 09:30 UTC."),
+            "the moment follows the summary it belongs to: {body}",
+        );
     }
 
     #[test]

@@ -52,6 +52,7 @@ pub fn router() -> Router {
     Router::new()
         .route("/operator/ledger", get(ledger).post(add_entry))
         .route("/operator/signed-in", get(signed_in))
+        .route("/operator/broken", get(broken))
 }
 
 /// Who the console admitted, and through which connected client if any.
@@ -87,6 +88,18 @@ async fn add_entry(
     )
     .await?;
     Ok(Json(json!({ "recorded": recorded })))
+}
+
+/// A route that fails the way an application's does: it logs why at `ERROR`
+/// and answers the generic `500`, so an error report has a fault to file from
+/// inside a dispatched request.
+async fn broken(operator: PlatformMember) -> Result<Json<Value>, ApiError> {
+    operator.require(Action::Read, "Ledger")?;
+    tracing::error!(
+        error.message = "relation \"ledger\" does not exist",
+        "the ledger could not be read: {{error.message}}",
+    );
+    Err(ApiError::internal())
 }
 
 /// A route only a browser session reaches, as changing a password is.
@@ -180,6 +193,7 @@ pub fn tools(routes: Router) -> Registry {
             }))
             .requires(SCOPE_READ),
         )
+        .tool(read_broken_ledger())
         .tool(Tool::new(
             "probe_abilities",
             "Say what this endpoint lets the calling client do.",
@@ -191,4 +205,18 @@ pub fn tools(routes: Router) -> Registry {
             },
         ))
         .routes(routes)
+}
+
+/// The tool that runs the console route that fails, so an error report has a
+/// dispatched route's fault to file.
+fn read_broken_ledger() -> Tool {
+    Tool::new(
+        "read_broken_ledger",
+        "Run the console route that fails.",
+        |call: ToolCall| async move {
+            call.dispatch_json(Method::GET, "/operator/broken", None)
+                .await
+        },
+    )
+    .requires(SCOPE_READ)
 }

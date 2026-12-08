@@ -35,6 +35,7 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
+use url::form_urlencoded;
 
 /// Every rule, in the order they are applied.
 ///
@@ -125,9 +126,66 @@ pub fn redact(text: &str) -> String {
         })
 }
 
+/// A URL's query, decoded and masked, as the request span logs it and a
+/// report quotes it.
+///
+/// **Decoded before it is masked**, because a query spells an address's `@`
+/// as `%40` and the email rule would let it pass. Then read as the pairs it
+/// is, and a credential's value is masked whole (see
+/// [`is_credential_parameter`]): decoding turns `+` into a space and the text
+/// rule stops at whitespace, so a password with a space in it would keep its
+/// second word. What is left goes through [`redact`] for every shape it knows.
+pub(crate) fn redact_query(query: &str) -> String {
+    let pairs: Vec<String> = form_urlencoded::parse(query.as_bytes())
+        .map(|(name, value)| {
+            if is_credential_parameter(&name) {
+                return format!("{name}=[redacted]");
+            }
+            format!("{name}={value}")
+        })
+        .collect();
+    redact(&pairs.join("&"))
+}
+
+/// Whether a query parameter named `name` carries a credential.
+///
+/// A secret's name, whole or as any part of a name split on `_`, `-` and `.`,
+/// because the text rule's word boundary never falls after an underscore and
+/// so lets `reset_token=` pass. And a code (an OAuth callback's `code`, a
+/// device's `user_code`), which the text rules leave alone for a different
+/// reason: a fault's message naming a code is a fingerprint, and masking it
+/// there would move every one. A query is never hashed, so it can afford to be
+/// stricter, at the cost of a `country_code` read as `[redacted]`. An OAuth
+/// `state` is kept: it is a nonce, spent by the time anything fails.
+fn is_credential_parameter(name: &str) -> bool {
+    is_secret_name(name)
+        || name
+            .split(['_', '-', '.'])
+            .any(|part| part.eq_ignore_ascii_case("code") || is_secret_name(part))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    use super::{redact, redact_query};
+
+    #[test]
+    fn a_query_is_decoded_before_it_is_masked() {
+        assert_eq!(
+            redact_query("email=a%40b.com&token=x&password=my+secret+phrase&page=2"),
+            "email=[redacted email]&token=[redacted]&password=[redacted]&page=2",
+            "an address hidden as %40 and a password with spaces in it are both masked whole",
+        );
+        assert_eq!(redact_query("search=hello+world"), "search=hello world");
+    }
+
+    #[test]
+    fn a_credential_in_a_query_is_masked_by_any_part_of_its_name() {
+        assert_eq!(
+            redact_query("reset_token=abc&user_code=WXYZ&code=spent&state=nonce&page=2"),
+            "reset_token=[redacted]&user_code=[redacted]&code=[redacted]&state=nonce&page=2",
+            "the text rule's word boundary never falls after an underscore",
+        );
+    }
 
     #[test]
     fn an_authorization_header_loses_its_value() {

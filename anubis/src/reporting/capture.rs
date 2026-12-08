@@ -11,6 +11,19 @@
 //! A `500` whose cause was logged is reported once, by the log line, and not
 //! again by [`instrument`]: the layer remembers which request ids logged an
 //! error, and the middleware asks before reporting.
+//!
+//! # What a report says about its request
+//!
+//! The request span [`crate::server::harden`] opens is the one record of a
+//! request that lives as long as the request does, so both nets that see a
+//! request read it: the method, the matched route, the path, the masked
+//! query, the request id, and two fields recorded on it later, the account a
+//! session or a connected client's token resolved, and the source the
+//! request's routes are reported under ([`report_as`]). The layer reads them
+//! from the event's own scope; [`instrument`] reads the account and the source
+//! from the span it runs in, because both are learned inside the handler,
+//! after it handed the request on. A panic is reported by a process-wide hook
+//! that knows its thread and not its request, so it carries neither.
 
 use std::any::Any;
 use std::backtrace::Backtrace;
@@ -24,14 +37,15 @@ use axum::response::{IntoResponse, Response};
 use tower_http::catch_panic::CatchPanicLayer;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Level, Subscriber};
+use tracing::{Event, Level, Span, Subscriber};
+use tracing_subscriber::Registry;
 use tracing_subscriber::layer::Context;
-use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::registry::{LookupSpan, SpanRef};
 
-use super::{FileErrorReport, Report, Reporter};
+use super::{FileErrorReport, Report, Reporter, SOURCE_FIELD, Source, redact_query};
 use crate::http::ApiError;
 use crate::jobs::Job;
-use crate::server::RequestId;
+use crate::server::{ENDUSER_ID_FIELD, RequestId};
 
 /// The target every line this module and its siblings log under.
 ///
@@ -42,18 +56,102 @@ const OWN_TARGET: &str = "anubis::reporting";
 /// The field the job worker names a job's kind in.
 const JOB_KIND_FIELD: &str = "job.kind";
 
-/// The span field the request span carries its id in.
-const REQUEST_ID_FIELD: &str = "request.id";
-
-/// Span fields worth a row in an issue, and the label each gets.
+/// What a report says about the request it happened in.
 ///
-/// The request span's, which say which request failed. Anything else a span
-/// carries is the application's business and stays in the logs.
-const SPAN_FACTS: [(&str, &str); 3] = [
-    ("http.request.method", "Method"),
-    ("url.path", "Path"),
-    (REQUEST_ID_FIELD, "Request id"),
-];
+/// Read from the request span (see the module docs), or for an unexplained
+/// `500` partly from the request itself. Anything else a span carries is the
+/// application's business and stays in the logs.
+#[derive(Debug, Default)]
+struct RequestFacts {
+    method: Option<String>,
+    route: Option<String>,
+    path: Option<String>,
+    query: Option<String>,
+    request_id: Option<String>,
+    account: Option<String>,
+    /// Where the request's routes asked for their faults to be filed, which
+    /// is not a fact in the table but the report's source.
+    source: Option<Source>,
+}
+
+impl RequestFacts {
+    /// Reads the request from `spans`, outermost first.
+    ///
+    /// The outermost span naming a field wins, which is the request span: a
+    /// span inside it naming the same field is about something narrower.
+    fn from_spans<'a, R>(spans: impl Iterator<Item = SpanRef<'a, R>>) -> Self
+    where
+        R: LookupSpan<'a> + 'a,
+    {
+        let mut request = Self::default();
+        for span in spans {
+            let extensions = span.extensions();
+            let Some(fields) = extensions.get::<Fields>() else {
+                continue;
+            };
+
+            let slots = [
+                (&mut request.method, "http.request.method"),
+                (&mut request.route, "http.route"),
+                (&mut request.path, "url.path"),
+                (&mut request.query, "url.query"),
+                (&mut request.request_id, "request.id"),
+                (&mut request.account, ENDUSER_ID_FIELD),
+            ];
+            for (slot, field) in slots {
+                if slot.is_none() {
+                    *slot = fields.get(field).map(str::to_owned);
+                }
+            }
+            if request.source.is_none() {
+                request.source = fields.get(SOURCE_FIELD).and_then(Source::parse);
+            }
+        }
+        request
+    }
+
+    /// Reads the request the current span belongs to.
+    ///
+    /// For code that runs inside the request but outside an event, as
+    /// [`instrument`] does. Empty when the subscriber does not keep spans in a
+    /// [`Registry`] or [`ErrorLayer`] is not installed, which is what stores
+    /// the fields read here.
+    fn current() -> Self {
+        let read = Span::current()
+            .with_subscriber(|(id, dispatch)| {
+                let registry = dispatch.downcast_ref::<Registry>()?;
+                let span = registry.span(id)?;
+                Some(Self::from_spans(span.scope().from_root()))
+            })
+            .flatten();
+
+        read.unwrap_or_else(|| {
+            tracing::debug!(
+                "the request span could not be read, so this report names no account and \
+                 keeps the process's source",
+            );
+            Self::default()
+        })
+    }
+
+    /// Adds each fact it holds to `report`, in the order an issue reads them.
+    fn add_to(&self, mut report: Report) -> Report {
+        let facts = [
+            ("Method", &self.method),
+            ("Route", &self.route),
+            ("Path", &self.path),
+            ("Query", &self.query),
+            ("Request id", &self.request_id),
+            ("Account", &self.account),
+        ];
+        for (label, value) in facts {
+            if let Some(value) = value {
+                report = report.fact(label, value);
+            }
+        }
+        report
+    }
+}
 
 /// Reports every `ERROR` event, with the request it happened in.
 ///
@@ -146,8 +244,13 @@ where
             .unwrap_or_default()
             .to_owned();
 
+        let request = context
+            .event_scope(event)
+            .map(|scope| RequestFacts::from_spans(scope.from_root()))
+            .unwrap_or_default();
+
         let mut report = Report::new(
-            self.reporter.source(),
+            request.source.unwrap_or_else(|| self.reporter.source()),
             metadata.target(),
             render(&template, &fields),
         )
@@ -156,29 +259,19 @@ where
         if let (Some(file), Some(line)) = (metadata.file(), metadata.line()) {
             report = report.fact("Location", format!("{file}:{line}"));
         }
+        // The request before the event's own fields: an event may carry any
+        // number of them, and when a report is full it is those that must give
+        // way rather than who the fault happened to.
+        report = request.add_to(report);
         for (name, value) in &fields.0 {
             if *name != "message" {
                 report = report.fact(*name, value);
             }
         }
 
-        if let Some(scope) = context.event_scope(event) {
-            for span in scope.from_root() {
-                let extensions = span.extensions();
-                let Some(span_fields) = extensions.get::<Fields>() else {
-                    continue;
-                };
-                for (name, label) in SPAN_FACTS {
-                    if let Some(value) = span_fields.get(name) {
-                        report = report.fact(label, value);
-                    }
-                }
-                if let Some(request_id) = span_fields.get(REQUEST_ID_FIELD) {
-                    self.reporter.flag_request(request_id);
-                }
-            }
+        if let Some(request_id) = &request.request_id {
+            self.reporter.flag_request(request_id);
         }
-
         self.reporter.report(report);
     }
 }
@@ -289,7 +382,9 @@ struct Panicked;
 /// was logged at `ERROR` was reported by that line; one that was not, such as
 /// `ApiError::internal()` returned from an unexpected state, is reported here,
 /// under the route that answered it rather than the path, so a route over many
-/// ids is one fault.
+/// ids is one fault. It names the path, the masked query and the request id,
+/// and the account and the [source](report_as) the request span learned while
+/// the handler ran.
 pub fn instrument(router: Router, reporter: Reporter) -> Router {
     router
         .layer(CatchPanicLayer::custom(answer_panic))
@@ -297,6 +392,38 @@ pub fn instrument(router: Router, reporter: Reporter) -> Router {
             reporter,
             report_unexplained,
         ))
+}
+
+/// Files what goes wrong in the requests `router` serves under `source`.
+///
+/// For routes that are a different half of the application from the process
+/// serving them, so their faults are told apart at a glance: the framework's
+/// MCP endpoints are reported under [`Source::Mcp`] this way, and an
+/// application marks routes of its own that serve connected clients the same
+/// way.
+///
+/// ```ignore
+/// let downloads = anubis::reporting::report_as(downloads, Source::Mcp);
+/// ```
+///
+/// It records the source on the request span [`crate::server::harden`]
+/// opens, which every `ERROR` event in the request reads through
+/// [`ErrorLayer`], including events in tasks the request spawned inside its
+/// span, and so does [`instrument`] for an unexplained `500`. A request that
+/// was not hardened has no span to record on, and its faults keep the
+/// reporter's own source. A panic is never filed this way; see the module
+/// docs.
+///
+/// **A fault moves to a new fingerprint when its source changes**, so routes
+/// marked after faults were already counted under the server file those
+/// faults once more, under the new source.
+pub fn report_as(router: Router, source: Source) -> Router {
+    router.layer(axum::middleware::from_fn(
+        move |request: Request, next: Next| {
+            Span::current().record(SOURCE_FIELD, source.as_str());
+            next.run(request)
+        },
+    ))
 }
 
 /// The `500` a panicking handler answers with, in the framework's error shape.
@@ -317,31 +444,43 @@ async fn report_unexplained(
         || request.uri().path().to_owned(),
         |matched| matched.as_str().to_owned(),
     );
-    let request_id = request
-        .extensions()
-        .get::<RequestId>()
-        .map(|id| id.as_str().to_owned());
+    let mut facts = RequestFacts {
+        method: Some(method.to_string()),
+        route: Some(route.clone()),
+        path: Some(request.uri().path().to_owned()),
+        query: request.uri().query().map(redact_query),
+        request_id: request
+            .extensions()
+            .get::<RequestId>()
+            .map(|id| id.as_str().to_owned()),
+        ..RequestFacts::default()
+    };
 
     let response = next.run(request).await;
 
     // Forgotten whatever the status, so the memory only ever holds requests
     // still in flight.
-    let logged = request_id
+    let logged = facts
+        .request_id
         .as_deref()
         .is_some_and(|id| reporter.take_flag(id));
     let panicked = response.extensions().get::<Panicked>().is_some();
 
     if response.status() == StatusCode::INTERNAL_SERVER_ERROR && !logged && !panicked {
+        // Learned inside the handler, after the request was handed on, so
+        // only the request span still holds them.
+        let learned = RequestFacts::current();
+        facts.account = learned.account;
+
         reporter.report(
-            Report::new(
-                reporter.source(),
-                "http.request.failed",
-                format!("{method} {route} answered 500 without logging why"),
-            )
-            .signature(format!("{method} {route}"))
-            .fact("Method", method.as_str())
-            .fact("Route", &route)
-            .fact("Request id", request_id.as_deref().unwrap_or("none")),
+            facts.add_to(
+                Report::new(
+                    learned.source.unwrap_or_else(|| reporter.source()),
+                    "http.request.failed",
+                    format!("{method} {route} answered 500 without logging why"),
+                )
+                .signature(format!("{method} {route}")),
+            ),
         );
     }
 
@@ -350,12 +489,24 @@ async fn report_unexplained(
 
 #[cfg(test)]
 mod tests {
-    use tracing::Level;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use diesel_async::AsyncPgConnection;
+    use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+    use diesel_async::pooled_connection::deadpool::Pool;
+    use tower::ServiceExt as _;
+    use tracing::{Level, Span};
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    use super::{ErrorLayer, Fields, panic_message, render};
+    use super::{ErrorLayer, Fields, instrument, panic_message, render, report_as};
+    use crate::config::AppConfig;
+    use crate::db::DbPool;
     use crate::jobs::Job;
-    use crate::reporting::{FileErrorReport, Reporter, Source};
+    use crate::reporting::{FileErrorReport, MAX_FACTS, Report, Reporter, Source};
+    use crate::server::{ENDUSER_ID_FIELD, harden};
 
     #[test]
     fn an_error_event_is_reported_with_the_request_it_happened_in() {
@@ -413,6 +564,244 @@ mod tests {
         assert!(
             reporter.take_flag("request-1"),
             "the request is remembered as explained, so its 500 is not reported twice",
+        );
+        // Taken before anything here changed. What a request span carries is
+        // added to a report's facts and never to what it is counted against,
+        // so a fault logged in a request is the same fault it always was.
+        assert_eq!(report.fingerprint(), "099c7460ce178280");
+    }
+
+    #[tokio::test]
+    async fn a_500_nobody_logged_is_reported_under_its_route() {
+        let (reporter, mut inbox) = Reporter::new(Source::Server);
+        let router = Router::new().route(
+            "/operator/entries/{entry_id}",
+            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let app = instrument(router, reporter);
+
+        let request = Request::builder()
+            .uri("/operator/entries/42")
+            .body(Body::empty())
+            .expect("a well-formed request");
+        let response = app.oneshot(request).await.expect("the router answers");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let report = inbox
+            .receiver
+            .try_recv()
+            .expect("the unexplained 500 must be reported");
+        assert_eq!(report.kind(), "http.request.failed");
+        assert_eq!(
+            report.summary(),
+            "GET /operator/entries/{entry_id} answered 500 without logging why"
+        );
+        // Taken before anything here changed, and the same value the
+        // fingerprint module pins for this route.
+        assert_eq!(report.fingerprint(), "882604166179fd46");
+    }
+
+    /// A pool that never reaches a database. [`harden`] mounts a readiness
+    /// probe over one, and nothing here asks it anything.
+    fn unreachable_pool() -> DbPool {
+        let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+            "postgres://nobody:nobody@127.0.0.1:1/unreachable",
+        );
+        Pool::builder(manager)
+            .build()
+            .expect("a pool builds without connecting")
+    }
+
+    fn config() -> AppConfig {
+        AppConfig::from_lookup(|_name| None).expect("the defaults parse")
+    }
+
+    /// The facts a report carries, as label and value, in order.
+    fn facts(report: &Report) -> Vec<(&str, &str)> {
+        report
+            .facts()
+            .iter()
+            .map(|fact| (fact.label.as_str(), fact.value.as_str()))
+            .collect()
+    }
+
+    /// Asks `app` for `uri`, answering the status.
+    async fn status_of(app: &Router, uri: &str) -> StatusCode {
+        let request = Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .expect("a well-formed request");
+        app.clone()
+            .oneshot(request)
+            .await
+            .expect("the router answers")
+            .status()
+    }
+
+    /// Logs why it failed, as the framework's convention asks a handler to.
+    async fn failing() -> StatusCode {
+        tracing::event!(
+            target: "benchmark::things",
+            Level::ERROR,
+            error.message = "connection refused",
+            "the thing could not be read: {{error.message}}",
+        );
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+
+    /// The stack a request meets in production: hardened and instrumented,
+    /// with routes of a connected client's beside the server's own.
+    fn application(reporter: &Reporter) -> Router {
+        let things = Router::new().route("/things/{thing_id}", get(failing));
+        let connected = report_as(
+            Router::new().route("/mcp", get(failing)).route(
+                "/mcp/silent",
+                get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            ),
+            Source::Mcp,
+        );
+        harden(
+            instrument(things.merge(connected), reporter.clone()),
+            unreachable_pool(),
+            &config(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_fault_names_the_request_its_span_carries() {
+        let (reporter, mut inbox) = Reporter::new(Source::Server);
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(ErrorLayer::new(reporter.clone())),
+        );
+        let app = application(&reporter);
+
+        assert_eq!(
+            status_of(&app, "/things/42?email=a%40b.com&token=x&code=y").await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        let report = inbox
+            .receiver
+            .try_recv()
+            .expect("the logged failure must be reported");
+        assert_eq!(report.source(), Source::Server);
+        let facts = facts(&report);
+        for expected in [
+            ("Method", "GET"),
+            ("Route", "/things/{thing_id}"),
+            ("Path", "/things/42"),
+            (
+                "Query",
+                "email=[redacted email]&token=[redacted]&code=[redacted]",
+            ),
+        ] {
+            assert!(facts.contains(&expected), "{expected:?} in {facts:?}");
+        }
+        let request_id = facts
+            .iter()
+            .find(|(label, _value)| *label == "Request id")
+            .map(|(_label, value)| *value);
+        assert!(
+            request_id.is_some_and(|id| id.parse::<uuid::Uuid>().is_ok()),
+            "the id the server minted: {facts:?}",
+        );
+        assert!(
+            inbox.receiver.try_recv().is_err(),
+            "a 500 whose cause was logged is reported by the log line alone",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_to_routes_reported_as_mcp_is_filed_under_mcp() {
+        let (reporter, mut inbox) = Reporter::new(Source::Server);
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(ErrorLayer::new(reporter.clone())),
+        );
+        let app = application(&reporter);
+
+        status_of(&app, "/mcp").await;
+        let logged = inbox
+            .receiver
+            .try_recv()
+            .expect("the logged failure must be reported");
+        assert_eq!(logged.source(), Source::Mcp);
+        assert_eq!(logged.kind(), "benchmark::things");
+
+        // Nobody logged why, so the middleware reports it, and reads the
+        // source from the span the handler ran in.
+        status_of(&app, "/mcp/silent?page=2").await;
+        let unexplained = inbox
+            .receiver
+            .try_recv()
+            .expect("the unexplained 500 must be reported");
+        assert_eq!(unexplained.source(), Source::Mcp);
+        assert_eq!(unexplained.kind(), "http.request.failed");
+        let facts = facts(&unexplained);
+        assert!(facts.contains(&("Route", "/mcp/silent")), "{facts:?}");
+        assert!(facts.contains(&("Query", "page=2")), "{facts:?}");
+
+        // The server's own routes are not moved by a mark on someone else's.
+        status_of(&app, "/things/7").await;
+        let server = inbox
+            .receiver
+            .try_recv()
+            .expect("the logged failure must be reported");
+        assert_eq!(server.source(), Source::Server);
+    }
+
+    /// Records an account the way a resolved session does, then fails with
+    /// more fields than an issue's table has rows.
+    async fn crowded() -> StatusCode {
+        Span::current().record(ENDUSER_ID_FIELD, "account-1");
+        tracing::error!(
+            target: "benchmark::crowded",
+            f01 = 1, f02 = 2, f03 = 3, f04 = 4, f05 = 5, f06 = 6, f07 = 7, f08 = 8,
+            f09 = 9, f10 = 10, f11 = 11, f12 = 12, f13 = 13, f14 = 14, f15 = 15, f16 = 16,
+            "a failure with a great deal to say",
+        );
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+
+    #[tokio::test]
+    async fn a_reporters_facts_and_the_request_survive_a_crowded_event() {
+        let (reporter, mut inbox) = Reporter::new(Source::Server);
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(ErrorLayer::new(reporter.clone())),
+        );
+        // Stamped after capture was installed, as an application boots: it
+        // reads its build once telemetry is already catching failures.
+        let _reporter = reporter
+            .with_fact("Build", "8fefac2")
+            .with_fact("Revision", "benchmark-00042");
+        let app = harden(
+            Router::new().route("/crowded", get(crowded)),
+            unreachable_pool(),
+            &config(),
+        );
+
+        status_of(&app, "/crowded?page=2").await;
+        let report = inbox
+            .receiver
+            .try_recv()
+            .expect("the logged failure must be reported");
+        let facts = facts(&report);
+
+        assert_eq!(facts.len(), MAX_FACTS, "{facts:?}");
+        assert_eq!(
+            facts[MAX_FACTS - 2..],
+            [("Build", "8fefac2"), ("Revision", "benchmark-00042")],
+            "the reporter's facts close every report",
+        );
+        for expected in [
+            ("Route", "/crowded"),
+            ("Query", "page=2"),
+            ("Account", "account-1"),
+        ] {
+            assert!(facts.contains(&expected), "{expected:?} in {facts:?}");
+        }
+        assert!(
+            !facts.contains(&("f16", "16")),
+            "the event's own fields are what give way: {facts:?}",
         );
     }
 

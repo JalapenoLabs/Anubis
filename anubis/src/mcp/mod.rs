@@ -100,6 +100,7 @@ use url::Url;
 use crate::mcp::elicit::{Answers, Origin, StateRefusal};
 use crate::mcp::tool::Abilities;
 use crate::oauth_server::{Bearer, Server};
+use crate::reporting;
 
 #[doc(inline)]
 pub use answer::{Answer, ResourceLink};
@@ -131,6 +132,9 @@ const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// [`Server::for_resource`] returns serves another declared endpoint, with the
 /// tools of its own registry, and accepts only tokens issued for it.
 ///
+/// Every fault in a request to it is filed under
+/// [`crate::reporting::Source::Mcp`]; see [`crate::reporting::report_as`].
+///
 /// # Panics
 /// Panics when a tool requires a scope the resource does not offer: no person
 /// could ever grant it there, so the tool could never run, and that is a
@@ -155,10 +159,14 @@ pub fn router(server: &Server, registry: Registry) -> Router {
         transport_config(server.issuer()),
     );
 
-    Router::new()
+    let endpoint = Router::new()
         .route_service(server.resource_path(), service)
         .layer(middleware::from_fn_with_state(registry, admit))
-        .layer(Extension(server.clone()))
+        .layer(Extension(server.clone()));
+    // Outermost, so every fault in the request is the connected client's: the
+    // bearer check's, a tool's, and a route's a tool dispatches, which runs
+    // inside the tool's call.
+    reporting::report_as(endpoint, reporting::Source::Mcp)
 }
 
 /// The transport's settings for a public deployment at `issuer`.

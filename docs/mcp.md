@@ -222,6 +222,10 @@ let console = anubis::mcp::router(&authorization.for_resource("/mcp/operator"), 
 
 Every endpoint lives at `/mcp` or beneath it, so it is under the reserved prefix and the development proxy. In development, `APP_URL` is the Vite server, and the starter's `vite.config.ts` proxies `/mcp`, `/oauth`, and `/.well-known` to the backend, so `claude mcp add --transport http dev http://localhost:5173/mcp` connects to a local stack.
 
+## When something fails
+
+A fault in a request to any MCP endpoint is filed under its own [source](reporting.md#sources), `mcp`, rather than the server's: the router marks the request outermost, so the bearer check, every tool, and every route a tool dispatches are covered, including a tool's work on the tasks the protocol layer spawns inside the request. The report names the account the token acts for, which the bearer check records on the request span. An application's own routes that serve connected clients, such as a download a tool links to, join it through `anubis::reporting::report_as(router, Source::Mcp)`.
+
 ## Roadmap
 
 - **Prompts**, the protocol's third primitive, when an application needs one.
