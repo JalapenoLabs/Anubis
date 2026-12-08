@@ -64,7 +64,10 @@ export async function signUp(page: Page, purpose: string): Promise<Account> {
   }
 
   await page.goto(UrlTree.signUp)
+  await answerCookieBanner(page)
   await fillCredentials(page, account)
+  // The terms and the privacy notice are agreed to the way a person does it.
+  await page.getByRole('switch').check()
   const registration = page.waitForResponse(byPath('/auth/register'))
   // Registered before the click, because the bell mounts with the dashboard
   // and opens its stream as soon as the signed-in user is known.
@@ -75,6 +78,21 @@ export async function signUp(page: Page, purpose: string): Promise<Account> {
   await expectEventStream(await stream)
 
   return account
+}
+
+/**
+ * Answers the cookie banner the way a visitor would, so it covers nothing a
+ * spec goes on to press.
+ *
+ * Every spec starts in a fresh browser, so the banner asks every time.
+ * Rejecting is the answer that loads nothing optional, and it persists for
+ * the rest of the spec.
+ */
+export async function answerCookieBanner(page: Page): Promise<void> {
+  const banner = page.getByRole('region', { name: strings.legal.cookies.region })
+  await expect(banner).toBeVisible()
+  await banner.getByRole('button', { name: strings.legal.cookies.rejectAll }).click()
+  await expect(banner).toBeHidden()
 }
 
 /**

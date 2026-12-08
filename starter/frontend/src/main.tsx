@@ -10,8 +10,9 @@ import { HeroUIProvider } from '@heroui/react'
 import { App } from './App'
 
 // Misc
-import { AnubisProvider, RealtimeClient, RealtimeProvider } from '@jalapenolabs/anubis'
+import { AnubisProvider, CookieConsentProvider, RealtimeClient, RealtimeProvider } from '@jalapenolabs/anubis'
 import { api } from './api'
+import { COOKIE_POLICY_KEY, CookieCategories, LegalDocuments } from './legal.generated'
 import './i18n'
 import './styles.css'
 
@@ -19,6 +20,10 @@ import './styles.css'
 // until a component subscribes, so a signed-out page costs no socket. The
 // notification bell is the first subscriber the starter ships.
 const realtime = new RealtimeClient()
+
+// The cookie policy's version is what a stored decision must cover; without a
+// cookie policy the application asks for no consent at all.
+const cookiePolicyVersion = LegalDocuments.find((document) => document.key === COOKIE_POLICY_KEY)?.version ?? null
 
 const rootElement = document.getElementById('root')
 if (!rootElement) {
@@ -31,7 +36,9 @@ createRoot(rootElement).render(
       <HeroUIProvider>
         <AnubisProvider api={api}>
           <RealtimeProvider client={realtime}>
-            <App />
+            <CookieConsentProvider policyVersion={cookiePolicyVersion} categories={CookieCategories}>
+              <App />
+            </CookieConsentProvider>
           </RealtimeProvider>
         </AnubisProvider>
       </HeroUIProvider>

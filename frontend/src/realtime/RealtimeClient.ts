@@ -137,6 +137,26 @@ export class RealtimeClient {
   }
 
   /**
+   * Asks again for a stream the server refused, for the channels listened to now.
+   *
+   * A refusal is final until the channels change, which is right for one that
+   * stays true, and wrong for one the person has just answered: an account
+   * the legal gate held is refused with `403` until it accepts, and
+   * `LegalAcceptanceModal` calls this once it has. A stream that is open is
+   * left alone, so calling it while nothing was refused costs nothing.
+   */
+  reconnect(): void {
+    if (this.connectionState === 'open' || this.connectionState === 'connecting') {
+      return
+    }
+    // Forgetting what the stream carried makes the rebuild open a new one,
+    // resuming on the cursor the refused one kept.
+    this.retire()
+    this.carried = []
+    this.scheduleRebuild()
+  }
+
+  /**
    * Closes the stream.
    *
    * Listeners are kept, so the next `subscribe` or disposer opens a stream

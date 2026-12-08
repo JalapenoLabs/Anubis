@@ -22,6 +22,7 @@ pub mod guard;
 pub mod http;
 pub mod images;
 pub mod jobs;
+pub mod legal;
 pub mod mail;
 pub mod manifest;
 pub mod mcp;

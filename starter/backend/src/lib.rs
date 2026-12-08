@@ -24,6 +24,12 @@ pub const ROLES_YML: &str = include_str!("../../config/roles.yml");
 /// the build rather than a customer's checkout. See `docs/billing.md`.
 pub const BILLING_YML: &str = include_str!("../../config/billing.yml");
 
+/// The application's legal documents and cookie consent categories.
+///
+/// Validated at boot by `main.rs` and by the test below, the same way as
+/// `config/billing.yml`. See `docs/legal.md`.
+pub const LEGAL_YML: &str = include_str!("../../config/legal.yml");
+
 /// The application's own migrations, compiled into the binary.
 ///
 /// Apply them with `anubis::db::run_app_migrations` after the framework's:
@@ -210,9 +216,10 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 #[cfg(test)]
 mod tests {
     use anubis::billing::PlanSet;
+    use anubis::legal::DocumentSet;
     use anubis::roles::RoleSet;
 
-    use super::{BILLING_YML, ROLES_YML, openapi};
+    use super::{BILLING_YML, LEGAL_YML, ROLES_YML, openapi};
 
     #[test]
     fn the_document_merges_the_framework_and_every_model() {
@@ -280,6 +287,28 @@ mod tests {
         );
         let wallet = plans.wallet().expect("the starter sells credit");
         assert_eq!(wallet.currency(), "usd");
+    }
+
+    #[test]
+    fn the_embedded_legal_file_is_valid() {
+        let documents = DocumentSet::from_yaml(LEGAL_YML).expect("config/legal.yml must be valid");
+
+        for key in ["terms_and_conditions", "privacy_notice"] {
+            let document = documents
+                .find(key)
+                .unwrap_or_else(|| panic!("the starter publishes {key}"));
+            assert!(
+                document.requires_acceptance(),
+                "{key} must be accepted at sign-up and on every new version",
+            );
+        }
+        let cookies = documents
+            .cookies()
+            .expect("the starter asks for cookie consent");
+        assert!(
+            documents.find(cookies.policy()).is_some(),
+            "the cookie banner records the version of a document the starter publishes",
+        );
     }
 
     #[test]

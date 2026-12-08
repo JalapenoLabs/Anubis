@@ -2,9 +2,9 @@
 #
 # It holds both ends to the same bar: the Rust workspace is formatted, linted,
 # and tested against a real Postgres, the frontend is typechecked, linted,
-# tested, and built, and the three generated files are regenerated and
-# compared, so a roles, billing, or API change that was never regenerated fails
-# here instead of in review. This file is yours; relax or extend it freely.
+# tested, and built, and the four generated files are regenerated and
+# compared, so a roles, billing, legal, or API change that was never
+# regenerated fails here instead of in review. This file is yours; relax or extend it freely.
 name: CI
 
 on:
@@ -76,6 +76,14 @@ jobs:
             --file config/billing.yml \
             --out frontend/src/plans.generated.ts
           git diff --exit-code frontend/src/plans.generated.ts
+
+      # The generated TypeScript legal catalog must match legal.yml.
+      - name: Legal drift check
+        run: |
+          anubis legal generate-ts \
+            --file config/legal.yml \
+            --out frontend/src/legal.generated.ts
+          git diff --exit-code frontend/src/legal.generated.ts
 
       # The generated TypeScript client must match the OpenAPI document this
       # application merges, so the application binary exports it and the CLI
