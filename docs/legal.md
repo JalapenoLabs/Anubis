@@ -96,7 +96,7 @@ One row per document per version, never one row for "the legal stuff": the terms
 | `decided_at` | When they chose, by the browser's clock |
 | `ip_address`, `user_agent`, `created_at` | As above |
 
-A visitor chooses before they have an account, so the decision lives in the browser first, with the moment it was made. The first time the browser has a session, it sends that stored decision here, which ties the choice to the account retroactively; every later change while signed in is sent at once.
+A visitor chooses before they have an account, so the decision lives in the browser first, with the moment it was made. The first time the browser has a session, it sends that stored decision here, which ties the choice to the account retroactively; every later change while signed in is sent at once. The browser remembers which account it recorded the decision for, so a second person signing in on the same browser has it recorded against theirs too.
 
 ### The projection on users
 
@@ -192,7 +192,7 @@ Every component takes its strings as `labels` with English defaults and its navi
 | `CookieBanner` | "Accept all", "Reject all", and "Manage preferences", shown until a decision exists for the current cookie policy |
 | `CookiePreferencesModal` | One switch per category, the strictly necessary ones on and fixed |
 | `LegalAgreementSwitch` | The sign-up switch, off by default, whose label links open their documents without flipping it |
-| `LegalAcceptanceModal` | The gate's modal. It opens whenever the current user has pending documents, offers "Sign out" and "I accept", and cannot be dismissed |
+| `LegalAcceptanceModal` | The gate's modal. It opens whenever the current user has pending documents, offers "Sign out" and "I accept", and cannot be dismissed. Accepting also asks the realtime stream again, which the gate refused while it held the account. Keep it off the `/legal` pages: its links open them, and they must stay readable |
 
 **Nothing non-essential loads before consent.** The banner is only half of cookie consent; the other half is that analytics and advertising scripts load from `useCookieConsent().allows(...)`, so a visitor who rejects them never runs them. When the browser sends Global Privacy Control, marketing starts off.
 
@@ -203,6 +203,19 @@ A `403` with `legal_acceptance_required` can arrive on any request. `legalAccept
 Each document's text is written into the page as markup by hand: sections, headings with ids, lists, tables, and every address and email as a link. The framework never renders Markdown, because the page is the legal record: it must show exactly the text that was reviewed, and no library upgrade should be able to change it.
 
 The words are the application's. The starter ships a placeholder per document; replace each one, and set its `version`, before the application serves anyone.
+
+## Adding it to an existing application
+
+`anubis new` stamps all of this, and `anubis upgrade` never edits files an application already owns, so an application stamped before it arrived adds it by hand:
+
+1. Write `config/legal.yml`, embed it in `backend/src/lib.rs` (`pub const LEGAL_YML: &str = include_str!("../../config/legal.yml");`), and load it in `main.rs` with `DocumentSet::from_yaml(LEGAL_YML).expect(...)`.
+2. Mount the routes and the gate: `.nest("/account", anubis::legal::router(pool.clone()))` beside the notification inbox, and `.layer(anubis::legal::layer(documents.clone()))` over the whole router, beside `anubis::guard::layer`.
+3. Serve the addresses: `.legal(&documents, &config.app_url)` on `anubis::spa::Assets`.
+4. Send acceptances from sign-up: `LegalAgreementSwitch` on the form, `buildLegalAcceptances` when it turns on, and `legalAcceptances` in `register`. Update any test helper that registers accounts, since a sign-up without them is refused.
+5. Generate the catalog with `anubis legal generate-ts`, and add the drift check to the application's CI.
+6. In the frontend: `CookieConsentProvider` under `AnubisProvider` in `main.tsx`; the banner, the preferences, and the acceptance modal mounted beside the routes; `legalAcceptanceHook()` in the hooks of every ky client; public `/legal` and `/legal/:slug` routes with a page per document; and `LegalFooterLinks` in every layout's footer. The starter's `src/components/legal/` and `src/pages/legal/` are the reference.
+
+Accounts that exist before the gate is switched on have accepted nothing, so each meets the acceptance modal on its next request.
 
 ## The catalog in the frontend
 

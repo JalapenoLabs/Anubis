@@ -11,6 +11,7 @@ import { Button, Modal, ModalBody, ModalContent, ModalFooter, ModalHeader } from
 // Misc
 import { getApiErrorCode, getApiErrorMessage, LEGAL_VERSION_OUTDATED } from '../api/errors'
 import { useAnubisApi } from '../react/AnubisProvider'
+import { useOptionalRealtime } from '../react/RealtimeProvider'
 import { useCurrentUser } from '../react/useCurrentUser'
 import { defaultLegalHref } from './navigation'
 
@@ -63,6 +64,7 @@ export function LegalAcceptanceModal(props: Props) {
     ...props.labels,
   }
   const api = useAnubisApi()
+  const realtime = useOptionalRealtime()
   const { user, refresh } = useCurrentUser()
   const [ isSubmitting, setIsSubmitting ] = useState(false)
   const [ problem, setProblem ] = useState<string | null>(null)
@@ -83,6 +85,9 @@ export function LegalAcceptanceModal(props: Props) {
         version: document.version,
         acceptedAt,
       })))
+      // The event stream was refused while the gate held the account, and a
+      // refused stream does not ask again on its own.
+      realtime?.reconnect()
       await refresh()
     }
     catch (error) {

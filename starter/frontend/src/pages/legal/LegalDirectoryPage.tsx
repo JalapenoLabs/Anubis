@@ -21,7 +21,11 @@ export function LegalDirectoryPage() {
   const labels = useLegalLabels()
 
   useEffect(() => {
+    const previous = document.title
     document.title = `${t('legal.directory.title')} | ${t('app.title')}`
+    return () => {
+      document.title = previous
+    }
   }, [ t ])
 
   return <PublicLayout>

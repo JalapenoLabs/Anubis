@@ -16,7 +16,7 @@ import userEvent from '@testing-library/user-event'
 
 // Misc
 import { DEFAULT_COOKIE_CONSENT_KEY } from './cookieConsentStorage'
-import { Harness, fakeApi } from './testing'
+import { Harness, fakeApi, signedInUser } from './testing'
 
 const POLICY_VERSION = '2026-12-07T00:00:00Z'
 
@@ -162,6 +162,50 @@ describe('CookieConsentProvider and CookieBanner', () => {
     await waitFor(() => {
       expect(storedDecision().recordedAt).toBe('2026-12-08T17:00:00Z')
     })
+    expect(storedDecision().recordedFor).toBe('a-user')
+  })
+
+  it('should record a decision again for a different account on the same browser', async () => {
+    window.localStorage.setItem(DEFAULT_COOKIE_CONSENT_KEY, JSON.stringify({
+      decision: 'reject_all',
+      categories: { analytics: false, marketing: false },
+      policyVersion: POLICY_VERSION,
+      decidedAt: '2026-12-08T10:00:00Z',
+      userAgent: 'a browser',
+      recordedAt: '2026-12-08T10:00:01Z',
+      recordedFor: 'someone-else',
+    }))
+    const recordCookieConsent = vi.fn().mockResolvedValue({ id: 'a-consent', createdAt: '2026-12-08T17:00:00Z' })
+
+    renderConsent(fakeApi({ recordCookieConsent }))
+
+    await waitFor(() => {
+      expect(recordCookieConsent).toHaveBeenCalledTimes(1)
+    })
+    await waitFor(() => {
+      expect(storedDecision().recordedFor).toBe('a-user')
+    })
+  })
+
+  it('should not record a decision twice for the same account', async () => {
+    window.localStorage.setItem(DEFAULT_COOKIE_CONSENT_KEY, JSON.stringify({
+      decision: 'reject_all',
+      categories: { analytics: false, marketing: false },
+      policyVersion: POLICY_VERSION,
+      decidedAt: '2026-12-08T10:00:00Z',
+      userAgent: 'a browser',
+      recordedAt: '2026-12-08T10:00:01Z',
+      recordedFor: 'a-user',
+    }))
+    const me = vi.fn().mockResolvedValue(signedInUser())
+    const recordCookieConsent = vi.fn()
+
+    renderConsent(fakeApi({ me, recordCookieConsent }))
+
+    await waitFor(() => {
+      expect(me).toHaveBeenCalled()
+    })
+    expect(recordCookieConsent).not.toHaveBeenCalled()
   })
 
   it('should ask nothing in an application without a cookie policy', async () => {

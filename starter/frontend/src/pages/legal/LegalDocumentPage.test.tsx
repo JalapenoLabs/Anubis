@@ -83,3 +83,44 @@ describe('the legal pages', () => {
     })
   })
 })
+
+describe('the acceptance modal', () => {
+  const pendingUser = {
+    user: {
+      id: 'a-user',
+      email: 'reader@example.com',
+      email_verified: true,
+      first_name: null,
+      last_name: null,
+      time_zone: 'UTC',
+      locale: 'en-US',
+      created_at: '2026-12-01T00:00:00Z',
+      avatar_version: null,
+      platform_roles: [],
+      password_change_required: false,
+      pending_legal_documents: [
+        {
+          key: 'privacy_notice',
+          title: 'Privacy Notice',
+          slug: 'privacy-notice',
+          version: '2026-12-08T12:00:00Z',
+        },
+      ],
+    },
+  }
+
+  it('should never cover the documents it asks a held account to read', async () => {
+    stubFetch({ '/auth/me': { status: 200, body: pendingUser }})
+    renderWithProviders(<App />, '/legal/privacy-notice')
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Privacy Notice' })).toBeDefined()
+    expect(screen.queryByRole('dialog', { name: 'Please read these before carrying on' })).toBeNull()
+  })
+
+  it('should hold the app everywhere else', async () => {
+    stubFetch({ '/auth/me': { status: 200, body: pendingUser }})
+    renderWithProviders(<App />, '/verify-email')
+
+    expect(await screen.findByRole('dialog', { name: 'Please read these before carrying on' })).toBeDefined()
+  })
+})

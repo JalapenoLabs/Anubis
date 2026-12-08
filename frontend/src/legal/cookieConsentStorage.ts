@@ -17,6 +17,11 @@ export type StoredCookieConsent = CookieConsentRecord & {
    * session, which is what ties it to the account retroactively.
    */
   recordedAt: string | null
+  /**
+   * The id of the account it was recorded against, so a second person signing
+   * in on the same browser has the decision recorded against theirs too.
+   */
+  recordedFor: string | null
 }
 
 /**
@@ -42,7 +47,11 @@ export function readCookieConsent(storageKey: string): StoredCookieConsent | nul
   try {
     const parsed: unknown = JSON.parse(raw)
     if (isStoredCookieConsent(parsed)) {
-      return parsed
+      // A decision stored before `recordedFor` existed names no account.
+      return {
+        ...parsed,
+        recordedFor: parsed.recordedFor ?? null,
+      }
     }
     console.debug('The stored cookie decision has an unexpected shape; asking again', parsed)
   }

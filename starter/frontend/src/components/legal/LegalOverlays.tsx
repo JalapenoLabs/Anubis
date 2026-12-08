@@ -1,7 +1,7 @@
 // Copyright © 2026 Jalapeno Labs
 
 // Core
-import { useNavigate } from 'react-router'
+import { useLocation, useNavigate } from 'react-router'
 
 // UI
 import { CookieBanner, CookiePreferencesModal, LegalAcceptanceModal } from '@jalapenolabs/anubis'
@@ -20,8 +20,13 @@ import { useLegalLabels } from './useLegalLabels'
  */
 export function LegalOverlays() {
   const navigate = useNavigate()
+  const location = useLocation()
   const labels = useLegalLabels()
   const cookiePolicy = LegalDocuments.find((document) => document.key === COOKIE_POLICY_KEY)
+  // The modal asks people to read the documents, so it never covers them:
+  // the links it offers open these pages, which must stay readable.
+  const isReadingDocuments = location.pathname === UrlTree.legal
+    || location.pathname.startsWith(`${UrlTree.legal}/`)
 
   return <>
     { cookiePolicy
@@ -36,10 +41,13 @@ export function LegalOverlays() {
       labels={labels.preferences}
       categories={labels.categories}
     />
-    <LegalAcceptanceModal
-      labels={labels.acceptance}
-      hrefFor={(document) => getLegalDocumentUrl(document.slug)}
-      onSignedOut={() => navigate(UrlTree.signIn)}
-    />
+    { isReadingDocuments
+      ? null
+      : <LegalAcceptanceModal
+        labels={labels.acceptance}
+        hrefFor={(document) => getLegalDocumentUrl(document.slug)}
+        onSignedOut={() => navigate(UrlTree.signIn)}
+      />
+    }
   </>
 }

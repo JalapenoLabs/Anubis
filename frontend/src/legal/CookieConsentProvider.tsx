@@ -104,6 +104,7 @@ export function CookieConsentProvider(props: Props) {
       decidedAt: new Date().toISOString(),
       userAgent: navigator.userAgent,
       recordedAt: null,
+      recordedFor: null,
     }
     writeCookieConsent(storageKey, next)
     setStored(next)
@@ -156,8 +157,8 @@ export function CookieConsentProvider(props: Props) {
   }), [ acceptAll, consent, isEnabled, isPreferencesOpen, props.categories, rejectAll, save ])
 
   return <CookieConsentContext.Provider value={value}>
-    {/* Only a decision the server has not recorded needs to know who is signed in */}
-    { consent && !consent.recordedAt
+    {/* Only a decision needs to know who is signed in */}
+    { consent
       ? <ConsentRecorder consent={consent} onRecorded={onRecorded} />
       : null
     }
@@ -170,7 +171,10 @@ type ConsentRecorderProps = {
   onRecorded: (recorded: StoredCookieConsent) => void
 }
 
-/** Sends an unrecorded decision to the server once someone is signed in; see the provider's docs. */
+/**
+ * Sends the decision to the server for whoever is signed in, unless it was
+ * already recorded for them; see the provider's docs.
+ */
 function ConsentRecorder(props: ConsentRecorderProps) {
   const api = useAnubisApi()
   const { user } = useCurrentUser()
@@ -178,7 +182,7 @@ function ConsentRecorder(props: ConsentRecorderProps) {
   const { consent, onRecorded } = props
 
   useEffect(() => {
-    if (!user || isRecording.current) {
+    if (!user || consent.recordedFor === user.id || isRecording.current) {
       return
     }
     isRecording.current = true
@@ -186,6 +190,7 @@ function ConsentRecorder(props: ConsentRecorderProps) {
       .then((recorded) => onRecorded({
         ...consent,
         recordedAt: recorded.createdAt,
+        recordedFor: user.id,
       }))
       .catch((error: unknown) => {
         // Left unrecorded, so the next page load tries again.

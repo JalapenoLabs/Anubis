@@ -46,11 +46,15 @@ export function LegalDocumentPage() {
   const params = useParams()
   const legalDocument = findLegalDocument(params.slug ?? '')
 
+  // The tab names the document while it is open, and goes back on leaving.
   useEffect(() => {
-    if (!legalDocument) {
-      return
+    const previous = document.title
+    if (legalDocument) {
+      document.title = `${legalDocument.title} | ${t('app.title')}`
     }
-    document.title = `${legalDocument.title} | ${t('app.title')}`
+    return () => {
+      document.title = previous
+    }
   }, [ legalDocument, t ])
 
   if (!legalDocument) {
