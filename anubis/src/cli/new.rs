@@ -329,6 +329,7 @@ mod tests {
             "backend/migrations/2026-08-11-000001_create_creative_concepts/up.sql",
             "config/roles.yml",
             "config/billing.yml",
+            "config/legal.yml",
             "compose.yaml",
             // The production image ships with every stamped app too.
             "Dockerfile",
@@ -490,6 +491,7 @@ mod tests {
         for (command, generated) in [
             ("roles generate-ts", "frontend/src/roles.generated.ts"),
             ("billing generate-ts", "frontend/src/plans.generated.ts"),
+            ("legal generate-ts", "frontend/src/legal.generated.ts"),
             ("client generate-ts", "frontend/src/api/v1.generated.ts"),
         ] {
             assert!(

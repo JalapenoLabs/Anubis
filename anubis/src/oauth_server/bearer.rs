@@ -27,6 +27,10 @@
 //! signing in again would not help until the person chooses a password. The
 //! check follows authentication, so an unknown token still reads `401` and
 //! says nothing about any account.
+//!
+//! A token that resolves records its account's id on the request span, as a
+//! session does, so an error report from later in the request names who the
+//! client was acting for.
 
 use axum::extract::FromRequestParts;
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
@@ -36,11 +40,13 @@ use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
+use tracing::Span;
 use uuid::Uuid;
 
 use crate::auth::{User, token};
 use crate::oauth_server::Server;
 use crate::schema::{oauth_access_tokens, oauth_clients, oauth_grants, users};
+use crate::server::ENDUSER_ID_FIELD;
 
 /// A request a connected client made as a person.
 #[derive(Debug, Clone)]
@@ -205,7 +211,13 @@ where
 
         match authenticate(&server, &presented).await {
             Ok(Some(bearer)) => {
+                // Who the client acts for, on the request span, as a session
+                // records it: a fault later in the request, in a tool or in a
+                // route it dispatches, names the account by its id.
+                Span::current().record(ENDUSER_ID_FIELD, tracing::field::display(bearer.user.id));
                 crate::auth::refuse_temporary_password(&bearer.user)
+                    .map_err(IntoResponse::into_response)?;
+                crate::legal::refuse_pending_documents(&parts.extensions, &bearer.user)
                     .map_err(IntoResponse::into_response)?;
                 Ok(bearer)
             }

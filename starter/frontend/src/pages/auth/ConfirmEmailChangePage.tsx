@@ -82,9 +82,9 @@ export function ConfirmEmailChangePage() {
     subtitle=''
   >
     { state === 'confirming'
-      ? <div className='level'>
+      ? <div className='level-left'>
           <Spinner size='sm' />
-          <p className='w-full'>{
+          <p>{
               t('auth.changeEmail.confirming')
             }</p>
         </div>

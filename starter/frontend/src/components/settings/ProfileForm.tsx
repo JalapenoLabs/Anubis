@@ -90,7 +90,10 @@ export function ProfileForm(props: Props) {
           t('settings.profile.detailsTitle')
         }</h3>
       <form onSubmit={onSubmit}>
-        <div className='level items-start'>
+        {/* Two names are a row on a laptop and a column on a phone, which is
+            a grid rather than a level: a level's items would each keep their
+            own width, and 375px has no room for two. */}
+        <div className='grid items-start gap-4 sm:grid-cols-2'>
           <TextField
             control={form.control}
             name='firstName'

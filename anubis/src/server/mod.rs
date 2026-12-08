@@ -34,7 +34,10 @@
 //!    [`origin::ClientOrigin`] extension the audit log copies onto every event
 //!    the request records. See [`origin`] for what is trusted and why.
 //! 3. **Tracing.** One event per completed request, inside a span carrying the
-//!    method, the path, and the id, at `INFO` (`WARN` for a `5xx`).
+//!    method, the matched route, the path, the query (decoded and masked as an
+//!    error report masks text), the id, and the account once a session or a
+//!    connected client's token resolves it, at `INFO` (`WARN` for a `5xx`).
+//!    Error reports copy the span; see [`crate::reporting`].
 //! 4. **Security headers.** See [`headers`] for the policy and its reasoning.
 //! 5. **CORS**, only when `CORS_ALLOWED_ORIGINS` names origins. Unset means no
 //!    CORS headers at all, which is the strictest posture a browser honors.
@@ -591,7 +594,33 @@ async fn enforce_timeout(
     }
 }
 
+/// The request span's field naming the account the request acts for.
+///
+/// Empty when the span is made, because the account is not known until a
+/// session or a connected client's token resolves it inside the handler.
+/// `CurrentUser`, `SignedIn` and `oauth_server::Bearer` record it; a route
+/// that resolves an account some other way, such as from a one-time upload
+/// URL's row, records the id the same way, so an error report from later in
+/// the request names who it happened to. An id, never an address:
+///
+/// ```ignore
+/// tracing::Span::current().record(
+///     anubis::server::ENDUSER_ID_FIELD,
+///     tracing::field::display(account_id),
+/// );
+/// ```
+pub const ENDUSER_ID_FIELD: &str = "enduser.id";
+
 /// Names each request in the log, so every event under it carries its id.
+///
+/// The span is also what an error report says about the request it happened
+/// in ([`crate::reporting::ErrorLayer`] copies it), so it carries everything a
+/// report needs to name who and where: the method, the route the router
+/// matched, the path, the query decoded and masked, the request id, and two
+/// fields recorded later, the account ([`ENDUSER_ID_FIELD`]) and the source
+/// the request's routes are reported under
+/// ([`crate::reporting::report_as`]). A field recorded on a span that did not
+/// declare it is silently dropped, which is why both are declared empty here.
 #[derive(Debug, Clone, Copy)]
 struct RequestSpan;
 
@@ -601,12 +630,26 @@ impl<B> MakeSpan<B> for RequestSpan {
             .extensions()
             .get::<RequestId>()
             .map_or("-", RequestId::as_str);
+        // The tracing layer is laid over the router rather than around it, so
+        // the request has been routed by now. A request no route matched has
+        // no route, and its path says what it asked for.
+        let route = request
+            .extensions()
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str);
+        // Masked here rather than where a report is built, because the span is
+        // also every log line the request writes.
+        let query = request.uri().query().map(crate::reporting::redact_query);
 
         tracing::info_span!(
             "http.request",
             http.request.method = %request.method(),
+            http.route = route,
             url.path = %request.uri().path(),
+            url.query = query.as_deref(),
             request.id = id,
+            enduser.id = tracing::field::Empty,
+            reporting.source = tracing::field::Empty,
         )
     }
 }

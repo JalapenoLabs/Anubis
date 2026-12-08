@@ -8,6 +8,7 @@ import { frameworkClient } from './frameworkClient'
 import { createAccountRoutes } from './routes/accountRoutes'
 import { createAuthRoutes } from './routes/authRoutes'
 import { createBillingRoutes } from './routes/billingRoutes'
+import { createLegalRoutes } from './routes/legalRoutes'
 import { createNotificationRoutes } from './routes/notificationRoutes'
 import { createOauthRoutes } from './routes/oauthRoutes'
 import { createPublicSettingsRoutes } from './routes/publicSettingsRoutes'
@@ -60,6 +61,7 @@ export function createAnubisApi(options: AnubisApiOptions = {}) {
     ...createResourceGrantRoutes(client),
     ...createBillingRoutes(client),
     ...createNotificationRoutes(client),
+    ...createLegalRoutes(client),
     ...createOauthRoutes(client),
     ...createPublicSettingsRoutes(client),
     ...createReportingRoutes(client),

@@ -70,7 +70,32 @@ describe('register', () => {
       password: 'correct horse battery staple',
       time_zone: 'Europe/Warsaw',
       locale: 'pl',
+      legal_acceptances: [],
     })
+  })
+
+  it('should send the legal documents the person agreed to, in the wire shape', async () => {
+    const { routes, sent } = recordingRoutes()
+
+    await routes.register({
+      email: 'ada@example.com',
+      password: 'correct horse battery staple',
+      legalAcceptances: [
+        {
+          document: 'terms_and_conditions',
+          version: '2026-12-07T00:00:00Z',
+          acceptedAt: '2026-12-08T16:41:09.512Z',
+        },
+      ],
+    })
+
+    expect(sent[0].legal_acceptances).toEqual([
+      {
+        document: 'terms_and_conditions',
+        version: '2026-12-07T00:00:00Z',
+        accepted_at: '2026-12-08T16:41:09.512Z',
+      },
+    ])
   })
 })
 

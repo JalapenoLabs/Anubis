@@ -79,9 +79,9 @@ export function ClaimInvitationPage() {
     subtitle=''
   >
     { state.phase === 'claiming'
-      ? <div className='level'>
+      ? <div className='level-left'>
           <Spinner size='sm' />
-          <p className='w-full'>{
+          <p>{
               t('team.claim.claiming')
             }</p>
         </div>

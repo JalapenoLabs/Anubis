@@ -254,11 +254,16 @@ fn scaffolding_two_models_writes_a_full_stack_slice() {
     assert_anchored(&application, "🐺 anubis:routes", "<ProjectsPage />");
 
     // Only the chain's root reaches the navigation: a nested model is opened
-    // from the record that owns it.
+    // from the record that owns it. The entry lands in the one list the shell
+    // renders from twice, so it shows up inline and in the collapsed menu.
     let shell = read(&app.join("frontend/src/components/AppShell.tsx"));
-    assert!(shell.contains("t('projects.navLink')"), "{shell}");
+    assert!(
+        shell.contains("{ to: UrlTree.projects, label: t('projects.navLink') },"),
+        "{shell}",
+    );
     assert!(!shell.contains("t('goals.navLink')"), "{shell}");
     assert_anchored(&shell, "🐺 anubis:nav", "UrlTree.projects");
+    assert!(shell.contains("navLinks.map"), "{shell}");
 
     let i18n = read(&app.join("frontend/src/i18n.ts"));
     assert!(i18n.contains("import goalsEnUS from './locales/models/goals.en-US.json'"));
@@ -1055,6 +1060,61 @@ fn a_deleted_anchor_stops_the_run_and_names_itself() {
             .filter_map(Result::ok)
             .all(|entry| !entry.file_name().to_string_lossy().contains("priority")),
         "a refused run must not write a migration",
+    );
+
+    std::fs::remove_dir_all(&app).expect("scratch directories are removable");
+}
+
+/// A shell that still writes its links as JSX carries the navigation anchor as
+/// a JSX comment, where the object literal a scaffold now writes cannot go: the
+/// run names the move instead of leaving a shell that no longer compiles.
+#[test]
+fn a_shell_with_jsx_navigation_is_refused_by_name() {
+    let app = copy_starter("jsx-nav");
+
+    let shell_path = app.join("frontend/src/components/AppShell.tsx");
+    let shell = read(&shell_path).replace("// 🐺 anubis:nav", "{/* 🐺 anubis:nav */}");
+    std::fs::write(&shell_path, &shell).expect("the copied shell is writable");
+
+    let output = scaffold(&app, &["Project", "Team", "name:text_field"]);
+    assert!(
+        !output.status.success(),
+        "a JSX navigation anchor must refuse"
+    );
+    let message = stderr(&output);
+    assert!(
+        message.contains("frontend/src/components/AppShell.tsx"),
+        "the message must name the file: {message}",
+    );
+    assert!(
+        message.contains("navLinks"),
+        "the message must name the array the links move into: {message}",
+    );
+    assert!(
+        message.contains("docs/scaffolding.md#a-shell-that-writes-its-links-as-jsx"),
+        "the message must link the steps, which a stamped application has no copy of: {message}",
+    );
+
+    // The run is planned before it writes, so nothing landed anywhere.
+    assert_eq!(
+        read(&shell_path),
+        shell,
+        "a refused run must not touch the shell"
+    );
+    assert!(
+        !app.join("backend/src/projects").exists(),
+        "a refused run must not stamp the model",
+    );
+    let migrations: Vec<String> = std::fs::read_dir(app.join("backend/migrations"))
+        .expect("the migrations directory is readable")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !migrations
+            .iter()
+            .any(|name| name.ends_with("_create_projects")),
+        "a refused run must not write a migration: {migrations:?}",
     );
 
     std::fs::remove_dir_all(&app).expect("scratch directories are removable");

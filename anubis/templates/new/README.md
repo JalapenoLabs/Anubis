@@ -80,10 +80,14 @@ directly.
 - `frontend/`: the React SPA (Vite, HeroUI, Tailwind)
 - `config/roles.yml`: the application's roles and permissions, compiled into
   both backend authorization and frontend affordances
+- `config/billing.yml`: the plans the application sells
+- `config/legal.yml`: the legal documents it publishes, and the cookie consent
+  it asks for. The document pages under `frontend/src/pages/legal/documents/`
+  are placeholders: replace each before you serve anyone
 - `compose.yaml`: the development Postgres
 - `Dockerfile`: the production image, one binary serving the API and the SPA
 - `.env.example`: the development environment, copied to `.env` on first run
-- `.github/workflows/ci.yml`: format, lint, test, build, and the three drift
+- `.github/workflows/ci.yml`: format, lint, test, build, and the four drift
   checks that keep the generated files honest
 
 ## Upgrading Anubis
@@ -101,7 +105,7 @@ anubis upgrade             # or: anubis upgrade --to 0.3.0
 ```
 
 It rewrites both requirements, moves `Cargo.lock` and `yarn.lock`, regenerates
-the three files CI checks for drift, and prints the release notes for the
+the four files CI checks for drift, and prints the release notes for the
 version it landed on. Read them: Anubis is pre-1.0, a minor release may break,
 and the notes are where a break and the steps it takes by hand are named. What
 an upgrade never touches is the files this repository was stamped with, the CI

@@ -55,6 +55,12 @@ pub struct User {
     /// column, so a session is stamped with the generation its credentials
     /// were checked under. See [`crate::auth::session`].
     pub(crate) session_generation: i64,
+    /// The newest version of each legal document the account accepted.
+    ///
+    /// A JSON object from document key to RFC 3339 version, written beside the
+    /// acceptance rows and read by the legal gate on every request. See
+    /// [`crate::legal`].
+    pub accepted_legal_versions: serde_json::Value,
 }
 
 impl fmt::Debug for User {
@@ -73,6 +79,7 @@ impl fmt::Debug for User {
             .field("platform_roles", &self.platform_roles)
             .field("password_change_required", &self.password_change_required)
             .field("session_generation", &self.session_generation)
+            .field("accepted_legal_versions", &self.accepted_legal_versions)
             .finish()
     }
 }
@@ -125,6 +132,14 @@ pub struct UserResponse {
     ///
     /// Consumers render `/users/{id}/avatar?v={avatar_version}`.
     pub avatar_version: Option<String>,
+    /// The legal documents the account must accept before anything else.
+    ///
+    /// Filled by `GET /auth/me`, which is how the SPA learns to open the
+    /// acceptance modal; empty in every other response, and always empty for
+    /// an application without `config/legal.yml`. While it is not, every
+    /// authenticated route the legal gate covers answers `403` with the code
+    /// [`crate::legal::LEGAL_ACCEPTANCE_REQUIRED`]. See `docs/legal.md`.
+    pub pending_legal_documents: Vec<crate::legal::PendingDocument>,
 }
 
 impl UserResponse {
@@ -146,6 +161,7 @@ impl UserResponse {
             password_change_required: user.password_change_required,
             created_at: user.created_at,
             avatar_version,
+            pending_legal_documents: Vec::new(),
         }
     }
 
@@ -185,6 +201,7 @@ mod tests {
             platform_roles: Vec::new(),
             password_change_required: false,
             session_generation: 0,
+            accepted_legal_versions: serde_json::json!({}),
         }
     }
 

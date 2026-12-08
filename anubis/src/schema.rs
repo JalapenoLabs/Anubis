@@ -21,6 +21,7 @@ diesel::table! {
         platform_roles -> Array<Text>,
         password_change_required -> Bool,
         session_generation -> Int8,
+        accepted_legal_versions -> Jsonb,
     }
 }
 
@@ -486,6 +487,47 @@ diesel::table! {
 }
 
 diesel::table! {
+    /// One row per legal document version a person accepted. See
+    /// `docs/legal.md`.
+    ///
+    /// Append-only. `user_id` is null once the account is deleted, which is
+    /// what the copied `email` survives; `accepted_at` is the browser's clock
+    /// and `created_at` the database's.
+    legal_acceptances (id) {
+        id -> Uuid,
+        user_id -> Nullable<Uuid>,
+        email -> Text,
+        document -> Text,
+        document_version -> Timestamptz,
+        source -> Text,
+        accepted_at -> Timestamptz,
+        ip_address -> Nullable<Text>,
+        user_agent -> Nullable<Text>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// One row per cookie consent decision tied to an account. See
+    /// `docs/legal.md`.
+    ///
+    /// Append-only, kept like `legal_acceptances`. `categories` is one boolean
+    /// per category `config/legal.yml` lists.
+    cookie_consents (id) {
+        id -> Uuid,
+        user_id -> Nullable<Uuid>,
+        email -> Text,
+        decision -> Text,
+        categories -> Jsonb,
+        policy_version -> Timestamptz,
+        decided_at -> Timestamptz,
+        ip_address -> Nullable<Text>,
+        user_agent -> Nullable<Text>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     /// The append-only audit log. See `docs/audit.md`.
     ///
     /// `team_id` is null for an account event, which belongs to the person
@@ -684,6 +726,10 @@ diesel::joinable!(notifications -> teams (team_id));
 diesel::joinable!(audit_events -> teams (team_id));
 diesel::joinable!(audit_events -> organizations (organization_id));
 diesel::joinable!(audit_events -> users (user_id));
+// The legal records are written and read on their own, by the person they
+// name, so they declare their key without joining across it.
+diesel::joinable!(legal_acceptances -> users (user_id));
+diesel::joinable!(cookie_consents -> users (user_id));
 
 diesel::table! {
     /// Third-party clients of the authorization server, fetched from a Client

@@ -8,9 +8,15 @@
 //! included, and for every guard built on it ([`crate::guard::PlatformMember`]
 //! and the tenant guards all resolve the user through it).
 //!
+//! The same extractor holds an account that has a legal document to accept,
+//! when the application mounts [`crate::legal::layer`]: `403` with the code
+//! [`crate::legal::LEGAL_ACCEPTANCE_REQUIRED`] until it accepts the version in
+//! force. See `docs/legal.md`.
+//!
 //! [`SignedIn`] is the narrow exception, taken only by the routes an account
-//! must reach to get out of that state: reading itself and changing its
-//! password. Signing out reads the cookie directly and needs neither.
+//! must reach to get out of either state: reading itself, changing its
+//! password, accepting legal documents and recording a cookie decision, and
+//! deleting itself. Signing out reads the cookie directly and needs neither.
 //!
 //! A connected client is held to the same rule: the resource side's
 //! [`crate::oauth_server::Bearer`] refuses a flagged account through
@@ -25,16 +31,24 @@
 //! acts for. The extension is put there by the framework alone, never read
 //! from anything a request carries. [`SignedIn`] does not admit it, so a
 //! connected client can never change the person's password.
+//!
+//! A session that resolves records its account's id on the request span, as
+//! the connected client's [`crate::oauth_server::Bearer`] does, so an error
+//! report from later in the request names who it happened to. A dispatched
+//! request needs no record of its own: it runs inside the tool call whose
+//! bearer already made one.
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum_extra::extract::CookieJar;
+use tracing::Span;
 
 use crate::auth::model::User;
 use crate::auth::session::{self, Sessions};
 use crate::db::DbPool;
 use crate::http::ApiError;
 use crate::oauth_server::ConnectedClient;
+use crate::server::ENDUSER_ID_FIELD;
 
 /// The code a `403` carries when the account must change its password first.
 ///
@@ -50,9 +64,11 @@ pub const PASSWORD_CHANGE_REQUIRED: &str = "password_change_required";
 /// async fn profile(CurrentUser(user): CurrentUser) -> Json<UserResponse> { ... }
 /// ```
 ///
-/// Rejects with `401` when nobody is signed in, and with `403` carrying the
-/// code [`PASSWORD_CHANGE_REQUIRED`] when the account is signed in on a
-/// temporary password; see the module docs.
+/// Rejects with `401` when nobody is signed in, with `403` carrying the code
+/// [`PASSWORD_CHANGE_REQUIRED`] when the account is signed in on a temporary
+/// password, and with `403` carrying
+/// [`crate::legal::LEGAL_ACCEPTANCE_REQUIRED`] when it has a legal document to
+/// accept; see the module docs.
 ///
 /// The extractor reads the connection pool from request extensions, which the
 /// auth router provides for its own routes. Application routers using
@@ -77,6 +93,7 @@ where
             None => signed_in_user(parts).await?,
         };
         refuse_temporary_password(&user)?;
+        crate::legal::refuse_pending_documents(&parts.extensions, &user)?;
         Ok(Self(user))
     }
 }
@@ -108,11 +125,12 @@ pub(crate) fn refuse_temporary_password(user: &User) -> Result<(), ApiError> {
 
 /// Extracts the signed-in user, admitting one that must change its password.
 ///
-/// Only the routes an account needs while it holds a temporary password take
-/// this: `GET /auth/me`, so the SPA can see the flag, and `POST
-/// /auth/change-password`, which clears it. Everything else takes
-/// [`CurrentUser`], and a handler reaching for this one is opting out of the
-/// rule on purpose.
+/// Only the routes an account needs while a gate holds it take this: `GET
+/// /auth/me`, so the SPA can see why; `POST /auth/change-password`, which
+/// clears a temporary password; the legal routes, which lift the legal gate;
+/// and `DELETE /auth/account`, so an account that will not accept new terms
+/// can still leave. Everything else takes [`CurrentUser`], and a handler
+/// reaching for this one is opting out of both rules on purpose.
 #[derive(Debug, Clone)]
 pub struct SignedIn(pub User);
 
@@ -152,8 +170,12 @@ async fn signed_in_user(parts: &Parts) -> Result<User, ApiError> {
             );
             ApiError::internal()
         })?;
+    let user = user.ok_or_else(not_signed_in)?;
 
-    user.ok_or_else(not_signed_in)
+    // The request span names the account from here on, so a fault later in
+    // the request says who it happened to: the id, never the address.
+    Span::current().record(ENDUSER_ID_FIELD, tracing::field::display(user.id));
+    Ok(user)
 }
 
 fn not_signed_in() -> ApiError {

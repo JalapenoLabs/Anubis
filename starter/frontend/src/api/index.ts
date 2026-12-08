@@ -6,14 +6,33 @@ import type { Options } from 'ky'
 import ky from 'ky'
 
 // Misc
-import { CLIENT_TIMEOUT, createAnubisApi, createAnubisPlatformApi, untimedUploads } from '@jalapenolabs/anubis'
+import {
+  CLIENT_TIMEOUT,
+  createAnubisApi,
+  createAnubisPlatformApi,
+  legalAcceptanceHook,
+  untimedUploads,
+} from '@jalapenolabs/anubis'
 import { errorReporter } from '../reporting'
 
+/**
+ * Hooks every client below shares.
+ *
+ * The error reporter's, so a 5xx only the browser saw, or a request that never
+ * got an answer, is reported whichever client met it. And the legal gate's,
+ * which can answer any authenticated request once a new version of a document
+ * is published: every client refreshes the current user when it does, which
+ * opens the acceptance modal. Both read an answer, so both sit in
+ * `afterResponse`. See docs/reporting.md and docs/legal.md in the framework.
+ */
+const hooks = {
+  ...errorReporter.hooks,
+  afterResponse: [ ...errorReporter.hooks.afterResponse, legalAcceptanceHook() ],
+}
+
 // The vite dev server proxies the backend routes; in production the backend
-// serves the SPA, so same-origin works everywhere. Every client carries the
-// error reporter's hooks, so a 5xx only the browser saw is reported whichever
-// client met it.
-export const api = createAnubisApi({ hooks: errorReporter.hooks })
+// serves the SPA, so same-origin works everywhere.
+export const api = createAnubisApi({ hooks })
 
 /**
  * The client for the platform tier's operator routes, such as the credentials.
@@ -22,14 +41,14 @@ export const api = createAnubisApi({ hooks: errorReporter.hooks })
  * application that keeps its operator screens in a separate staff app builds
  * this only there, and its customer build never ships them.
  */
-export const platformApi = createAnubisPlatformApi({ hooks: errorReporter.hooks })
+export const platformApi = createAnubisPlatformApi({ hooks })
 
 /**
  * What the application's own clients share with the framework's: its wait for
  * an answer, under the server's own and past the holds a healthy request
- * meets, an upload left to take as long as its bytes do, and the error
- * reporter's hooks. ky's own ten seconds would report requests the server was
- * about to answer as faults.
+ * meets, an upload left to take as long as its bytes do, and the hooks above.
+ * ky's own ten seconds would report requests the server was about to answer
+ * as faults.
  */
 const clientDefaults = {
   // Application outcomes (403, 404, 400) are modeled responses, not retryable
@@ -37,8 +56,8 @@ const clientDefaults = {
   retry: 0,
   timeout: CLIENT_TIMEOUT,
   hooks: {
-    ...errorReporter.hooks,
-    init: [ untimedUploads, ...errorReporter.hooks.init ],
+    ...hooks,
+    init: [ untimedUploads, ...hooks.init ],
   },
 } satisfies Options
 

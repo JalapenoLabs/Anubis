@@ -116,7 +116,7 @@ jobs:
       - name: Build
         run: yarn build
 
-      # The four generated files must match their sources at the tag, exactly
+      # The five generated files must match their sources at the tag, exactly
       # as they must on every push. A release that ships a stale client is a
       # release nobody can regenerate their way out of.
       - name: Roles drift check
@@ -132,6 +132,13 @@ jobs:
             --file starter/config/billing.yml \
             --out starter/frontend/src/plans.generated.ts
           git diff --exit-code starter/frontend/src/plans.generated.ts
+
+      - name: Legal drift check
+        run: |
+          cargo run --quiet --bin anubis -- legal generate-ts \
+            --file starter/config/legal.yml \
+            --out starter/frontend/src/legal.generated.ts
+          git diff --exit-code starter/frontend/src/legal.generated.ts
 
       - name: Client drift check
         run: |

@@ -22,33 +22,37 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use anubis::auth::CurrentUser;
 use anubis::auth::secret_box::SecretKey;
 use anubis::config::AppConfig;
 use anubis::credentials::{Catalog, TurnstileSecret, Verdict};
 use anubis::db::DbPool;
+use anubis::http::ApiError;
 use anubis::jobs::Job;
 use anubis::rate_limit::{RateLimitConfig, RateLimiter};
 use anubis::reporting::github::{Credentials, CredentialsFuture, GitHub, Target, Usage};
 use anubis::reporting::turnstile::Turnstile;
 use anubis::reporting::{
-    DEFAULT_NEW_BROWSER_FAULTS, FileErrorReport, FileUserReport, FiledIssue, Filer, Intake,
-    MAX_ISSUES_PER_WINDOW, NewIssue, Outcome, Report, Reporter, Source, SourceMaps, Tracker,
-    TrackerError, TrackerFuture, record,
+    DEFAULT_NEW_BROWSER_FAULTS, ErrorLayer, FileErrorReport, FileUserReport, FiledIssue, Filer,
+    Intake, MAX_ISSUES_PER_WINDOW, NewIssue, Outcome, Report, Reporter, Source, SourceMaps,
+    Tracker, TrackerError, TrackerFuture, record,
 };
 use anubis::roles::RoleSet;
-use anubis::schema::{error_reports, jobs, staff_channel_deliveries, user_reports};
-use axum::Router;
+use anubis::schema::{error_reports, jobs, staff_channel_deliveries, user_reports, users};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{CONTENT_TYPE, COOKIE, USER_AGENT};
 use axum::http::{HeaderMap, HeaderName, Request, StatusCode};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use http_body_util::BodyExt;
 use serde_json::{Value as JsonValue, json};
-use support::{Harness, TestDatabase, register};
+use support::oauth::{MetadataDocument, OPERATOR_RESOURCE, connect, connect_to, mcp, mcp_at};
+use support::{Harness, TestDatabase, console, register, send};
 use tower::ServiceExt;
+use tracing_subscriber::layer::SubscriberExt as _;
 use uuid::Uuid;
 
 /// What the fake tracker answers `create` with.
@@ -741,6 +745,272 @@ async fn a_500_nobody_logged_is_reported_and_a_panic_answers_500() {
             2,
         )],
         "two requests to one route are one fault, and the panic is the panic hook's to report",
+    );
+}
+
+/// Fails the way an application's handler does, for whoever is signed in: it
+/// logs why at `ERROR` and answers the generic `500`.
+async fn failing_thing(CurrentUser(_user): CurrentUser) -> Result<&'static str, ApiError> {
+    tracing::error!(
+        error.message = "connection refused",
+        "the thing could not be read: {{error.message}}",
+    );
+    Err(ApiError::internal())
+}
+
+/// A JSON-RPC call of the tool `name`, with no arguments.
+fn tool_call(name: &str) -> JsonValue {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": {} },
+    })
+}
+
+/// One recorded fault as the narrative reads it.
+#[derive(Debug)]
+struct RecordedFault {
+    fingerprint: String,
+    source: String,
+    kind: String,
+    /// The latest occurrence's facts, by label.
+    facts: Vec<(String, String)>,
+}
+
+impl RecordedFault {
+    fn fact(&self, label: &str) -> Option<&str> {
+        self.facts
+            .iter()
+            .find(|(held, _value)| held == label)
+            .map(|(_label, value)| value.as_str())
+    }
+}
+
+/// Every fault recorded, with what its latest occurrence said.
+async fn recorded_faults(connection: &mut AsyncPgConnection) -> Vec<RecordedFault> {
+    let rows: Vec<(String, String, String, JsonValue)> = error_reports::table
+        .select((
+            error_reports::fingerprint,
+            error_reports::source,
+            error_reports::kind,
+            error_reports::sample,
+        ))
+        .load(connection)
+        .await
+        .expect("the reports are readable");
+
+    rows.into_iter()
+        .map(|(fingerprint, source, kind, sample)| RecordedFault {
+            fingerprint,
+            source,
+            kind,
+            facts: sample["facts"]
+                .as_array()
+                .expect("a sample carries its facts")
+                .iter()
+                .map(|fact| {
+                    (
+                        fact["label"].as_str().unwrap_or_default().to_owned(),
+                        fact["value"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear narrative: one account fails in three places, and the faults are read back and filed"
+)]
+async fn a_fault_names_who_it_happened_to_and_a_connected_clients_is_filed_apart() {
+    let Some(database) = TestDatabase::create("reporting_flow request").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+    let pool = harness.pool.clone();
+
+    // Captured first and stamped once the process knows its build, in the
+    // order an application boots: the layer's clone must carry the fact.
+    let (reporter, inbox) = Reporter::new(Source::Server);
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(ErrorLayer::new(reporter.clone())),
+    );
+    let reporter = reporter.with_fact("Build", "8fefac2");
+
+    let things = Router::new()
+        .route("/things/{thing_id}", get(failing_thing))
+        .layer(Extension(pool.clone()));
+    let app = anubis::server::harden(
+        anubis::reporting::instrument(harness.router.clone().merge(things), reporter.clone()),
+        pool.clone(),
+        &Harness::config(),
+    );
+
+    // One person, in a browser, with a client connected to each endpoint.
+    let email = format!("reporting-{}@example.com", Uuid::new_v4());
+    let cookie = register(&harness.router, &email).await;
+    let mut connection = pool.get().await.expect("a connection");
+    diesel::update(users::table.filter(users::email.eq(&email)))
+        .set(users::platform_roles.eq(vec!["operator".to_owned()]))
+        .execute(&mut connection)
+        .await
+        .expect("the role is granted");
+    let account: Uuid = users::table
+        .filter(users::email.eq(&email))
+        .select(users::id)
+        .first(&mut connection)
+        .await
+        .expect("the account exists");
+    let document = MetadataDocument::serve("Claude Code");
+    let reader = connect(&harness.router, &cookie, &document.client_id, "notes:read").await;
+    let operator = connect_to(
+        &harness.router,
+        &cookie,
+        &document.client_id,
+        console::SCOPE_READ,
+        OPERATOR_RESOURCE,
+    )
+    .await;
+
+    // A route that fails in the browser.
+    let (status, _headers, _body) = send(
+        &app,
+        "GET",
+        "/things/42?email=a%40b.com&token=secret&code=spent",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // A tool that breaks its own output schema, which the framework logs from
+    // the task the protocol layer runs the call on.
+    let (status, _headers, answer) = mcp(
+        &app,
+        Some(&reader.access_token),
+        &tool_call("misreport"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {answer}");
+    assert_eq!(answer["result"]["isError"], true, "body: {answer}");
+
+    // A console tool whose dispatched route fails, on the second endpoint.
+    let (status, _headers, answer) = mcp_at(
+        &app,
+        console::PATH,
+        Some(&operator.access_token),
+        &tool_call("read_broken_ledger"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {answer}");
+    assert_eq!(answer["result"]["isError"], true, "body: {answer}");
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let draining = tokio::spawn(inbox.run(pool.clone(), async move {
+        let _stopped = stopped.await;
+    }));
+    let _sent = stop.send(());
+    draining.await.expect("the inbox drains");
+
+    let faults = recorded_faults(&mut connection).await;
+    let account = account.to_string();
+    let find = |kind: &str| {
+        faults
+            .iter()
+            .find(|fault| fault.kind == kind)
+            .unwrap_or_else(|| panic!("a fault logged by {kind} in {faults:#?}"))
+    };
+
+    let browser = find("reporting_flow");
+    assert_eq!(browser.source, "server");
+    for (label, expected) in [
+        ("Method", "GET"),
+        ("Route", "/things/{thing_id}"),
+        ("Path", "/things/42"),
+        (
+            "Query",
+            "email=[redacted email]&token=[redacted]&code=[redacted]",
+        ),
+        ("Account", account.as_str()),
+        ("Build", "8fefac2"),
+    ] {
+        assert_eq!(
+            browser.fact(label),
+            Some(expected),
+            "{label} in {browser:#?}"
+        );
+    }
+
+    let tool = find("anubis::mcp");
+    assert_eq!(
+        tool.source, "mcp",
+        "a fault in a tool is the connected client's"
+    );
+    assert_eq!(tool.fact("Route"), Some("/mcp"), "{tool:#?}");
+    assert_eq!(tool.fact("Account"), Some(account.as_str()), "{tool:#?}");
+    assert_eq!(tool.fact("Build"), Some("8fefac2"), "{tool:#?}");
+
+    let dispatched = find("reporting_flow::support::console");
+    assert_eq!(
+        dispatched.source, "mcp",
+        "a route a tool dispatches runs inside the tool's call"
+    );
+    assert_eq!(
+        dispatched.fact("Route"),
+        Some("/mcp/operator"),
+        "{dispatched:#?}"
+    );
+    assert_eq!(
+        dispatched.fact("Account"),
+        Some(account.as_str()),
+        "{dispatched:#?}"
+    );
+
+    assert_eq!(
+        faults.len(),
+        3,
+        "each failure is one fault, and none is reported twice: {faults:#?}",
+    );
+
+    // Filing the tool's fault opens an issue that names its source, and says
+    // when the occurrence it quotes happened.
+    let filing = queued_jobs(&mut connection)
+        .await
+        .into_iter()
+        .find(|job| job.fingerprint == tool.fingerprint)
+        .expect("the tool's fault is queued for filing");
+    let tracker = FakeTracker::new(Answer::Accept);
+    Filer::new(
+        pool.clone(),
+        Arc::<FakeTracker>::clone(&tracker),
+        "the suite",
+    )
+    .file(filing)
+    .await
+    .expect("filing must succeed");
+    let created = tracker.state().created.clone();
+    assert_eq!(created.len(), 1);
+    assert!(
+        created[0].title.starts_with("[mcp] "),
+        "{}",
+        created[0].title
+    );
+    assert!(
+        created[0].body.contains("| Source | `mcp` |"),
+        "{}",
+        created[0].body
+    );
+    assert!(
+        created[0]
+            .body
+            .contains("The occurrence quoted here happened at "),
+        "{}",
+        created[0].body
     );
 }
 

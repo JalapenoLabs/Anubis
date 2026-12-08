@@ -335,6 +335,7 @@ impl Filer {
                     fingerprint,
                     occurrences: row.occurrences,
                     sample: &sample,
+                    sampled_at: row.last_seen_at,
                     product: &self.product,
                     recurrence_of,
                 }),

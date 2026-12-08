@@ -448,14 +448,20 @@ struct DeleteAccountBody {
 /// nobody can reach any more, keeps the surviving ones administrable, ends
 /// every session, and then deletes the user, so the account can never be half
 /// gone. The rules live in `docs/tenancy.md`.
+///
+/// Takes [`SignedIn`] so the legal gate never holds it: a person who will not
+/// accept new terms can still close their account. A temporary password is
+/// still refused, explicitly, and a connected client cannot delete the account
+/// it acts for, because `SignedIn` admits only a session.
 async fn delete_account(
     State(state): State<AuthState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
     sessions: Sessions,
     context: audit::Context,
     jar: CookieJar,
     Json(body): Json<DeleteAccountBody>,
 ) -> Result<impl IntoResponse, ApiError> {
+    crate::auth::refuse_temporary_password(&user)?;
     verify_password_or_reject(&state.hasher, &user, body.password).await?;
 
     let mut connection = state.pool.get().await.map_err(log_internal)?;

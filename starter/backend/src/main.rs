@@ -17,13 +17,14 @@ use std::sync::Arc;
 use anubis::billing::PlanSet;
 use anubis::config::AppConfig;
 use anubis::credentials::Credentials;
+use anubis::legal::DocumentSet;
 use anubis::reporting::{self, Reporter, Source};
 use anubis::roles::RoleSet;
 use anubis::staff_channels::StaffChannels;
 use anubis::{db, server, telemetry};
 use anubis_starter::{
-    APP_MIGRATIONS, BILLING_YML, ROLES_YML, account_router, api_v1_router, mcp_tools, oauth_scopes,
-    openapi, register_jobs, staff_channel_events, webhook_options, webhooks_router,
+    APP_MIGRATIONS, BILLING_YML, LEGAL_YML, ROLES_YML, account_router, api_v1_router, mcp_tools,
+    oauth_scopes, openapi, register_jobs, staff_channel_events, webhook_options, webhooks_router,
 };
 use axum::Router;
 use mimalloc::MiMalloc;
@@ -69,7 +70,7 @@ async fn main() {
         .expect("failed to install the tracing subscriber");
     reporting::install_panic_hook(reporter.clone());
 
-    let (roles, plans) = definitions();
+    let (roles, plans, documents) = definitions();
     let pool = database(&config, &roles).await;
 
     let (stop_reporting, reporting_stops) = tokio::sync::oneshot::channel::<()>();
@@ -150,6 +151,9 @@ async fn main() {
         // The signed-in user's notification inbox at /account/notifications,
         // beside the application's own account routes below.
         .nest("/account", anubis::notifications::router(pool.clone()))
+        // Accepting legal documents and recording a cookie decision, at
+        // /account/legal. See docs/legal.md.
+        .nest("/account", anubis::legal::router(pool.clone()))
         // The team's audit log, read-only, beside the records it is about.
         .nest(
             "/account",
@@ -252,9 +256,12 @@ async fn main() {
         .nest("/webhooks", webhooks_router(&pool))
         // Application routes guard with TeamMember / OrganizationMember /
         // CurrentUser through these extensions.
-        .layer(anubis::guard::layer(pool.clone(), roles));
+        .layer(anubis::guard::layer(pool.clone(), roles))
+        // The legal gate: every signed-in route answers 403 until the account
+        // accepts the current version of each document that requires it.
+        .layer(anubis::legal::layer(documents.clone()));
 
-    let app = reporting::instrument(behind_the_spa(app, &config), reporter);
+    let app = reporting::instrument(behind_the_spa(app, &config, &documents), reporter);
 
     // Background jobs run in this process, in a worker built beside this one.
     let worker = worker(
@@ -326,11 +333,11 @@ async fn database(config: &AppConfig, roles: &RoleSet) -> db::DbPool {
     pool
 }
 
-/// The application's roles and plans, validated before anything is served.
+/// The application's roles, plans, and legal documents, validated before anything is served.
 ///
 /// # Panics
-/// Panics when either file is invalid, so a bad edit stops the boot.
-fn definitions() -> (RoleSet, PlanSet) {
+/// Panics when any of the files is invalid, so a bad edit stops the boot.
+fn definitions() -> (RoleSet, PlanSet, DocumentSet) {
     // Validated at boot so a bad roles.yml edit can never reach traffic.
     let roles = RoleSet::from_yaml(ROLES_YML).expect("config/roles.yml is invalid");
     tracing::info!(
@@ -348,7 +355,14 @@ fn definitions() -> (RoleSet, PlanSet) {
          {{billing.plan.free}}",
     );
 
-    (roles, plans)
+    // And a bad legal.yml stops the boot rather than the sign-up page.
+    let documents = DocumentSet::from_yaml(LEGAL_YML).expect("config/legal.yml is invalid");
+    tracing::info!(
+        legal.document.count = documents.documents().len(),
+        "legal documents loaded: {{legal.document.count}} documents",
+    );
+
+    (roles, plans, documents)
 }
 
 /// The OAuth authorization server and the MCP endpoint its tokens open.
@@ -382,14 +396,17 @@ fn connected_clients(
 /// # Panics
 /// Panics when `SPA_DIR` names something that is not a built frontend, which is
 /// a deployment mistake worth stopping the boot for.
-fn behind_the_spa(app: Router, config: &AppConfig) -> Router {
+fn behind_the_spa(app: Router, config: &AppConfig, documents: &DocumentSet) -> Router {
     let Some(dir) = &config.spa_dir else {
         return app;
     };
 
+    // `.legal` answers /tos and the other short addresses with permanent
+    // redirects, and serves robots.txt and sitemap.xml; see docs/legal.md.
     let assets = anubis::spa::Assets::new(dir)
         .expect("SPA_DIR must point at a built frontend (yarn build)")
-        .reserve("/account");
+        .reserve("/account")
+        .legal(documents, &config.app_url);
     app.fallback_service(assets.into_service())
 }
 

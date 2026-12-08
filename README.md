@@ -108,6 +108,7 @@ feature categories are on the left.
 | **Realtime** | Ships | Server-Sent Events: one session-authenticated stream, team- and user-scoped channels with payloads and ids, resume from a bounded replay log, application streams of your own, in process by default and Redis across instances |
 | **Notifications** | Ships | A framework-owned inbox, one `notify` call that commits with the write that caused it, a realtime bell with an unread badge, and the framework's own notices for invitations, roles, and failing endpoints |
 | **Billing** | Ships | Plans in `config/billing.yml`, Stripe Checkout and the customer portal, the subscription projection kept current by Stripe's events, reconciliation, hard and soft limits, per-seat pricing, a prepaid credit wallet with top-ups, auto-recharge, and a spend API, paid-status plan resolution, and the billing screen |
+| **Legal documents and consent** | Ships | Documents declared in `config/legal.yml`, one versioned acceptance row per document with its origin, a gate that holds a signed-in person until they accept a new version, a cookie banner whose decision reaches the account, redirects from short addresses, and the document pages, footer links, and sign-up switch as components |
 | **Audit log** | Ships | An append-only record that commits with the write that caused it, framework surfaces recording themselves, every scaffolded model audited with no per-model code, and an admin-gated team screen |
 | **Email** | Ships | One `Mailer` with log, test, and SMTP backends, plus optional DKIM signing |
 | **Abuse limits** | Ships | Per-client and per-recipient budgets on the auth endpoints, answering `429` with `Retry-After`, and a bounded gate in front of every argon2 computation |
@@ -116,7 +117,8 @@ feature categories are on the left.
 | **Testing** | Ships | Unit tests, narrative integration suites against real Postgres, concurrency and adversarial suites, Vitest on both packages, and Playwright end to end |
 | **i18n** | Partial | i18next throughout and per-model locale files emitted by the scaffolder. English is the only bundled locale |
 | **Three-level ownership** | Ships | `Task Goal,Project,Team` generates. Handlers authorize every hop of the chain, the team is read off the chain's root rather than copied onto the row, and a nested model owns the show page its own children attach to. A fourth link is refused by name |
-| **Themes, dark mode, mobile navigation** | Not yet | One Tailwind and HeroUI look, a desktop navbar, no theme engine |
+| **Responsive shell** | Ships | HeroUI's navbar collapse, with the scaffolded links feeding the bar and the mobile menu from one list, and a responsive pass over every core and scaffolded screen |
+| **Themes and dark mode** | Not yet | One Tailwind and HeroUI look, no theme engine |
 | **Admin panel, impersonation, onboarding wizard** | Not yet | No equivalent of Bullet Train's Avo integration or "become user" |
 | **Conversations** | Not yet | Tracked for after M5 |
 | **Published packages** | Not yet | Applications depend on the framework from git until the crate and the npm package publish |
@@ -138,6 +140,7 @@ feature categories are on the left.
 - [Staff channels](docs/staff-channels.md)
 - [Audit log](docs/audit.md)
 - [Billing](docs/billing.md)
+- [Legal documents and consent](docs/legal.md)
 - [Email](docs/email.md)
 - [Upgrading](docs/upgrading.md)
 - [Testing](docs/testing.md)

@@ -37,6 +37,27 @@ export const IMAGE_REFUSED = 'image_refused'
 export const IMAGE_SCREEN_UNAVAILABLE = 'image_screen_unavailable'
 
 /**
+ * The code a `403` carries while the account has a legal document to accept.
+ *
+ * The application published a new version of a document that requires
+ * acceptance, or the account was created without a sign-up form. Every route
+ * the legal gate covers answers this until the account accepts; `me` reports
+ * which documents in `pendingLegalDocuments`, and `LegalAcceptanceModal`
+ * collects the acceptance. `legalAcceptanceHook` refreshes the current user
+ * whenever any request answers it.
+ */
+export const LEGAL_ACCEPTANCE_REQUIRED = 'legal_acceptance_required'
+
+/**
+ * The code a `409` carries when an acceptance names a version not in force.
+ *
+ * A newer version was published after this page loaded. Nothing was
+ * recorded; refresh the current user, show the person the new text, and ask
+ * again.
+ */
+export const LEGAL_VERSION_OUTDATED = 'legal_version_outdated'
+
+/**
  * The code a report from someone not signed in carries when it sent no
  * Turnstile token: render the widget and send its token.
  */

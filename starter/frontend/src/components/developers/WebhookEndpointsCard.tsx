@@ -205,7 +205,11 @@ export function WebhookEndpointsCard(props: Props) {
       <p className='compact opacity-70'>{
           t('developers.webhooks.subtitle')
         }</p>
-      <div className='relaxed'>
+      {/* `removeWrapper` drops HeroUI's own scroll container along with its
+          card chrome, so the table needs one of its own: without it a narrow
+          viewport clips the last columns against the card's edge, and the row
+          actions in them cannot be reached at all. */}
+      <div className='relaxed overflow-x-auto'>
         <Table
           removeWrapper
           aria-label={t('developers.webhooks.title')}

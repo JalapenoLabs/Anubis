@@ -20,6 +20,7 @@ Everything Bullet Train does at runtime through Rails reflection, Anubis does at
 | Background jobs | Postgres-backed queue | Enqueue commits in the same transaction as the domain write that caused it. At-least-once, retried on a widening backoff, then dead-lettered. See [jobs.md](jobs.md) |
 | Notifications | Postgres rows, plus a realtime ping | One row per person told about one thing, written on the caller's connection so it commits with the change it announces. The bell refetches on the ping. See [notifications.md](notifications.md) |
 | Audit log | Append-only Postgres rows | One row per recorded act, written on the caller's connection so it commits with the write that caused it. Framework surfaces record themselves, and scaffolded models ride the seams webhooks emit from. See [audit.md](audit.md) |
+| Legal documents and consent | `config/legal.yml`, append-only Postgres rows, a gate in the account extractor | One acceptance row per document per version with its origin, a cookie decision tied to the account, and `403` on every signed-in route until a new version is accepted. See [legal.md](legal.md) |
 | Passwords | argon2id | |
 | Abuse limits | In-process GCRA, per client and per email recipient | Budgets on the auth endpoints, answering `429` with `Retry-After`. Bounded memory, no Redis, and therefore per instance. See [api.md](api.md#rate-limiting) |
 | Secrets at rest | AES-256-GCM (`aes-gcm`, pure Rust) | For secrets the app must read back, such as TOTP seeds and stored credentials; everything else is hashed. Keyed by `ANUBIS_SECRET_KEY` (base64, 32 bytes), required in production, with a public development fallback that warns at startup |
@@ -60,6 +61,14 @@ Replacing the key without keeping the old one is a one-way door: every value sea
 | i18n | i18next, per-model locale files emitted by the scaffolder |
 | Unit and component tests | Vitest, with Testing Library over happy-dom. See [testing.md](testing.md#frontend-tests) |
 | E2E tests | Playwright |
+
+### The application shell
+
+`frontend/src/components/AppShell.tsx` is the signed-in frame: a HeroUI `Navbar`, the breadcrumb trail, the page, and the site footer that every layout carries ([legal.md](legal.md)). It follows HeroUI's collapse pattern. The bar keeps what a phone still needs at a tap, namely the brand, the team switcher, the notification bell, and the account menu; only the page links collapse, into a `NavbarMenu` a `NavbarMenuToggle` opens below `lg`. The menu mounts directly after the bar rather than at the end of the document, so its links follow the bar in tab and reading order, and Escape closes it. The bar, the page column, and the footer narrow together, so the brand, the page heading, and the footer's text share one left edge at every width. The team switcher and the account menu are capped at the screen's width less a gutter, and an entry too long for that (an organization name, the signed-in address) is cut short rather than widening the page.
+
+**Both navigations render from one list.** The shell builds a `navLinks` array of `{ to, label }` and maps it twice, once into `NavbarItem`s the bar shows from `lg` up and once into `NavbarMenuItem`s the menu shows. The `// 🐺 anubis:nav` anchor closes that array, so `anubis scaffold model` adds a screen by inserting a single entry and both surfaces pick it up. An application adding a link by hand writes it in the same array, never in the JSX. A link needing the selected team is pushed after the anchor, because a scaffolded model never needs one and the team-scoped screens come last. A shell that still writes its links as JSX, with the anchor as a JSX comment between them, is refused by `anubis scaffold model` with the move spelled out, because the entry it writes is an object literal.
+
+The breadcrumb trail keeps each separator with the crumb it introduces and cuts a name wider than the screen short; the page heading below it carries the full name.
 
 Route guards preserve where the user was headed. When the auth guard turns a signed-out visitor away, it sends them to `/sign-in?next=<path>`, and the guest guard returns them to that path the moment a session exists. The destination rides in the query string because the flow that needs it most, an invitation link opened from an email, is a cold page load that router state would not survive. Every destination passes through `sanitizeDestination` in the app's `urls.ts`, which accepts root-relative paths only, so the parameter cannot become an open redirect.
 

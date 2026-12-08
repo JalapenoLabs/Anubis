@@ -8,7 +8,7 @@ This page is the full statement of the design. [getting-started.md](getting-star
 
 Templates are real, functional, compiling code, not a DSL. The generator transforms template files into your model's names and namespaces, and the output is standard Rust and standard React that you own and edit freely.
 
-Generated files contain magic anchor comments (`// 🐺 anubis:record-fields`, `{/* 🐺 anubis:nav */}`) that later scaffold commands use as insertion targets. Do not delete them. This is exactly Bullet Train's magic-comment mechanism, and it is what makes `scaffold field` able to keep editing files you have customized.
+Generated files contain magic anchor comments (`// 🐺 anubis:record-fields`, `{/* 🐺 anubis:children */}`) that later scaffold commands use as insertion targets. Do not delete them. This is exactly Bullet Train's magic-comment mechanism, and it is what makes `scaffold field` able to keep editing files you have customized.
 
 The template models mirror Bullet Train's naming for the same reason Bullet Train chose it: `scaffolding::absolutely_abstract::CreativeConcept` (root), `scaffolding::completely_concrete::TangibleThing` (child), and `scaffolding::exceedingly_granular::GranularDetail` (grandchild) carry enough namespacing fidelity to transform into any real-world chain of namespaces. They live in the starter host app as compiling, CI-tested code, so the templates can never rot. `scaffolding::incidentally_linked::IncidentalLinkage` is the fourth, the join model, and `scaffolding::merely_peripheral::PeripheralNotion` is the second team-owned model it links. `scaffolding::hypothetically_remote::HypotheticalSenderWebhook` is the last, the incoming webhook receiver, named for a sender the application will never meet.
 
@@ -61,11 +61,22 @@ The vocabulary comes in two halves. **Model anchors** sit in files the whole app
 | `// 🐺 anubis:url-factories` | `frontend/src/urls.ts` | link factory functions |
 | `// 🐺 anubis:page-imports` | `frontend/src/App.tsx` | page imports |
 | `{/* 🐺 anubis:routes */}` | `frontend/src/App.tsx` | `<Route>` elements |
-| `{/* 🐺 anubis:nav */}` | `frontend/src/components/AppShell.tsx` | navigation entries |
+| `// 🐺 anubis:nav` | `frontend/src/components/AppShell.tsx` | `navLinks` entries |
 | `// 🐺 anubis:locale-imports` | `frontend/src/i18n.ts` | per-model locale imports |
 | `// 🐺 anubis:locales` | `frontend/src/i18n.ts` | per-model locale spreads |
 | `// 🐺 anubis:child-imports` | every show page | imports of child section components |
 | `{/* 🐺 anubis:children */}` | every show page | child section elements |
+
+The navigation anchor closes the shell's `navLinks` array, which the bar and the collapsed mobile menu both render from.
+
+#### A shell that writes its links as JSX
+
+A shell can list its links as JSX instead, with `{/* 🐺 anubis:nav */}` between `NavbarItem` elements. The entry a scaffold writes is an object literal, so `scaffold model` refuses that shell by name, before writing anything, and links here. Moving the links into the array is a one-time edit to `frontend/src/components/AppShell.tsx`:
+
+1. Declare `const navLinks: { to: string, label: string }[]` holding the links the bar lists, and close it with `// 🐺 anubis:nav` where the JSX comment was. A link that needs the selected team is pushed onto the array after it.
+2. Render the array twice: into `NavbarItem`s with `className='hidden lg:flex'` in the bar, and into `NavbarMenuItem`s inside a `NavbarMenu`, opened by a `NavbarMenuToggle` with `className='lg:hidden'` at the start of the bar.
+
+The starter's [`AppShell.tsx`](../starter/frontend/src/components/AppShell.tsx) is the shape to copy, and [architecture.md](architecture.md#the-application-shell) says why it is built that way.
 
 #### Field anchors
 
@@ -282,7 +293,7 @@ and on the frontend:
 - the form component (`frontend/src/components/<Model>Form.tsx`), one field component per attribute, creating or editing
 - the model's locale file (`frontend/src/locales/models/<models>.en-US.json`), and its import and spread in `i18n.ts`
 - the show page (`frontend/src/pages/<Model>Page.tsx`), its `UrlTree` entry and link factory in `urls.ts`, and its import and `<Route>` element in `App.tsx`
-- for a team-owned model: the list page (`frontend/src/pages/<Models>Page.tsx`) beside it, a second `UrlTree` entry and route, and the navigation entry in `AppShell.tsx`
+- for a team-owned model: the list page (`frontend/src/pages/<Models>Page.tsx`) beside it, a second `UrlTree` entry and route, and one `navLinks` entry in `AppShell.tsx`, which the shell renders into both the inline navbar and the collapsed mobile menu
 - for a nested model, at either depth: the section component (`frontend/src/components/<Models>Section.tsx`) holding its table and form, plus its import and element inside the parent's show page
 
 Every artifact is a transformation of the application's own files: the migration comes from the migration that created the template's table, the schema block from the template's `table!` block, the module from the template module, the test from the template's narrative, the pages from the template model's pages. Improving a template improves every later scaffold.

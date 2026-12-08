@@ -340,12 +340,20 @@ impl FilingRow {
     }
 
     /// The source it was recorded under.
+    ///
+    /// A name no source has was written by a build newer than this one, and
+    /// is filed as the server's rather than not at all: the issue is still
+    /// worth having, and its title already names the source it was counted
+    /// under.
     pub fn source(&self) -> Source {
-        match self.source.as_str() {
-            "browser" => Source::Browser,
-            "worker" => Source::Worker,
-            _ => Source::Server,
-        }
+        Source::parse(&self.source).unwrap_or_else(|| {
+            tracing::warn!(
+                report.source = %self.source,
+                "a fault was recorded under {{report.source}}, which this build does not \
+                 know, so its issue is filed as the server's",
+            );
+            Source::Server
+        })
     }
 
     /// The latest occurrence. A sample that no longer decodes renders as its

@@ -487,16 +487,14 @@ impl ModelScaffold {
     }
 
     /// The navigation entry inserted into `AppShell.tsx`.
+    ///
+    /// One entry in the shell's `navLinks` array, which both the inline bar
+    /// and the collapsed mobile menu render from, so a scaffolded model
+    /// reaches both surfaces from a single insertion.
     #[must_use]
     pub fn nav_item(&self) -> String {
         let list = self.model.camel_plural();
-        format!(
-            "<NavbarItem>
-  <Link to={{UrlTree.{list}}} className='opacity-80 hover:opacity-100'>{{
-      t('{list}.navLink')
-    }}</Link>
-</NavbarItem>",
-        )
+        format!("{{ to: UrlTree.{list}, label: t('{list}.navLink') }},")
     }
 
     /// The locale import inserted into `frontend/src/i18n.ts`.
@@ -1004,7 +1002,11 @@ mod tests {
                 .contains("path={UrlTree.projects}")
         );
         assert!(scaffold.route_elements().contains("<ProjectPage />"));
-        assert!(scaffold.nav_item().contains("t('projects.navLink')"));
+        assert_eq!(
+            scaffold.nav_item(),
+            "{ to: UrlTree.projects, label: t('projects.navLink') },",
+            "one entry in the list both navigations render from",
+        );
         assert_eq!(
             scaffold.locale_import(),
             "import projectsEnUS from './locales/models/projects.en-US.json'",

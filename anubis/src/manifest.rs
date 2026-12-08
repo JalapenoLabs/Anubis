@@ -415,6 +415,17 @@ static FRAMEWORK_ROUTES: &[RouteEntry] = &[
         path: "/account/notifications/{notification_id}/read",
         area: "notifications",
     },
+    // The signed-in account's legal acceptances and cookie consent.
+    RouteEntry {
+        method: "POST",
+        path: "/account/legal/acceptances",
+        area: "legal",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/account/legal/cookie-consents",
+        area: "legal",
+    },
     // The OAuth authorization server for connected clients: discovery,
     // registration, consent, the device grant, tokens, and the account's
     // connections.
@@ -763,6 +774,7 @@ plans:
                 ),
             )
             .nest("/account", crate::notifications::router(pool.clone()))
+            .nest("/account", crate::legal::router(pool.clone()))
             .nest(
                 "/billing",
                 crate::billing::router(

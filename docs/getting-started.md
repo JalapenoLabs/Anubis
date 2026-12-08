@@ -73,6 +73,7 @@ Commands:
   routes    Print the framework route table
   roles     Validate and compile the application's roles.yml
   billing   Compile the application's billing.yml for the frontend
+  legal     Compile the application's legal.yml for the frontend
   openapi   Export the framework's OpenAPI 3.1 document as JSON
   client    Generate clients from the OpenAPI document
   secret    Mint the secrets an application's environment needs
@@ -112,7 +113,8 @@ acme-crm/
 ├── frontend/           the React SPA: src/, e2e/
 ├── config/
 │   ├── roles.yml       the permission vocabulary and the roles every organization starts with
-│   └── billing.yml     the subscription plans this application sells
+│   ├── billing.yml     the subscription plans this application sells
+│   └── legal.yml       the legal documents it publishes and the cookie consent it asks for
 ├── compose.yaml        the development Postgres
 ├── Dockerfile          the production image, one binary serving API and SPA
 ├── .env.example        the development environment, copied to .env on first run
@@ -180,6 +182,7 @@ anubis doctor
 [warn] ANUBIS_SECRET_KEY not set; secrets at rest use the public development key. Generate one with `anubis secret generate`
 [ ok ] config/roles.yml is valid (4 roles)
 [ ok ] config/billing.yml is valid (2 plans, free plan "free")
+[ ok ] config/legal.yml is valid (3 documents, 2 requiring acceptance)
 
 All good.
 ```

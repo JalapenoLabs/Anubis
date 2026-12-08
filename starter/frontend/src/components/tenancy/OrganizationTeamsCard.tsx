@@ -112,7 +112,9 @@ export function OrganizationTeamsCard(props: Props) {
       }
       { props.canManage
         ? <form onSubmit={onCreate}>
-            <div className='level items-start'>
+            {/* The name field owns the width it can get, so the button goes
+                under it rather than beside it once there is no room. */}
+            <div className='flex flex-col gap-4 sm:flex-row sm:items-start'>
               <Input
                 label={t('organization.settings.teamName')}
                 className='w-full'
@@ -122,7 +124,7 @@ export function OrganizationTeamsCard(props: Props) {
               <Button
                 type='submit'
                 color='primary'
-                className='shrink-0 self-center'
+                className='self-center sm:shrink-0'
                 isDisabled={!name.trim() || isCreating}
                 isLoading={isCreating}
               >

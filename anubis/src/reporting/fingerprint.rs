@@ -247,6 +247,46 @@ mod tests {
     }
 
     #[test]
+    fn a_fingerprint_already_recorded_never_moves() {
+        // Each of these is a row in a deployment's `error_reports` and a line
+        // in an open issue. A change that moves one files every open fault
+        // again, so the values are written out rather than computed: they
+        // were taken before anything here was changed, and a failure means the
+        // change has to stop moving them.
+        assert_eq!(
+            fingerprint(
+                Source::Server,
+                "http.request.failed",
+                "",
+                "GET /operator/entries/{entry_id}"
+            ),
+            "882604166179fd46"
+        );
+        assert_eq!(
+            fingerprint(
+                Source::Browser,
+                "browser.render.failed",
+                "",
+                "TypeError: boom\nat Row (/assets/index-a1b2c3d4.js:4:1128)",
+            ),
+            "6732f49191364a5f"
+        );
+        assert_eq!(
+            fingerprint(
+                Source::Worker,
+                "rating.credential.refused",
+                "019fe7a8-8b3c-7c21-9a44-1d2e3f405162",
+                "refused as invalid",
+            ),
+            "f8c2c8eac381b79d"
+        );
+        assert_eq!(
+            fingerprint(Source::Server, "panic", "", "src/grading/worker.rs\nboom"),
+            "296f64f346bbbef0"
+        );
+    }
+
+    #[test]
     fn a_subject_splits_a_fault_per_thing_and_is_never_normalized() {
         // Two credentials refused are two rotations. Normalized, both ids
         // would read `<id>` and fold into one issue.

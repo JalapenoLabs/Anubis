@@ -6,6 +6,7 @@ import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { Link, useSearchParams } from 'react-router'
 import {
+  buildLegalAcceptances,
   useAnubisApi,
   useCurrentUser,
   useRetryCountdown,
@@ -15,6 +16,7 @@ import {
 
 // UI
 import { Button, Input, Tooltip } from '@heroui/react'
+import { LegalAgreementSwitch } from '@jalapenolabs/anubis'
 import { AuthLayout } from '../../components/AuthLayout'
 import { RateLimitNotice } from '../../components/RateLimitNotice'
 
@@ -23,7 +25,8 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 
 // Misc
-import { DESTINATION_PARAM, UrlTree, getUrlWithDestination } from '../../urls'
+import { LegalDocuments } from '../../legal.generated'
+import { DESTINATION_PARAM, UrlTree, getLegalDocumentUrl, getUrlWithDestination } from '../../urls'
 
 const signUpSchema = z.object({
   email: z.email(),
@@ -33,6 +36,9 @@ const signUpSchema = z.object({
 type SignUpFormValues = z.infer<typeof signUpSchema>
 const resolver = zodResolver(signUpSchema)
 
+/** Whether this application publishes anything a sign-up must agree to. */
+const REQUIRES_AGREEMENT = LegalDocuments.some((document) => document.requiresAcceptance)
+
 export function SignUpPage() {
   const { t } = useTranslation()
   const api = useAnubisApi()
@@ -40,6 +46,9 @@ export function SignUpPage() {
   const retry = useRetryCountdown()
   const [ searchParams ] = useSearchParams()
   const [ formError, setFormError ] = useState<string | null>(null)
+  // The acceptances are taken the moment the switch turns on, so the record
+  // says when the person agreed rather than when the request left.
+  const [ legalAcceptances, setLegalAcceptances ] = useState<ReturnType<typeof buildLegalAcceptances> | null>(null)
 
   // Registration signs the user straight in, so the destination only has to
   // survive the hop back to sign-in for people who already have an account.
@@ -62,7 +71,10 @@ export function SignUpPage() {
   const onSubmit = form.handleSubmit(async (data) => {
     setFormError(null)
     try {
-      await api.register(data)
+      await api.register({
+        ...data,
+        legalAcceptances: legalAcceptances ?? [],
+      })
       // RequireGuest redirects to the preserved destination, or to the
       // dashboard, once the user refreshes in.
       await refresh()
@@ -81,7 +93,11 @@ export function SignUpPage() {
     }
   })
 
-  const isValid = form.formState.isValid
+  const hasAgreed = !REQUIRES_AGREEMENT || legalAcceptances !== null
+  const isValid = form.formState.isValid && hasAgreed
+  const invalidReason = form.formState.isValid
+    ? t('legal.signUp.agreementRequired')
+    : t('auth.validation.fillAllFields')
 
   return <AuthLayout
     title={t('auth.signUp.title')}
@@ -120,6 +136,24 @@ export function SignUpPage() {
           }}
         />
       </div>
+      { REQUIRES_AGREEMENT
+        ? <div className='compact mt-2'>
+            <LegalAgreementSwitch
+              id='legal-agreement'
+              documents={LegalDocuments}
+              isSelected={legalAcceptances !== null}
+              onValueChange={(isSelected) => {
+                if (!isSelected) {
+                  setLegalAcceptances(null)
+                  return
+                }
+                setLegalAcceptances(buildLegalAcceptances(LegalDocuments, new Date()))
+              }}
+              hrefFor={(document) => getLegalDocumentUrl(document.slug)}
+            />
+          </div>
+        : null
+      }
       { formError
         ? <p className='compact text-danger'>{
             formError
@@ -128,7 +162,7 @@ export function SignUpPage() {
       }
       <RateLimitNotice remaining={retry.remaining} />
       <Tooltip
-        content={t('auth.validation.fillAllFields')}
+        content={invalidReason}
         isDisabled={isValid}
         placement='top'
       >

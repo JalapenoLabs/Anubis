@@ -27,6 +27,10 @@ const baseURL = process.env.E2E_BASE_URL ?? 'http://localhost:5173'
  * a decision about runner minutes rather than about test code: every spec here
  * is written against roles and labels, so the day the matrix grows they run
  * unchanged.
+ *
+ * The phone project is a viewport rather than a browser: Chromium in phone
+ * emulation, running `phone.spec.ts` alone, because only that file asks a
+ * question the width answers. The desktop project skips it.
  */
 export default defineConfig({
   testDir: './e2e',
@@ -55,6 +59,18 @@ export default defineConfig({
     {
       name: 'chromium',
       use: devices['Desktop Chrome'],
+      testIgnore: /phone\.spec\.ts/,
+    },
+    {
+      name: 'phone',
+      // The device's own browser is WebKit; CI installs Chromium alone, and
+      // phone emulation (a 390px layout viewport that widens to fit content
+      // too wide for it) is what these specs measure.
+      use: {
+        ...devices['iPhone 13'],
+        browserName: 'chromium',
+      },
+      testMatch: /phone\.spec\.ts/,
     },
   ],
 })

@@ -19,6 +19,7 @@
 )]
 
 use anubis::billing::PlanSet;
+use anubis::legal::DocumentSet;
 use anubis::mail::TestOutbox;
 use anubis::roles::RoleSet;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
@@ -107,7 +108,11 @@ pub async fn boot() -> Option<(Router, TestOutbox)> {
         )
         // Where a provider's events arrive, with no session and no token.
         .nest("/webhooks", anubis_starter::webhooks_router(&pool))
-        .layer(anubis::guard::layer(pool, roles));
+        .nest("/account", anubis::legal::router(pool.clone()))
+        .layer(anubis::guard::layer(pool, roles))
+        // The legal gate, as main.rs layers it, so every narrative signs up
+        // the way a person does: accepting the documents that require it.
+        .layer(anubis::legal::layer(documents()));
 
     Some((router, outbox))
 }
@@ -197,9 +202,36 @@ async fn send_full(
     (status, headers, value)
 }
 
-/// Registers an account and returns its session cookie.
+/// The application's legal documents, as main.rs loads them.
+pub fn documents() -> DocumentSet {
+    DocumentSet::from_yaml(anubis_starter::LEGAL_YML).expect("legal.yml must parse")
+}
+
+/// The acceptances a sign-up sends: every document that requires one, at its
+/// current version, accepted now.
+pub fn sign_up_acceptances() -> Value {
+    let accepted_at = chrono::Utc::now().to_rfc3339();
+    documents()
+        .documents()
+        .iter()
+        .filter(|document| document.requires_acceptance())
+        .map(|document| {
+            json!({
+                "document": document.key(),
+                "version": document.version().to_rfc3339(),
+                "accepted_at": accepted_at,
+            })
+        })
+        .collect()
+}
+
+/// Registers an account, accepting the legal documents, and returns its session cookie.
 pub async fn register(router: &Router, email: &str) -> String {
-    let credentials = json!({ "email": email, "password": "correct horse battery staple" });
+    let credentials = json!({
+        "email": email,
+        "password": "correct horse battery staple",
+        "legal_acceptances": sign_up_acceptances(),
+    });
     let (status, headers, body) = send_full(
         router,
         "POST",

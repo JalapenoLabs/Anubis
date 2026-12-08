@@ -29,7 +29,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY backend/Cargo.toml backend/Cargo.toml
 COPY backend/src backend/src
-# Migrations and the two config files are compiled into the binary
+# Migrations and the three config files are compiled into the binary
 # (`embed_migrations!` and `include_str!`), so they are build inputs rather
 # than files the runtime image needs.
 COPY backend/migrations backend/migrations

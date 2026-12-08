@@ -9,6 +9,8 @@
     "email": "Email",
     "password": "Password",
     "accountMenu": "Account menu",
+    "openNavigation": "Open the navigation menu",
+    "closeNavigation": "Close the navigation menu",
     "signOut": "Sign out",
     "save": "Save",
     "cancel": "Cancel",
@@ -783,6 +785,68 @@
         "dead": "Not sent",
         "skipped": "Skipped"
       }
+    }
+  },
+  "legal": {
+    "eyebrow": "Legal",
+    "navigation": "Legal documents",
+    "lastUpdated": "Last updated {{date}}",
+    "backToTop": "Back to top",
+    "directory": {
+      "title": "Policies",
+      "intro": "The agreements and notices that govern your use of {{app}}."
+    },
+    "footer": {
+      "heading": "Legal",
+      "cookiePreferences": "Cookie preferences",
+      "copyright": "© {{year}} {{app}}"
+    },
+    "header": {
+      "signIn": "Sign in",
+      "openApp": "Open the app"
+    },
+    "cookies": {
+      "message": "Cookies help us understand how people use {{app}} so we can improve it.",
+      "policyLink": "Cookie Policy",
+      "acceptAll": "Accept all",
+      "rejectAll": "Reject all",
+      "managePreferences": "Manage preferences",
+      "region": "Cookie consent",
+      "preferencesTitle": "Cookie preferences",
+      "save": "Save preferences",
+      "necessary": {
+        "name": "Strictly necessary",
+        "description": "Keep you signed in and remember this choice. They are always on."
+      },
+      "categories": {
+        "analytics": {
+          "name": "Analytics",
+          "description": "Show us which pages people use, so we know what to improve."
+        },
+        "functional": {
+          "name": "Functional",
+          "description": "Remember choices you make, such as your language."
+        },
+        "marketing": {
+          "name": "Marketing",
+          "description": "Measure our advertising and show you relevant offers elsewhere."
+        }
+      }
+    },
+    "acceptance": {
+      "title": "Please read these before carrying on",
+      "documentName": "the {{title}}",
+      "body_one": "{{documents}} has changed, or you have not agreed to it yet. Read it, then accept it here. Accepting records which version you agreed to and when.",
+      "body_other": "{{documents}} have changed, or you have not agreed to them yet. Read them, then accept them here. Accepting records which version you agreed to and when.",
+      "bodyBoth": "{{documents}} have changed, or you have not agreed to them yet. Read both, then accept them here. Accepting records which version you agreed to and when.",
+      "accept_one": "I accept",
+      "accept_other": "I accept all",
+      "acceptBoth": "I accept both",
+      "outdated": "A newer version was just published. Read it, then accept again.",
+      "failed": "Accepting failed. Try again in a moment."
+    },
+    "signUp": {
+      "agreementRequired": "Agree to the documents above to create your account"
     }
   },
   "crash": {

@@ -302,6 +302,29 @@ describe('RealtimeClient', () => {
     expect(context.client.state).toBe('open')
   })
 
+  it<Context>('should ask again for a refused stream when told the refusal is answered', async (context) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    // The legal gate holds the account, so the stream is refused for good.
+    context.refusal = 403
+    context.client.subscribe(PROJECTS, () => {})
+    await settle()
+    expect(context.connections).toHaveLength(1)
+    expect(context.client.state).toBe('closed')
+
+    // The person accepts; the same channels are asked for again, once.
+    context.refusal = null
+    context.client.reconnect()
+    await settle()
+    expect(context.connections).toHaveLength(2)
+    expect(current(context).channels).toEqual([ PROJECTS ])
+    expect(context.client.state).toBe('open')
+
+    // An open stream is left alone.
+    context.client.reconnect()
+    await settle()
+    expect(context.connections).toHaveLength(2)
+  })
+
   it<Context>('should forget what an earlier connection refused once a new one opens', async (context) => {
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     context.client.subscribe(PROJECTS, () => {})
