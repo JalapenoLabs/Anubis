@@ -493,7 +493,7 @@ diesel::table! {
     /// Append-only. `user_id` is null once the account is deleted, which is
     /// what the copied `email` survives; `accepted_at` is the browser's clock
     /// and `created_at` the database's.
-    legal_acceptances (id) {
+    legal_document_acceptances (id) {
         id -> Uuid,
         user_id -> Nullable<Uuid>,
         email -> Text,
@@ -511,7 +511,7 @@ diesel::table! {
     /// One row per cookie consent decision tied to an account. See
     /// `docs/legal.md`.
     ///
-    /// Append-only, kept like `legal_acceptances`. `categories` is one boolean
+    /// Append-only, kept like `legal_document_acceptances`. `categories` is one boolean
     /// per category `config/legal.yml` lists.
     cookie_consents (id) {
         id -> Uuid,
@@ -728,7 +728,7 @@ diesel::joinable!(audit_events -> organizations (organization_id));
 diesel::joinable!(audit_events -> users (user_id));
 // The legal records are written and read on their own, by the person they
 // name, so they declare their key without joining across it.
-diesel::joinable!(legal_acceptances -> users (user_id));
+diesel::joinable!(legal_document_acceptances -> users (user_id));
 diesel::joinable!(cookie_consents -> users (user_id));
 
 diesel::table! {

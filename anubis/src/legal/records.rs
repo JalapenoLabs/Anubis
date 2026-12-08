@@ -20,7 +20,7 @@ use super::gate::{LEGAL_ACCEPTANCE_REQUIRED, LEGAL_VERSION_OUTDATED};
 use crate::audit;
 use crate::auth::User;
 use crate::http::ApiError;
-use crate::schema::{cookie_consents, legal_acceptances, users};
+use crate::schema::{cookie_consents, legal_document_acceptances, users};
 use crate::server::origin::ClientOrigin;
 
 /// How an acceptance was given.
@@ -34,7 +34,7 @@ pub enum AcceptanceSource {
 }
 
 impl AcceptanceSource {
-    /// The value stored in `legal_acceptances.source`.
+    /// The value stored in `legal_document_acceptances.source`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -134,7 +134,7 @@ pub(crate) fn require_every_document(
 }
 
 #[derive(Insertable)]
-#[diesel(table_name = legal_acceptances)]
+#[diesel(table_name = legal_document_acceptances)]
 struct NewAcceptance<'a> {
     user_id: Uuid,
     email: &'a str,
@@ -184,7 +184,7 @@ pub(crate) async fn record(
             user_agent,
         })
         .collect();
-    diesel::insert_into(legal_acceptances::table)
+    diesel::insert_into(legal_document_acceptances::table)
         .values(&rows)
         .execute(connection)
         .await?;

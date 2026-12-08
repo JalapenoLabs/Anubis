@@ -14,7 +14,7 @@ mod support;
 use std::net::SocketAddr;
 
 use anubis::legal::{DocumentSet, LEGAL_ACCEPTANCE_REQUIRED, LEGAL_VERSION_OUTDATED};
-use anubis::schema::{audit_events, cookie_consents, legal_acceptances, users};
+use anubis::schema::{audit_events, cookie_consents, legal_document_acceptances, users};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -185,16 +185,16 @@ async fn sign_up(router: &Router, email: &str, acceptances: &Value) -> String {
 /// The acceptance rows recorded for `email`, oldest first.
 async fn acceptance_rows(harness: &Harness, email: &str) -> Vec<AcceptanceRow> {
     let mut connection = harness.pool.get().await.expect("a connection");
-    legal_acceptances::table
-        .filter(legal_acceptances::email.eq(email))
-        .order(legal_acceptances::created_at.asc())
+    legal_document_acceptances::table
+        .filter(legal_document_acceptances::email.eq(email))
+        .order(legal_document_acceptances::created_at.asc())
         .select((
-            legal_acceptances::user_id,
-            legal_acceptances::document,
-            legal_acceptances::document_version,
-            legal_acceptances::source,
-            legal_acceptances::ip_address,
-            legal_acceptances::user_agent,
+            legal_document_acceptances::user_id,
+            legal_document_acceptances::document,
+            legal_document_acceptances::document_version,
+            legal_document_acceptances::source,
+            legal_document_acceptances::ip_address,
+            legal_document_acceptances::user_agent,
         ))
         .load(&mut connection)
         .await
