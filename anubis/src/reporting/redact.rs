@@ -279,6 +279,24 @@ mod tests {
     }
 
     #[test]
+    fn text_with_escapes_and_no_secret_is_left_exactly_as_it_was() {
+        // Each of these reaches a report verbatim today. Masking is the only
+        // change redaction may make: an escape that decodes to nothing secret
+        // stays as it was written, so a fault quoting it keeps its fingerprint.
+        for text in [
+            "GET /search?q=caf%C3%A9&page=2 answered 500",
+            "disk 95% full while writing %s",
+            r#"invalid JSON: {"name":"Ada\u0020L","note":"a\/b"} at line 1"#,
+            r"failed to open C:\uploads\x41\report.json",
+            "device poll answered expired_token: the code expired",
+            "column \"user_session_id\" = $1 refused: invalid_token: unknown",
+            "stripe answered 400 for /v1/customers/cus_Nffr2X%20 (signature: none)",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+    }
+
+    #[test]
     fn ordinary_error_text_is_left_alone() {
         // Over-masking is its own failure: an issue whose text is all
         // brackets tells nobody what broke.

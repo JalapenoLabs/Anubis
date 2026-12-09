@@ -848,4 +848,88 @@ mod tests {
             [("Deployed by", "[redacted email]")]
         );
     }
+
+    #[test]
+    fn a_report_already_recorded_keeps_its_fingerprint_through_redaction() {
+        // A report's signature is redacted before it is hashed, so a redaction
+        // rule that masks something ordinary moves every fault it appears in,
+        // and each moved fault is filed again. These were taken before the
+        // redaction registry existed, from signatures holding what a new rule
+        // could mistake for a secret (escapes that decode to nothing secret, a
+        // percent sign, backslashes, OAuth error words, names ending in a
+        // secret's name) and from secrets the old rules already masked, whose
+        // masked form must not change either.
+        let pinned = [
+            (
+                Source::Server,
+                "GET /operator/entries/{entry_id}",
+                "882604166179fd46",
+            ),
+            (
+                Source::Server,
+                "GET /search?q=caf%C3%A9&page=2 answered 500",
+                "8a6f433aaee9d890",
+            ),
+            (
+                Source::Server,
+                "disk 95% full while writing %s",
+                "73c3c1071a2414a8",
+            ),
+            (
+                Source::Worker,
+                r#"invalid JSON: {"name":"Ada\u0020L","note":"a\/b"} at line 1"#,
+                "6298a3bee0cd728e",
+            ),
+            (
+                Source::Worker,
+                r"failed to open C:\uploads\x41\report.json",
+                "d873f407a263e296",
+            ),
+            (
+                Source::Server,
+                "device poll answered expired_token: the code expired",
+                "68b47ec8127c6139",
+            ),
+            (
+                Source::Server,
+                "column \"user_session_id\" = $1 refused: invalid_token: unknown",
+                "569970bd624a73ed",
+            ),
+            (
+                Source::Browser,
+                "TypeError: x is undefined\nat Row (src/pages/Settings.tsx:42:7)",
+                "8e41e46bee3f4a8b",
+            ),
+            (
+                Source::Server,
+                "stripe answered 400 for /v1/customers/cus_Nffr2X%20 (signature: none)",
+                "025f77fa40316b05",
+            ),
+            (
+                Source::Server,
+                "vendor refused Bearer abc123def456ghi789 with 401",
+                "2dce864016a25358",
+            ),
+            (
+                Source::Server,
+                "could not connect to postgres://app:hunter2@db.internal:5432/app",
+                "b99d1e9fcc3e491b",
+            ),
+            (
+                Source::Server,
+                "no account for ada@example.com; token=abc123 rejected",
+                "84990a0ab0854f94",
+            ),
+            (
+                Source::Server,
+                "smtp: 535 5.7.8 Authentication credentials invalid",
+                "57df01a0f7c4d7f6",
+            ),
+        ];
+
+        for (source, signature, recorded) in pinned {
+            let report = Report::new(source, "http.request.failed", "boom").signature(signature);
+            assert_eq!(report.fingerprint(), recorded, "{signature}");
+        }
+    }
 }
