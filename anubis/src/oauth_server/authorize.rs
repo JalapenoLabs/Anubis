@@ -161,8 +161,8 @@ pub(crate) async fn authorize(
         }
         tracing::debug!(
             oauth.error = code,
-            "a request failed before consent with a redirect off the person's device, so \
-             {{oauth.error}} stays on the consent screen",
+            "a request failed before consent, and its redirect is not a metadata document \
+             client's loopback address, so {{oauth.error}} stays on the consent screen",
         );
         consent_error(code)
     };

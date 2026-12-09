@@ -198,13 +198,27 @@ async fn confirm(
     let step = i64::try_from(step).unwrap_or(i64::MAX);
 
     // The confirming code is spent like any other, so it cannot also answer
-    // the first sign-in's challenge.
-    diesel::update(user_mfa::table.find(user.id))
-        .set((
-            user_mfa::confirmed_at.eq(Utc::now()),
-            user_mfa::last_used_step.eq(step),
-        ))
-        .execute(&mut connection)
+    // the first sign-in's challenge. The step is only ever raised: a sign-in
+    // that accepted a later code before this confirmation committed keeps its
+    // own.
+    connection
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            diesel::update(user_mfa::table.find(user.id))
+                .set(user_mfa::confirmed_at.eq(Utc::now()))
+                .execute(transaction)
+                .await?;
+            diesel::update(
+                user_mfa::table.find(user.id).filter(
+                    user_mfa::last_used_step
+                        .is_null()
+                        .or(user_mfa::last_used_step.lt(step)),
+                ),
+            )
+            .set(user_mfa::last_used_step.eq(step))
+            .execute(transaction)
+            .await?;
+            Ok(())
+        })
         .await
         .map_err(log_internal)?;
 
@@ -435,14 +449,31 @@ async fn code_check(
         .set(user_mfa::last_used_step.eq(step))
         .execute(connection)
         .await?;
-        if accepted == 0 {
+        if accepted > 0 {
+            return Ok(CodeCheck::Accepted);
+        }
+
+        // Nothing updated: either the step was spent, or the enrollment was
+        // turned off while the code was checked, which is no replay.
+        let enrolled: bool = diesel::select(diesel::dsl::exists(
+            user_mfa::table
+                .find(user_id)
+                .filter(user_mfa::confirmed_at.is_not_null()),
+        ))
+        .get_result(connection)
+        .await?;
+        if !enrolled {
             tracing::debug!(
                 user.id = %user_id,
-                "a TOTP code for {{user.id}} at or before its last accepted step was refused",
+                "two-factor authentication for {{user.id}} was turned off while its code was checked",
             );
-            return Ok(CodeCheck::Replayed);
+            return Ok(CodeCheck::Refused);
         }
-        return Ok(CodeCheck::Accepted);
+        tracing::debug!(
+            user.id = %user_id,
+            "a TOTP code for {{user.id}} at or before its last accepted step was refused",
+        );
+        return Ok(CodeCheck::Replayed);
     }
 
     // Recovery codes: normalize the human-friendly form before hashing.

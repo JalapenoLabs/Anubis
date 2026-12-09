@@ -181,6 +181,7 @@ dependencies = [
  "qrcode",
  "redis",
  "regex",
+ "regex-syntax",
  "reqwest",
  "rmcp",
  "semver",

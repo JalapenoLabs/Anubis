@@ -52,11 +52,11 @@
 //! | Credentials in a URL, `SMTP_URL`'s among them | `postgres://app:hunter2@db/x` | `postgres://app:[redacted]@db/x` |
 //! | A secret-named field (below) | `password=hunter2`, `"token": "abc"` | `password=[redacted]` |
 //! | A bearer or basic credential | `Bearer abc.def` | `Bearer [redacted]` |
-//! | An SMTP `AUTH` exchange | `AUTH PLAIN AGFkYQBodW50ZXIy` | `AUTH PLAIN [redacted]` |
+//! | An SMTP `AUTH` exchange, its mechanism in capitals and its credential not all lowercase | `AUTH PLAIN AGFkYQBodW50ZXIy` | `AUTH PLAIN [redacted]` |
 //! | A vendor key | `ghp_...`, `github_pat_...`, `sk-ant-...`, `sk-...`, `AIza...`, `xoxb-...`, `AKIA...` | `[redacted secret]` |
 //! | A Stripe key or webhook secret, and the signing secret the framework mints for a webhook endpoint | `sk_live_...`, `rk_test_...`, `whsec_...` | `[redacted secret]` |
 //! | A Cloudflare Turnstile key | `0x4AAAAAAA...` | `[redacted secret]` |
-//! | A chat webhook address, whose path is its credential | `https://hooks.slack.com/services/T0/B0/x`, `https://discord.com/api/webhooks/1/x` | `https://hooks.slack.com/[redacted]` |
+//! | A chat webhook address, whose path is its credential | `https://hooks.slack.com/services/T0/B0/x`, `https://discord.com/api/v10/webhooks/1/x` | `https://hooks.slack.com/[redacted]` |
 //! | A JSON web token | `eyJ...eyJ...sig` | `[redacted secret]` |
 //! | An email address | `ada@example.com` | `[redacted email]` |
 //!
@@ -74,21 +74,39 @@
 //! base64url with no shape of their own, so they are masked by the name or the
 //! header they travel under, never by their length.
 //!
+//! **A value under one of those names, or under a name an application added,
+//! is masked when it is shaped like a secret**: eight characters or more, not
+//! all of them lowercase letters. So prose that happens to follow the name
+//! (`the user_code: was missing`) stays readable, and a code, a key, or a URL
+//! does not. The first line of names (`password`, `token`, and the rest) masks
+//! whatever follows it, as a value under a word that general has to be.
+//!
 //! **Email addresses are always masked.** Nothing about a fault is easier to
 //! fix for knowing whose address was involved, and an issue tracker is not
 //! somewhere a privacy policy has promised to keep one.
 //!
 //! # After decoding
 //!
-//! A secret quoted inside a URL or a JSON string is often escaped: `%2D` for a
-//! hyphen, `\u002d` in JSON, `\/` for every slash of a webhook's address. So
-//! after the rules run over the text as it was written, every run of it that
-//! holds an escape (`%XX`, `\uXXXX`, `\xXX`, `\/`) is decoded, escapes nested
-//! inside escapes included, and the rules run again over what it says. Where
-//! decoding reveals something to mask, the run is replaced by its decoded,
-//! masked form. Where it reveals nothing, the run stays exactly as written, so
-//! text that holds no secret is never changed by redaction, and a fault quoting
-//! it keeps its fingerprint.
+//! A secret quoted inside a URL or a JSON string is often escaped: `%2B` in a
+//! token, `\u002d` in JSON, `\/` for every slash of a webhook's address, `\"`
+//! around every key of JSON quoted inside JSON. So every run of the text that
+//! holds an escape (`%XX`, `\uXXXX`, `\xXX`, `\/`, `\"`) is decoded, escapes
+//! nested inside escapes included, and the text is read twice:
+//!
+//! - **Decoded, then masked**, so a secret escaped part way through
+//!   (`Bearer abcdefgh%2Bijklmnop`) is one secret, not a masked head and a
+//!   visible tail.
+//! - **Masked as written, then decoded and masked again**, so a secret whose
+//!   escapes hide a character that ends a value (a `%22` inside a password) is
+//!   masked whole.
+//!
+//! When neither reading finds anything the text as written did not already
+//! mask, the text as written is kept, escapes and all, so text that holds no
+//! secret is never changed by redaction and a fault quoting it keeps its
+//! fingerprint. Otherwise the stricter reading is kept, the one leaving fewer
+//! characters unmasked. Decoding never produces a control character: an escape
+//! spelling one (`%00`, `\u0000`) reads as U+FFFD, so nothing decoded here can
+//! fail a `JSONB` insert or break a line.
 //!
 //! # What it cannot do
 //!
@@ -98,7 +116,7 @@
 //! into an error message. This is the second.
 
 use std::fmt::{self, Display, Formatter};
-use std::sync::{Arc, LazyLock, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 
 use regex::{Regex, RegexSet};
 use url::form_urlencoded;
@@ -121,8 +139,18 @@ const PREFIXED_MIN_BODY: usize = 8;
 /// prefix that masks words masks the faults that mention them.
 const PREFIX_MIN_CHARS: usize = 4;
 
+/// The fewest characters an application's field name holds.
+///
+/// A shorter name (`a`, `id`, `key`) is a word ordinary text puts a colon
+/// after.
+const FIELD_NAME_MIN_CHARS: usize = 4;
+
 /// The longest field name an application registers.
 const FIELD_NAME_MAX_CHARS: usize = 100;
+
+/// The fewest characters a value under a named secret holds to be masked as
+/// one; see [`is_secret_shaped`].
+const SECRET_VALUE_MIN_CHARS: usize = 8;
 
 /// How many times a run is decoded, for an escape escaped again (`%252D`).
 ///
@@ -130,19 +158,32 @@ const FIELD_NAME_MAX_CHARS: usize = 100;
 /// and once by a log line that quoted the URL. Past that, nothing honest nests.
 const MAX_DECODE_ROUNDS: usize = 3;
 
-/// The names a field holding a secret goes by, as one alternation.
+/// The general names a field holding a secret goes by, as one alternation.
 ///
-/// Shared by the rule that masks `password=...` in text and by
-/// [`Redaction::is_secret_name`], which a structured payload's keys are checked
-/// against. The second line is the framework's own secrets that travel under a
-/// name of their own (see the module docs); the session cookie's name is added
-/// from [`SESSION_COOKIE`] so the two never drift.
+/// Whatever follows one of these in text is masked, because a value under a
+/// word this general can be any shape. Shared by the text rule and by
+/// [`Redaction::is_secret_name`], which a structured payload's keys are
+/// checked against.
 const SECRET_NAMES: &str = "password|passwd|pwd|secret|client_secret|token|access_token|\
-    refresh_token|id_token|api_?key|session|session_?id|csrf|\
-    mfa_token|device_code|user_code|code_verifier|upload_token|download_token|\
-    x-goog-signature|x-goog-credential|x-amz-signature|x-amz-credential|\
+    refresh_token|id_token|api_?key|session|session_?id|csrf";
+
+/// The names the framework's own secrets travel under, as one alternation.
+///
+/// A value after one of these in text is masked when it is shaped like a
+/// secret ([`is_secret_shaped`]), so prose that happens to follow the name
+/// stays readable. The session cookie's name is added from [`SESSION_COOKIE`]
+/// so the two never drift.
+const NAMED_SECRETS: &str = "mfa_token|device_code|user_code|code_verifier|upload_token|\
+    download_token|x-goog-signature|x-goog-credential|x-amz-signature|x-amz-credential|\
     anubis_secret_key|stripe_secret_key|stripe_webhook_secret|turnstile_secret_key|\
     reporting_github_token|dkim_private_key|smtp_url";
+
+/// What separates a name from its value in text: `name=`, `name: `,
+/// `"name": "`, and the like.
+const NAME_SEPARATOR: &str = r#"["']?\s*[:=]\s*["']?"#;
+
+/// A value after a name, up to whatever ends one in a query, JSON, or prose.
+const NAMED_VALUE: &str = r#"[^\s"'&,;}]+"#;
 
 /// The framework's rules up to the secret-named field, in the order applied.
 ///
@@ -175,8 +216,11 @@ const RULES_AFTER_FIELDS: &[(&str, &str)] = &[
         r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}",
         "${1} [redacted]",
     ),
+    // The mechanism as the protocol writes it, in capitals, and a credential
+    // that is not all lowercase letters, so "does not support AUTH LOGIN
+    // authentication" is a sentence.
     (
-        r"(?i)\b(AUTH\s+(?:PLAIN|LOGIN|XOAUTH2|CRAM-MD5))\s+[A-Za-z0-9+/=]{8,}",
+        r"\b(AUTH\s+(?:PLAIN|LOGIN|XOAUTH2|CRAM-MD5))\s+[a-z]*[A-Z0-9+/][A-Za-z0-9+/]{6,}={0,2}",
         "${1} [redacted]",
     ),
     (
@@ -188,11 +232,13 @@ const RULES_AFTER_FIELDS: &[(&str, &str)] = &[
         MASKED_SECRET,
     ),
     (
-        r"(?i)\b(https?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/)[A-Za-z0-9_\-]+",
+        r"(?i)\b(https?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/[0-9]+/)[A-Za-z0-9_\-]+",
         "${1}[redacted]",
     ),
+    // A kind and at least two segments after it, so the bare address in a
+    // sentence about webhooks is left alone.
     (
-        r"(?i)\b(https?://hooks\.slack\.com/)[A-Za-z0-9/_\-]+",
+        r"(?i)\b(https?://hooks\.slack\.com/)[a-z]+/[A-Za-z0-9_\-]+/[A-Za-z0-9/_\-]+",
         "${1}[redacted]",
     ),
 ];
@@ -218,9 +264,19 @@ const RULES_LAST: &[(&str, &str)] = &[
 /// across escapes can span, and decoding it whole is what reassembles one
 /// written half escaped and half not.
 static ESCAPED_RUN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\S*(?:%[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\x[0-9A-Fa-f]{2}|\\/)\S*")
+    Regex::new(r#"\S*(?:%[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\x[0-9A-Fa-f]{2}|\\[/"])\S*"#)
         .expect("the escaped-run pattern is valid")
 });
+
+/// What a masked span reads as, every kind of it.
+static MASK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[redacted(?: secret| email| private key)?\]").expect("the mask pattern is valid")
+});
+
+/// Held while an application's patterns are compiled into the process's
+/// rules, so two registrations at once cannot each build on the rules before
+/// the other and lose one.
+static REGISTERING: Mutex<()> = Mutex::new(());
 
 /// The framework's rules alone, compiled once per process.
 static FRAMEWORK: LazyLock<Redaction> =
@@ -228,8 +284,9 @@ static FRAMEWORK: LazyLock<Redaction> =
 
 /// The process's rules: the framework's and whatever the application added.
 ///
-/// Swapped whole when [`register_secret_patterns`] adds to it, so a reader
-/// holds the version it started with and never waits on a registration.
+/// Swapped whole when [`register_secret_patterns`] adds to it, which compiles
+/// the new rules before it takes the lock, so a reader holds the version it
+/// started with and never waits on a compile.
 static ACTIVE: LazyLock<RwLock<Arc<Redaction>>> =
     LazyLock::new(|| RwLock::new(Arc::new(FRAMEWORK.clone())));
 
@@ -268,9 +325,9 @@ pub fn redact(text: &str) -> String {
 pub fn register_secret_patterns(
     patterns: impl IntoIterator<Item = SecretPattern>,
 ) -> Result<(), InvalidSecretPattern> {
-    let mut active = ACTIVE.write().unwrap_or_else(PoisonError::into_inner);
-    let extended = active.as_ref().clone().with(patterns)?;
-    *active = Arc::new(extended);
+    let _registering = REGISTERING.lock().unwrap_or_else(PoisonError::into_inner);
+    let extended = active().as_ref().clone().with(patterns)?;
+    *ACTIVE.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(extended);
     Ok(())
 }
 
@@ -302,7 +359,7 @@ fn active() -> Arc<Redaction> {
 /// | Constructor | Recognizes | Becomes |
 /// |---|---|---|
 /// | [`SecretPattern::prefixed`] | A token starting with a fixed prefix: `xkeysib-...`, `ATATT...`, a webhook's `https://hooks.example.com/...` | `[redacted secret]` |
-/// | [`SecretPattern::field`] | A value under a name, in a header, a query, JSON, or a structured payload: `x-mailer-key: ...` | `x-mailer-key: [redacted]` |
+/// | [`SecretPattern::field`] | A value shaped like a secret under a name, in a header, a query, JSON, or a structured payload: `x-mailer-key: ...` | `x-mailer-key: [redacted]` |
 /// | [`SecretPattern::regex`] | Any other shape, written as a pattern | `[redacted secret]` |
 #[derive(Debug, Clone)]
 pub struct SecretPattern {
@@ -327,12 +384,15 @@ impl SecretPattern {
     /// masks everything after it, path included.
     ///
     /// # Errors
-    /// Returns [`InvalidSecretPattern::PrefixTooShort`] for a prefix of fewer
-    /// than four characters, or one holding whitespace, which would mask
-    /// ordinary words.
+    /// Returns [`InvalidSecretPattern::Prefix`] for a prefix of fewer than four
+    /// characters, one holding whitespace, or one with no letter or digit in
+    /// it (`----`), any of which would mask ordinary text.
     pub fn prefixed(prefix: &str) -> Result<Self, InvalidSecretPattern> {
-        if prefix.chars().count() < PREFIX_MIN_CHARS || prefix.contains(char::is_whitespace) {
-            return Err(InvalidSecretPattern::PrefixTooShort);
+        if prefix.chars().count() < PREFIX_MIN_CHARS
+            || prefix.contains(char::is_whitespace)
+            || !prefix.contains(char::is_alphanumeric)
+        {
+            return Err(InvalidSecretPattern::Prefix);
         }
 
         let boundary = if prefix.starts_with(|first: char| first.is_alphanumeric()) {
@@ -354,20 +414,22 @@ impl SecretPattern {
     /// A secret recognized by the name it travels under.
     ///
     /// Masks the value after `name` in text (`name: value`, `name=value`,
-    /// `"name": "value"`, case ignored), a query parameter of that name, and a
-    /// structured payload's value under that key.
+    /// `"name": "value"`, case ignored) when it is shaped like a secret (eight
+    /// characters or more, not all lowercase letters), a query parameter of
+    /// that name, and a structured payload's value under that key.
     ///
     /// # Errors
-    /// Returns [`InvalidSecretPattern::FieldName`] for a name that is empty,
-    /// longer than a hundred characters, holds anything but letters, digits,
-    /// `_`, `-`, and `.`, or starts or ends with anything but a letter or a
-    /// digit, where no word boundary would fall and the name would mask
-    /// nothing.
+    /// Returns [`InvalidSecretPattern::FieldName`] for a name shorter than four
+    /// characters (`id`, `key`, words ordinary text puts a colon after), longer
+    /// than a hundred, holding anything but letters, digits, `_`, `-`, and `.`,
+    /// or starting or ending with anything but a letter or a digit, where no
+    /// word boundary would fall and the name would mask nothing.
     pub fn field(name: &str) -> Result<Self, InvalidSecretPattern> {
         let bounded = name.starts_with(|first: char| first.is_ascii_alphanumeric())
             && name.ends_with(|last: char| last.is_ascii_alphanumeric());
+        let length = name.chars().count();
         let well_formed = bounded
-            && name.chars().count() <= FIELD_NAME_MAX_CHARS
+            && (FIELD_NAME_MIN_CHARS..=FIELD_NAME_MAX_CHARS).contains(&length)
             && name
                 .chars()
                 .all(|character| character.is_ascii_alphanumeric() || "_-.".contains(character));
@@ -388,12 +450,17 @@ impl SecretPattern {
     ///
     /// # Errors
     /// Returns [`InvalidSecretPattern::Regex`] when `pattern` does not compile,
-    /// and [`InvalidSecretPattern::MatchesEmpty`] when it matches the empty
-    /// string, which would mask between every character of every report.
+    /// and [`InvalidSecretPattern::MatchesEmpty`] when it can match an empty
+    /// span anywhere (`a*`, `\b`, `x*\b`), which would mask between
+    /// characters of every report.
     pub fn regex(pattern: &str) -> Result<Self, InvalidSecretPattern> {
-        let compiled =
-            Regex::new(pattern).map_err(|error| InvalidSecretPattern::Regex(error.to_string()))?;
-        if compiled.is_match("") {
+        Regex::new(pattern).map_err(|error| InvalidSecretPattern::Regex(error.to_string()))?;
+        // Asked of the pattern's syntax rather than of a sample text, because
+        // an empty match at a word boundary is invisible in a text that has
+        // none.
+        let syntax = regex_syntax::parse(pattern)
+            .map_err(|error| InvalidSecretPattern::Regex(error.to_string()))?;
+        if syntax.properties().minimum_len() == Some(0) {
             return Err(InvalidSecretPattern::MatchesEmpty);
         }
 
@@ -407,14 +474,16 @@ impl SecretPattern {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InvalidSecretPattern {
-    /// A prefix of fewer than four characters, or one holding whitespace.
-    PrefixTooShort,
-    /// A field name that is empty, too long, holds a character a name does
-    /// not, or neither starts nor ends with a letter or a digit.
+    /// A prefix of fewer than four characters, one holding whitespace, or one
+    /// with no letter or digit.
+    Prefix,
+    /// A field name shorter than four characters or longer than a hundred,
+    /// holding a character a name does not, or not starting and ending with a
+    /// letter or a digit.
     FieldName,
     /// A pattern that does not compile, with the `regex` crate's reason.
     Regex(String),
-    /// A pattern that matches the empty string.
+    /// A pattern that can match an empty span.
     MatchesEmpty,
     /// Patterns that each compile but not all together, with the `regex`
     /// crate's reason: usually a size limit a few very broad patterns reach.
@@ -424,18 +493,19 @@ pub enum InvalidSecretPattern {
 impl Display for InvalidSecretPattern {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PrefixTooShort => write!(
+            Self::Prefix => write!(
                 f,
-                "a secret's prefix needs at least {PREFIX_MIN_CHARS} characters and no whitespace"
+                "a secret's prefix needs at least {PREFIX_MIN_CHARS} characters, a letter or a \
+                 digit, and no whitespace"
             ),
             Self::FieldName => write!(
                 f,
-                "a secret's field name is 1 to {FIELD_NAME_MAX_CHARS} letters, digits, `_`, `-`, \
-                 or `.`, starting and ending with a letter or a digit"
+                "a secret's field name is {FIELD_NAME_MIN_CHARS} to {FIELD_NAME_MAX_CHARS} \
+                 letters, digits, `_`, `-`, or `.`, starting and ending with a letter or a digit"
             ),
             Self::Regex(reason) => write!(f, "a secret's pattern does not compile: {reason}"),
             Self::MatchesEmpty => f.write_str(
-                "a secret's pattern matches the empty string, so it would mask everything",
+                "a secret's pattern can match an empty span, so it would mask between characters",
             ),
             Self::Combined(reason) => {
                 write!(f, "the secret patterns do not compile together: {reason}")
@@ -448,9 +518,15 @@ impl std::error::Error for InvalidSecretPattern {}
 
 /// One rule: what it finds and what it writes in its place.
 #[derive(Debug, Clone)]
-struct Rule {
-    pattern: Regex,
-    replacement: &'static str,
+enum Rule {
+    /// Every match is replaced by the template.
+    Replace {
+        pattern: Regex,
+        replacement: &'static str,
+    },
+    /// A name, its separator, and a value: the value is masked when it is
+    /// shaped like a secret, and the match is left alone otherwise.
+    NamedValue { pattern: Regex },
 }
 
 /// A set of redaction rules: the framework's, and any an application added.
@@ -518,27 +594,36 @@ impl Redaction {
     /// Each application pattern compiled on its own when it was made, so what
     /// can fail here is their compiling together, past a size limit.
     fn build(shapes: &[String], fields: &[String]) -> Result<Self, InvalidSecretPattern> {
-        let names = std::iter::once(SECRET_NAMES.to_owned())
+        let named = std::iter::once(NAMED_SECRETS.to_owned())
             .chain(std::iter::once(regex::escape(SESSION_COOKIE)))
             .chain(fields.iter().cloned())
             .collect::<Vec<_>>()
             .join("|");
-        let secret_field = format!(r#"(?i)\b({names})\b(["']?\s*[:=]\s*["']?)[^\s"'&,;}}]+"#);
+        let general_field = format!(r"(?i)\b({SECRET_NAMES})\b({NAME_SEPARATOR}){NAMED_VALUE}");
+        let named_field = format!(r"(?i)\b({named})\b({NAME_SEPARATOR})({NAMED_VALUE})");
 
-        let ordered: Vec<(String, &'static str)> = RULES_BEFORE_FIELDS
+        // `None` marks the named-value rule; every other carries its template.
+        let ordered: Vec<(String, Option<&'static str>)> = RULES_BEFORE_FIELDS
             .iter()
-            .map(|&(pattern, replacement)| (pattern.to_owned(), replacement))
-            .chain(std::iter::once((secret_field, "${1}${2}[redacted]")))
+            .map(|&(pattern, replacement)| (pattern.to_owned(), Some(replacement)))
+            .chain([
+                (general_field, Some("${1}${2}[redacted]")),
+                (named_field, None),
+            ])
             .chain(
                 RULES_AFTER_FIELDS
                     .iter()
-                    .map(|&(pattern, replacement)| (pattern.to_owned(), replacement)),
+                    .map(|&(pattern, replacement)| (pattern.to_owned(), Some(replacement))),
             )
-            .chain(shapes.iter().map(|shape| (shape.clone(), MASKED_SECRET)))
+            .chain(
+                shapes
+                    .iter()
+                    .map(|shape| (shape.clone(), Some(MASKED_SECRET))),
+            )
             .chain(
                 RULES_LAST
                     .iter()
-                    .map(|&(pattern, replacement)| (pattern.to_owned(), replacement)),
+                    .map(|&(pattern, replacement)| (pattern.to_owned(), Some(replacement))),
             )
             .collect();
 
@@ -546,14 +631,19 @@ impl Redaction {
         let rules = ordered
             .iter()
             .map(|&(ref pattern, replacement)| {
-                Ok(Rule {
-                    pattern: Regex::new(pattern).map_err(combined)?,
-                    replacement,
+                let pattern = Regex::new(pattern).map_err(combined)?;
+                Ok(match replacement {
+                    Some(replacement) => Rule::Replace {
+                        pattern,
+                        replacement,
+                    },
+                    None => Rule::NamedValue { pattern },
                 })
             })
             .collect::<Result<_, InvalidSecretPattern>>()?;
         let any = RegexSet::new(ordered.iter().map(|(pattern, _)| pattern)).map_err(combined)?;
-        let secret_name = Regex::new(&format!("(?i)^(?:{names})$")).map_err(combined)?;
+        let secret_name =
+            Regex::new(&format!("(?i)^(?:{SECRET_NAMES}|{named})$")).map_err(combined)?;
 
         Ok(Self {
             rules,
@@ -568,24 +658,28 @@ impl Redaction {
     /// the module docs for which.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
-        let masked = self.mask(text);
-        if !masked.contains(['%', '\\']) {
-            return masked;
+        let as_written = self.mask(text);
+        if !text.contains(['%', '\\']) {
+            return as_written;
         }
 
-        ESCAPED_RUN
-            .replace_all(&masked, |run: &regex::Captures<'_>| {
-                let written = &run[0];
-                let decoded = decode(written);
-                let remasked = self.mask(&decoded);
-                if remasked == decoded {
-                    // Decoding revealed nothing to mask: the run stays as it
-                    // was written, so its fault's fingerprint does not move.
-                    return written.to_owned();
-                }
-                remasked
-            })
-            .into_owned()
+        // Masked first and then decoded, which masks a secret whole when its
+        // escapes hide a character that would end it.
+        let decoded_after = decode_runs(&as_written);
+        let masked_after = self.mask(&decoded_after);
+        // Decoded first and then masked, which reads a secret escaped part way
+        // through as one secret.
+        let masked_decoded = self.mask(&decode_runs(text));
+        if masked_after == decoded_after && masked_decoded == decoded_after {
+            // Decoding found nothing the text as written did not already
+            // mask: keep it as written, so its fault's fingerprint stays.
+            return as_written;
+        }
+
+        if unmasked_chars(&masked_after) < unmasked_chars(&masked_decoded) {
+            return masked_after;
+        }
+        masked_decoded
     }
 
     /// `text` with every rule applied, as written.
@@ -594,11 +688,22 @@ impl Redaction {
             return text.to_owned();
         }
 
-        self.rules.iter().fold(text.to_owned(), |masked, rule| {
-            rule.pattern
-                .replace_all(&masked, rule.replacement)
-                .into_owned()
-        })
+        self.rules
+            .iter()
+            .fold(text.to_owned(), |masked, rule| match rule {
+                Rule::Replace {
+                    pattern,
+                    replacement,
+                } => pattern.replace_all(&masked, *replacement).into_owned(),
+                Rule::NamedValue { pattern } => pattern
+                    .replace_all(&masked, |found: &regex::Captures<'_>| {
+                        if !is_secret_shaped(&found[3]) {
+                            return found[0].to_owned();
+                        }
+                        format!("{}{}[redacted]", &found[1], &found[2])
+                    })
+                    .into_owned(),
+            })
     }
 
     /// Whether `name`, whole and case ignored, is one a field holding a
@@ -648,11 +753,38 @@ impl Redaction {
     }
 }
 
+/// Whether a value after a named secret is shaped like one: eight characters
+/// or more, not all of them lowercase letters.
+///
+/// A code, a key, a signature, or a URL is; a word of prose is not, so `the
+/// user_code: was missing` stays readable.
+fn is_secret_shaped(value: &str) -> bool {
+    value.chars().count() >= SECRET_VALUE_MIN_CHARS
+        && value
+            .chars()
+            .any(|character| !character.is_ascii_lowercase())
+}
+
+/// How many characters of `text` no mask covers.
+fn unmasked_chars(text: &str) -> usize {
+    MASK.replace_all(text, "").chars().count()
+}
+
+/// `text` with every run holding an escape decoded.
+fn decode_runs(text: &str) -> String {
+    ESCAPED_RUN
+        .replace_all(text, |run: &regex::Captures<'_>| decode(&run[0]))
+        .into_owned()
+}
+
 /// `run` with every escape in it decoded, escapes nested in escapes included.
 ///
 /// Decodes `%XX` (as UTF-8 bytes), `\uXXXX` (surrogate pairs joined, a lone
-/// one read as U+FFFD), `\xXX`, and `\/`, and leaves everything else as it is.
-/// Stops after [`MAX_DECODE_ROUNDS`], or as soon as a round changes nothing.
+/// one read as U+FFFD), `\xXX`, `\/`, and `\"`, and leaves everything else as
+/// it is. An escape spelling a control character (`%00`, `\u000a`) reads as
+/// U+FFFD: what is decoded here may be stored in a `JSONB` column, which
+/// refuses U+0000, or shown on one line. Stops after [`MAX_DECODE_ROUNDS`],
+/// or as soon as a round changes nothing.
 fn decode(run: &str) -> String {
     let mut decoded = run.to_owned();
     for _round in 0..MAX_DECODE_ROUNDS {
@@ -676,7 +808,15 @@ fn decode_once(text: &str) -> String {
         if let [b'%', high, low, ..] = rest
             && let Some(byte) = hex_byte(*high, *low)
         {
-            out.push(byte);
+            if byte.is_ascii_control() {
+                out.extend_from_slice(
+                    char::REPLACEMENT_CHARACTER
+                        .encode_utf8(&mut [0; 4])
+                        .as_bytes(),
+                );
+            } else {
+                out.push(byte);
+            }
             index += 3;
             continue;
         }
@@ -696,6 +836,7 @@ fn decode_once(text: &str) -> String {
             };
             let character = character
                 .and_then(Result::ok)
+                .filter(|character| !character.is_ascii_control())
                 .unwrap_or(char::REPLACEMENT_CHARACTER);
             out.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
             index += consumed;
@@ -704,12 +845,15 @@ fn decode_once(text: &str) -> String {
         if let [b'\\', b'x', high, low, ..] = rest
             && let Some(byte) = hex_byte(*high, *low)
         {
-            out.extend_from_slice(char::from(byte).encode_utf8(&mut [0; 4]).as_bytes());
+            let character = Some(char::from(byte))
+                .filter(|character| !character.is_ascii_control())
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            out.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
             index += 4;
             continue;
         }
-        if let [b'\\', b'/', ..] = rest {
-            out.push(b'/');
+        if let [b'\\', escaped @ (b'/' | b'"'), ..] = rest {
+            out.push(*escaped);
             index += 2;
             continue;
         }
@@ -1011,14 +1155,20 @@ mod tests {
 
     #[test]
     fn a_pattern_that_would_mask_ordinary_text_is_refused() {
-        assert_eq!(
-            SecretPattern::prefixed("sk").map(|_pattern| ()),
-            Err(InvalidSecretPattern::PrefixTooShort),
-        );
-        assert_eq!(
-            SecretPattern::prefixed("my key").map(|_pattern| ()),
-            Err(InvalidSecretPattern::PrefixTooShort),
-        );
+        for prefix in ["sk", "my key", "----"] {
+            assert_eq!(
+                SecretPattern::prefixed(prefix).map(|_pattern| ()),
+                Err(InvalidSecretPattern::Prefix),
+                "{prefix:?} would mask ordinary text",
+            );
+        }
+        for word in ["a", "id", "key"] {
+            assert_eq!(
+                SecretPattern::field(word).map(|_pattern| ()),
+                Err(InvalidSecretPattern::FieldName),
+                "{word:?} is a word ordinary text puts a colon after",
+            );
+        }
         assert_eq!(
             SecretPattern::field("").map(|_pattern| ()),
             Err(InvalidSecretPattern::FieldName),
@@ -1034,10 +1184,13 @@ mod tests {
                 "{unbounded} would mask nothing in text",
             );
         }
-        assert_eq!(
-            SecretPattern::regex("a*").map(|_pattern| ()),
-            Err(InvalidSecretPattern::MatchesEmpty),
-        );
+        for empty in ["a*", r"\b", r"x*\b", r"(?:\b|zzzzzzzz)", "(?:q|)"] {
+            assert_eq!(
+                SecretPattern::regex(empty).map(|_pattern| ()),
+                Err(InvalidSecretPattern::MatchesEmpty),
+                "{empty:?} can match an empty span",
+            );
+        }
         assert!(matches!(
             SecretPattern::regex("(unclosed"),
             Err(InvalidSecretPattern::Regex(_)),
@@ -1087,6 +1240,83 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_escaped_part_way_through_is_masked_whole() {
+        // Masked as written first, each of these would lose its head to the
+        // rule and keep the tail after its first escape.
+        for (text, masked) in [
+            (
+                "sent Bearer abcdefgh%2Bijklmnopqrstuvwxyz0123 upstream",
+                "sent Bearer [redacted] upstream",
+            ),
+            (
+                "the vendor refused sk-ant-api03-abcdefghij%2Dklmnopqrstuv",
+                "the vendor refused [redacted secret]",
+            ),
+            (
+                "signed with whsec_Zk3Q9xW2pL8mN4vB%2F7cR1tY6uI0o",
+                "signed with [redacted secret]",
+            ),
+            (
+                "pushed with ghp_0123456789abcdefghij%41BCDEFGHIJ",
+                "pushed with [redacted secret]",
+            ),
+        ] {
+            assert_eq!(redact(text), masked, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_escape_that_ends_a_value_never_unmasks_the_rest_of_it() {
+        // Decoded first, the quote would end the password at `hunter`; masked
+        // as written first, it is one value.
+        assert_eq!(
+            redact("login failed for password=hunter%22two&page=2"),
+            "login failed for password=[redacted]&page=2",
+        );
+    }
+
+    #[test]
+    fn json_quoted_inside_json_is_masked_after_decoding() {
+        assert_eq!(
+            redact(r#"the body was "{\"password\":\"hunter2\",\"user\":\"ada\"}""#),
+            r#"the body was "{"password":"[redacted]","user":"ada"}""#,
+        );
+    }
+
+    #[test]
+    fn decoding_never_produces_a_control_character() {
+        // Beside an address it reveals, a NUL would otherwise reach a JSONB
+        // column, which refuses one, and lose the whole payload.
+        let masked = redact("org%00name ada%40example.com");
+        assert!(!masked.contains('\0'), "{masked:?}");
+        assert!(masked.contains("[redacted email]"), "{masked:?}");
+        assert_eq!(
+            decode("a%00b\\u0000c\\x0Ad%7F"),
+            "a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}"
+        );
+    }
+
+    #[test]
+    fn prose_around_a_secrets_name_stays_readable() {
+        for text in [
+            "the relay does not support AUTH LOGIN authentication",
+            "webhooks are posted to https://hooks.slack.com/services/ by default",
+            "the user_code: was missing",
+            "the mfa_token: undefined",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+    }
+
+    #[test]
+    fn a_discord_webhook_naming_its_api_version_is_masked() {
+        assert_eq!(
+            redact("posting to https://discord.com/api/v10/webhooks/123456/abcdefXYZ-_ failed"),
+            "posting to https://discord.com/api/v10/webhooks/123456/[redacted] failed",
+        );
+    }
+
+    #[test]
     fn decoding_reads_every_escape_and_leaves_the_rest() {
         assert_eq!(decode("a%2Db"), "a-b");
         assert_eq!(decode(r"a\u002db"), "a-b");
@@ -1105,6 +1335,7 @@ mod tests {
         assert_eq!(decode("95% full %zz"), "95% full %zz");
         assert_eq!(decode("caf%C3%A9"), "café");
         assert_eq!(decode("%FF"), "\u{FFFD}", "bytes that are not UTF-8");
+        assert_eq!(decode(r#"a\"b"#), r#"a"b"#);
     }
 
     #[test]

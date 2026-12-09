@@ -90,6 +90,10 @@ redis = { version = "1.5", default-features = false, features = [
 # filed: bearer tokens, vendor keys, cookies, credentials in a URL. Already in
 # the tree under tracing-subscriber's env filter, so naming it adds nothing.
 regex = "1"
+# The syntax tree under `regex`, already in the tree beside it: an application's
+# secret pattern is refused when it can match an empty span, which only the
+# pattern's syntax can say, since a sample text has no word boundary to show it.
+regex-syntax = "0.8"
 # The outgoing webhook delivery client. Defaults link native TLS, so the set is
 # spelled out and matches what `openidconnect` already builds on: rustls, no
 # OpenSSL, and no second copy of the client in the tree.

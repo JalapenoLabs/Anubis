@@ -63,6 +63,7 @@ openidconnect = { workspace = true }
 qrcode = { workspace = true }
 redis = { workspace = true }
 regex = { workspace = true }
+regex-syntax = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true }
 semver = { workspace = true }
