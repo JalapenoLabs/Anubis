@@ -28,6 +28,18 @@
 //! goes back to the client as `error=<code>` on its redirect URI, with its
 //! `state` and this server's `iss` (RFC 9207), so the client can tell which
 //! request failed and which server said so.
+//!
+//! **Except for a dynamically registered client.** Anybody may register one,
+//! with any https redirect URI, so matching its registration proves nothing
+//! about where the browser would go: redirecting its failures before a person
+//! has seen the consent screen would make this server an open redirect for
+//! whoever registers an address of their choosing. Its failures land on the
+//! consent screen too, as RFC 6749 allows where the redirect URI cannot be
+//! trusted (and RFC 9700 section 4.11.2 asks). A client identified by a
+//! metadata document has its redirect URIs published by the host its client
+//! id names, which the consent screen shows, so its failures still go back to
+//! it. Once a person has decided, the answer goes to the client whichever it
+//! is: they saw who they were sending it to.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -130,47 +142,60 @@ pub(crate) async fn authorize(
         return consent_error("invalid_redirect_uri");
     }
 
-    // After it is trusted: failures go back to the client.
+    // After it is trusted: failures go back to the client, when somebody
+    // other than the client vouches for where that is (see the module docs).
     let back = Callback {
         redirect_uri,
         state: query.state.as_deref(),
         issuer: server.issuer(),
     };
+    let vouched = client.kind() == ClientKind::MetadataDocument;
+    let refuse = |code: &str| {
+        if vouched {
+            return back.error(code);
+        }
+        tracing::debug!(
+            oauth.error = code,
+            "a dynamically registered client's request failed before consent, so \
+             {{oauth.error}} stays on the consent screen",
+        );
+        consent_error(code)
+    };
     if !client.allows(GrantType::AuthorizationCode) {
-        return back.error("unauthorized_client");
+        return refuse("unauthorized_client");
     }
     if query.response_type.as_deref() != Some("code") {
-        return back.error("unsupported_response_type");
+        return refuse("unsupported_response_type");
     }
     let Some(code_challenge) = query
         .code_challenge
         .as_deref()
         .filter(|challenge| pkce::is_challenge(challenge))
     else {
-        return back.error("invalid_request");
+        return refuse("invalid_request");
     };
     if query.code_challenge_method.as_deref() != Some(pkce::METHOD) {
-        return back.error("invalid_request");
+        return refuse("invalid_request");
     }
     if query
         .state
         .as_deref()
         .is_some_and(|state| state.len() > MAX_STATE_LENGTH)
     {
-        return back.error("invalid_request");
+        return refuse("invalid_request");
     }
     // The resource decides which scopes may be asked for, so it is read
     // first: a scope the operator endpoint offers is no scope at all on the
     // public one.
     let Some(resource) = server.requested_resource(query.resource.as_deref()) else {
-        return back.error("invalid_target");
+        return refuse("invalid_target");
     };
     let Ok(scopes) = resource
         .declared
         .scopes()
         .parse_request(query.scope.as_deref())
     else {
-        return back.error("invalid_scope");
+        return refuse("invalid_scope");
     };
 
     let stored = store_request(
@@ -195,7 +220,7 @@ pub(crate) async fn authorize(
                 error.message = %error,
                 "an authorization request could not be stored: {{error.message}}",
             );
-            back.error("server_error")
+            refuse("server_error")
         }
     }
 }

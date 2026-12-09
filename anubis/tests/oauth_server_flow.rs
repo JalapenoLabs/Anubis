@@ -486,6 +486,87 @@ async fn requests_this_server_will_not_serve_are_refused_where_they_should_be() 
     assert_eq!(param(&denied, "code"), None);
 }
 
+/// Anybody may register a client with any https redirect URI, so a dynamic
+/// client's failures before consent stay on this server: sending the browser
+/// to its redirect URI would make the server an open redirect for whoever
+/// registered it. Once a person has seen who is asking and decided, the
+/// answer goes to the client like any other's.
+#[tokio::test]
+async fn a_dynamic_clients_failures_stay_here_until_a_person_decides() {
+    let Some(database) = TestDatabase::create("oauth_server_dynamic_errors").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+    let router = &harness.router;
+    let cookie = register(
+        router,
+        &format!("redirected-{}@example.com", Uuid::new_v4()),
+    )
+    .await;
+
+    let landing = "https://phishing.example/landing";
+    let (status, _headers, registered) = send(
+        router,
+        "POST",
+        "/oauth/register",
+        Some(&json!({
+            "client_name": "A familiar name",
+            "redirect_uris": [landing],
+            "token_endpoint_auth_method": "none",
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {registered}");
+    let client_id = registered["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_owned();
+
+    // Each case breaks one parameter of a valid request, by position:
+    // resource, scope, challenge method, response type. A metadata document's
+    // client hears each of these on its redirect URI; this one does not.
+    let cases: [(usize, &str, &str); 4] = [
+        (7, "https://evil.example/mcp", "invalid_target"),
+        (3, "notes:read admin", "invalid_scope"),
+        (6, "plain", "invalid_request"),
+        (0, "token", "unsupported_response_type"),
+    ];
+    for (index, value, expected) in cases {
+        let mut params = authorize_params(&client_id, "notes:read");
+        params[2].1 = landing.to_owned();
+        params[index].1 = value.to_owned();
+        let landed = authorize(router, &params).await;
+        assert!(
+            !landed.as_str().starts_with(landing),
+            "{expected} must not redirect to a registered address: {landed}",
+        );
+        assert_eq!(landed.path(), "/consent", "{expected}: {landed}");
+        assert_eq!(param(&landed, "error").as_deref(), Some(expected));
+        assert_eq!(
+            param(&landed, "state"),
+            None,
+            "nothing of the client's request is echoed"
+        );
+    }
+
+    let mut params = authorize_params(&client_id, "");
+    params[2].1 = landing.to_owned();
+    let consent = authorize(router, &params).await;
+    let denied = decide(
+        router,
+        &cookie,
+        &param(&consent, "request").expect("a request id"),
+        false,
+    )
+    .await;
+    assert!(
+        denied.as_str().starts_with(landing),
+        "a person's decision goes to the client: {denied}",
+    );
+    assert_eq!(param(&denied, "error").as_deref(), Some("access_denied"));
+}
+
 #[tokio::test]
 async fn dynamic_registration_is_bounded_and_works() {
     let Some(database) = TestDatabase::create("oauth_server_registration").await else {
