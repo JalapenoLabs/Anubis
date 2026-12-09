@@ -18,8 +18,9 @@
 //!
 //! Budgets keyed by something a layer cannot see, the email address inside a
 //! request body ([`Budget::EmailPerRecipient`]) or the signed-in account
-//! ([`Budget::UserCodePerAccount`]), are charged by their handlers with
-//! [`RateLimiter::check_recipient`] and the crate's own user-code check.
+//! ([`Budget::UserCodePerAccount`], [`Budget::PasswordCheckPerAccount`]), are
+//! charged by their handlers with [`RateLimiter::check_recipient`] and the
+//! crate's own user-code and password checks.
 //!
 //! # The algorithm
 //!
@@ -192,6 +193,21 @@ const USER_CODE_ENTRIES: u32 = 30;
 /// The window [`USER_CODE_ENTRIES`] is spent over.
 const USER_CODE_PERIOD: Duration = Duration::from_hours(1);
 
+/// Checks of a signed-in account's current password one account may make per
+/// [`PASSWORD_CHECK_PERIOD`].
+///
+/// Changing the password or the email address, turning off two-factor
+/// authentication, and deleting the account each ask for the current password,
+/// and a person does each rarely and gets the password right in one to three
+/// tries. Ten an hour covers that with room to spare, and holds whoever has a
+/// stolen session to ten guesses at the password behind it an hour, however
+/// many addresses they send from; without it, every request is an argon2 run
+/// and a guess at network speed.
+const PASSWORD_CHECKS: u32 = 10;
+
+/// The window [`PASSWORD_CHECKS`] is spent over.
+const PASSWORD_CHECK_PERIOD: Duration = Duration::from_hours(1);
+
 /// How many keys the limiter tracks before it starts evicting.
 ///
 /// At roughly a hundred bytes per key this bounds the map at a few megabytes,
@@ -261,6 +277,16 @@ pub enum Budget {
     /// which is [`Budget::UserCodePerClient`]'s job, so it is not one for a
     /// route of an application's own.
     UserCodePerAccount,
+    /// Password guessing behind a session, measured per signed-in account:
+    /// every check of the current password changing the password or the email
+    /// address, turning off two-factor authentication, or deleting the account
+    /// makes.
+    ///
+    /// Charged by the framework's account handlers, which know the account,
+    /// before the password is hashed. Through [`RateLimiter::layer`] it would
+    /// be keyed by client address, which a stolen session's holder rotates
+    /// freely, so it is not one for a route of an application's own.
+    PasswordCheckPerAccount,
 }
 
 impl Budget {
@@ -278,6 +304,7 @@ impl Budget {
             Self::ClientRegistration => CLIENT_REGISTRATIONS,
             Self::Authorization => AUTHORIZATIONS,
             Self::UserCodePerClient | Self::UserCodePerAccount => USER_CODE_ENTRIES,
+            Self::PasswordCheckPerAccount => PASSWORD_CHECKS,
         }
     }
 
@@ -294,6 +321,7 @@ impl Budget {
             Self::ClientRegistration => CLIENT_REGISTRATION_PERIOD,
             Self::Authorization => AUTHORIZATION_PERIOD,
             Self::UserCodePerClient | Self::UserCodePerAccount => USER_CODE_PERIOD,
+            Self::PasswordCheckPerAccount => PASSWORD_CHECK_PERIOD,
         }
     }
 
@@ -318,6 +346,7 @@ impl Budget {
             Self::Authorization => "authorization",
             Self::UserCodePerClient => "user-code-client",
             Self::UserCodePerAccount => "user-code-account",
+            Self::PasswordCheckPerAccount => "password-check-account",
         }
     }
 }
@@ -403,6 +432,23 @@ impl RateLimiter {
     pub(crate) fn check_user_code_entry(&self, account: uuid::Uuid) -> Result<(), ApiError> {
         self.check(
             Budget::UserCodePerAccount,
+            &account.to_string(),
+            Instant::now(),
+        )
+    }
+
+    /// Charges one check of a signed-in account's current password against
+    /// the account.
+    ///
+    /// A session is what a guesser holds, so the account is the key they
+    /// cannot rotate. Charged before the password is hashed, and whether or
+    /// not it turns out right, so the answer never says which guess was.
+    ///
+    /// # Errors
+    /// Returns a `429` [`ApiError`] carrying the wait once the budget is spent.
+    pub(crate) fn check_password_attempt(&self, account: uuid::Uuid) -> Result<(), ApiError> {
+        self.check(
+            Budget::PasswordCheckPerAccount,
             &account.to_string(),
             Instant::now(),
         )

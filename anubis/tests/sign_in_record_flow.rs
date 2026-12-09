@@ -151,7 +151,7 @@ async fn every_path_that_issues_a_session_records_how() {
         router,
         "POST",
         "/auth/mfa/verify",
-        Some(&json!({ "mfa_token": challenge, "code": current_code(&secret) })),
+        Some(&json!({ "mfa_token": challenge, "code": next_code(&secret) })),
         None,
     )
     .await;
@@ -377,6 +377,13 @@ async fn enroll_totp(router: &Router, cookie: &str) -> String {
 fn current_code(secret: &str) -> String {
     let now = u64::try_from(Utc::now().timestamp()).expect("a sane clock");
     anubis::auth::totp::code_at(secret, now).expect("the seed decodes")
+}
+
+/// The authenticator's next code: a step past the one enrollment spent, and
+/// inside the one step of skew verification allows.
+fn next_code(secret: &str) -> String {
+    let now = u64::try_from(Utc::now().timestamp()).expect("a sane clock");
+    anubis::auth::totp::code_at(secret, now + 30).expect("the seed decodes")
 }
 
 /// The six digits in the newest sign-in code mailed to `email`.

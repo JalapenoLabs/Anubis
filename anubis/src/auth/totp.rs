@@ -4,6 +4,13 @@
 //! HMAC-SHA1, 6 digits, 30-second steps. Verification accepts one step of
 //! clock skew in either direction. Secrets are 160 random bits, base32 per
 //! RFC 4648 as `otpauth://` URIs expect.
+//!
+//! [`matching_step`] answers the step a code belongs to rather than a yes or
+//! no, because a code stays valid for its whole window and accepting it is
+//! only half the check: the caller records the step it accepted and refuses a
+//! code at or before it, which is what stops a code being used twice
+//! (RFC 6238 section 5.2). The framework records it per account in
+//! `user_mfa.last_used_step`.
 
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, KeyInit, Mac};
@@ -66,23 +73,23 @@ pub fn code_at(secret: &str, unix_time: u64) -> Option<String> {
     Some(format!("{code:06}"))
 }
 
-/// Verifies a submitted code at `unix_time`, tolerating one step of skew.
+/// The time step a submitted code belongs to at `unix_time`, tolerating one
+/// step of skew either way; `None` when it matches none of them.
+///
+/// A step is `unix_time / 30`, the counter RFC 6238 hashes. A code is
+/// accepted once: record the step this answers and refuse a later code whose
+/// step is at or before it (see the module docs).
 #[must_use]
-pub fn verify(secret: &str, submitted: &str, unix_time: u64) -> bool {
+pub fn matching_step(secret: &str, submitted: &str, unix_time: u64) -> Option<u64> {
     let submitted = submitted.trim();
     if submitted.len() != DIGITS as usize || !submitted.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
+        return None;
     }
 
-    let earliest = unix_time.saturating_sub(SKEW_STEPS * STEP_SECONDS);
-    let mut checked = earliest;
-    while checked <= unix_time + SKEW_STEPS * STEP_SECONDS {
-        if code_at(secret, checked).is_some_and(|expected| expected == submitted) {
-            return true;
-        }
-        checked += STEP_SECONDS;
-    }
-    false
+    let current = unix_time / STEP_SECONDS;
+    (current.saturating_sub(SKEW_STEPS)..=current + SKEW_STEPS).find(|&step| {
+        code_at(secret, step * STEP_SECONDS).is_some_and(|expected| expected == submitted)
+    })
 }
 
 /// Percent-encodes the label components of an `otpauth://` URI.
@@ -107,7 +114,7 @@ fn percent_encode(raw: &str) -> String {
 mod tests {
     use data_encoding::BASE32_NOPAD;
 
-    use super::{code_at, generate_secret, otpauth_uri, verify};
+    use super::{code_at, generate_secret, matching_step, otpauth_uri};
 
     /// The RFC 6238 test secret: ASCII "12345678901234567890".
     fn rfc_secret() -> String {
@@ -134,22 +141,44 @@ mod tests {
     }
 
     #[test]
-    fn verification_tolerates_one_step_of_skew_only() {
+    fn verification_tolerates_one_step_of_skew_only_and_names_the_step() {
         let secret = rfc_secret();
+        // 1_111_111_109 is in step 37_037_036.
+        let step = 1_111_111_109 / 30;
         let code = code_at(&secret, 1_111_111_109).expect("the secret must decode");
 
-        assert!(verify(&secret, &code, 1_111_111_109), "exact step");
-        assert!(verify(&secret, &code, 1_111_111_109 + 30), "one step late");
-        assert!(verify(&secret, &code, 1_111_111_109 - 30), "one step early");
-        assert!(!verify(&secret, &code, 1_111_111_109 + 90), "too late");
+        assert_eq!(
+            matching_step(&secret, &code, 1_111_111_109),
+            Some(step),
+            "exact step"
+        );
+        assert_eq!(
+            matching_step(&secret, &code, 1_111_111_109 + 30),
+            Some(step),
+            "one step late, still the code's own step"
+        );
+        assert_eq!(
+            matching_step(&secret, &code, 1_111_111_109 - 30),
+            Some(step),
+            "one step early, still the code's own step"
+        );
+        assert_eq!(
+            matching_step(&secret, &code, 1_111_111_109 + 90),
+            None,
+            "too late"
+        );
     }
 
     #[test]
     fn malformed_codes_and_secrets_never_verify() {
         let secret = rfc_secret();
-        assert!(!verify(&secret, "12345", 59), "too short");
-        assert!(!verify(&secret, "abcdef", 59), "not digits");
-        assert!(!verify("not base32!!", "287082", 59), "bad secret");
+        assert_eq!(matching_step(&secret, "12345", 59), None, "too short");
+        assert_eq!(matching_step(&secret, "abcdef", 59), None, "not digits");
+        assert_eq!(
+            matching_step("not base32!!", "287082", 59),
+            None,
+            "bad secret"
+        );
     }
 
     #[test]

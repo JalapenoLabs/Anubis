@@ -12,6 +12,13 @@
 //! Challenges allow a few wrong codes before dying, so a typo never forces a
 //! fresh password login.
 //!
+//! A code is accepted once. Its time step is recorded in
+//! `user_mfa.last_used_step` by the statement that accepts it, a conditional
+//! update inside the sign-in's transaction, and a code at or before that step
+//! is refused, so a code read over a shoulder or out of a phishing page cannot
+//! sign in again while its window lasts. Confirming an enrollment records its
+//! code's step too, and setting up a new secret clears it.
+//!
 //! A TOTP seed has to be read back to compute the expected code, so it cannot
 //! be hashed like a recovery code. It is sealed instead with
 //! [`crate::auth::secret_box`] under the application's `ANUBIS_SECRET_KEY`, and
@@ -116,6 +123,8 @@ async fn setup(
         .set((
             user_mfa::totp_secret.eq(&sealed),
             user_mfa::confirmed_at.eq(None::<chrono::DateTime<Utc>>),
+            // A new secret's codes share nothing with the old one's steps.
+            user_mfa::last_used_step.eq(None::<i64>),
         ))
         .execute(&mut connection)
         .await
@@ -178,14 +187,23 @@ async fn confirm(
         ));
     };
 
-    if !totp::verify(&secret, &body.code, unix_now()) {
+    let Some(step) = totp::matching_step(&secret, &body.code, unix_now()) else {
         return Err(ApiError::unauthorized(
             "That code didn't match. Check your authenticator app and try again.",
         ));
-    }
+    };
+    // A step is the Unix time over thirty, so it fits a `BIGINT` for billions
+    // of years; one that did not is held at the largest, refusing every later
+    // code rather than accepting one.
+    let step = i64::try_from(step).unwrap_or(i64::MAX);
 
+    // The confirming code is spent like any other, so it cannot also answer
+    // the first sign-in's challenge.
     diesel::update(user_mfa::table.find(user.id))
-        .set(user_mfa::confirmed_at.eq(Utc::now()))
+        .set((
+            user_mfa::confirmed_at.eq(Utc::now()),
+            user_mfa::last_used_step.eq(step),
+        ))
         .execute(&mut connection)
         .await
         .map_err(log_internal)?;
@@ -220,13 +238,7 @@ async fn disable(
     context: audit::Context,
     Json(body): Json<PasswordBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let matched = state
-        .hasher
-        .verify(body.password, user.password_hash.clone())
-        .await?;
-    if !matched {
-        return Err(ApiError::unauthorized("Your password was incorrect."));
-    }
+    crate::auth::account::verify_password_or_reject(&state, &user, body.password).await?;
 
     let mut connection = state.pool.get().await.map_err(log_internal)?;
     discard_enrollment(&mut connection, user.id)
@@ -370,7 +382,8 @@ async fn verify_challenge(
     Ok((jar, (StatusCode::OK, Json(response_body))).into_response())
 }
 
-/// True when the code is a valid TOTP or an unused recovery code.
+/// True when the code is a TOTP not used before or an unused recovery code,
+/// spending whichever it was.
 async fn code_matches(
     connection: &mut AsyncPgConnection,
     key: &SecretKey,
@@ -378,9 +391,33 @@ async fn code_matches(
     submitted: &str,
 ) -> Result<bool, diesel::result::Error> {
     if let Some(secret) = confirmed_secret(connection, key, user_id).await?
-        && totp::verify(&secret, submitted, unix_now())
+        && let Some(step) = totp::matching_step(&secret, submitted, unix_now())
     {
-        return Ok(true);
+        // Held at the largest when it does not fit, as `confirm` does.
+        let step = i64::try_from(step).unwrap_or(i64::MAX);
+        // Accepted only past the last step accepted, decided and recorded in
+        // one statement under the enrollment's row lock, so a code used once,
+        // or sent twice at once, signs in once.
+        let accepted = diesel::update(
+            user_mfa::table
+                .find(user_id)
+                .filter(user_mfa::confirmed_at.is_not_null())
+                .filter(
+                    user_mfa::last_used_step
+                        .is_null()
+                        .or(user_mfa::last_used_step.lt(step)),
+                ),
+        )
+        .set(user_mfa::last_used_step.eq(step))
+        .execute(connection)
+        .await?;
+        if accepted == 0 {
+            tracing::debug!(
+                user.id = %user_id,
+                "a TOTP code for {{user.id}} at or before its last accepted step was refused",
+            );
+        }
+        return Ok(accepted > 0);
     }
 
     // Recovery codes: normalize the human-friendly form before hashing.
