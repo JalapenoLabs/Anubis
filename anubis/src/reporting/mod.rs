@@ -132,7 +132,9 @@ pub use fingerprint::{FINGERPRINT_CHARS, fingerprint, normalize, significant_fra
 #[doc(inline)]
 pub use issue::{clip, title};
 #[doc(inline)]
-pub use redact::redact;
+pub use redact::{
+    InvalidSecretPattern, Redaction, SecretPattern, redact, register_secret_patterns,
+};
 // The staff channels mask a structured payload's secret-named values with it.
 pub(crate) use redact::is_secret_name;
 // The request span logs a query only as this masks it.
