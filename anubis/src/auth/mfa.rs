@@ -257,7 +257,8 @@ struct UserBody {
 
 /// What answering a challenge led to, decided inside one transaction.
 enum ChallengeOutcome {
-    /// The account signed out everywhere after the challenge was issued.
+    /// The challenge is unknown, expired, or out of attempts, or the account
+    /// signed out everywhere after it was issued.
     Expired,
     /// The code matched neither the TOTP nor an unused recovery code.
     Refused,
@@ -279,47 +280,65 @@ async fn verify_challenge(
 ) -> Result<Response, ApiError> {
     let mut connection = state.pool.get().await.map_err(log_internal)?;
 
-    let peeked = user_token::peek(&mut connection, &body.mfa_token, TokenPurpose::MfaChallenge)
-        .await
-        .map_err(log_internal)?
-        .ok_or_else(expired_challenge)?;
-
-    // The session generation the first factor was checked under, which the
-    // challenge carries. A session is stamped with it, not with the one the
-    // account has by the time the second factor answers, so a reset in
-    // between ends this sign-in rather than being outlived by it.
-    let Some(checked_generation) = peeked
-        .payload
-        .as_deref()
-        .and_then(|payload| payload.parse::<i64>().ok())
-    else {
-        tracing::debug!("an MFA challenge carried no session generation; asking for a new sign-in");
-        return Err(expired_challenge());
-    };
-
-    // Spending the code, spending the challenge, and signing in are one unit:
-    // when the session store fails, all three roll back, so a recovery code is
-    // never spent on a sign-in that did not happen. A wrong code commits, so
-    // a TOTP enrollment discarded on the way stays discarded, and its failure
-    // is counted against the challenge only once the transaction is over.
+    // Claiming an attempt, checking the code, spending the challenge, and
+    // signing in are one unit: when the session store fails, all of it rolls
+    // back, so a recovery code is never spent on a sign-in that did not
+    // happen. A wrong code commits, so its attempt stays spent and a TOTP
+    // enrollment discarded on the way stays discarded.
     let outcome = connection
         .transaction::<_, ApiError, _>(async |transaction| {
-            // Read before anything is spent: a challenge the account has
-            // signed out everywhere since answers nothing and spends nothing.
+            // The attempt is claimed before anything is checked, under the
+            // challenge's row lock, so guesses sent together are checked one
+            // at a time and never past the challenge's limit.
+            let Some(challenge) =
+                user_token::claim_attempt(transaction, &body.mfa_token, TokenPurpose::MfaChallenge)
+                    .await?
+            else {
+                return Ok(ChallengeOutcome::Expired);
+            };
+
+            // The session generation the first factor was checked under,
+            // which the challenge carries. A session is stamped with it, not
+            // with the one the account has by the time the second factor
+            // answers, so a reset in between ends this sign-in rather than
+            // being outlived by it. A challenge the account has signed out
+            // everywhere since answers nothing, and can never answer again.
+            let Some(checked_generation) = challenge
+                .payload
+                .as_deref()
+                .and_then(|payload| payload.parse::<i64>().ok())
+            else {
+                tracing::debug!(
+                    "an MFA challenge carried no session generation; asking for a new sign-in"
+                );
+                return Ok(ChallengeOutcome::Expired);
+            };
             let user: crate::auth::User = users::table
-                .find(peeked.user_id)
+                .find(challenge.user_id)
                 .select(crate::auth::User::as_select())
                 .first(transaction)
                 .await?;
             if user.session_generation != checked_generation {
+                tracing::debug!(
+                    user.id = %challenge.user_id,
+                    "an MFA challenge for {{user.id}} predates a sign-out-everywhere",
+                );
                 return Ok(ChallengeOutcome::Expired);
             }
 
-            if !code_matches(transaction, &state.secret_key, peeked.user_id, &body.code).await? {
+            if !code_matches(
+                transaction,
+                &state.secret_key,
+                challenge.user_id,
+                &body.code,
+            )
+            .await?
+            {
+                user_token::settle_failure(transaction, &challenge).await?;
                 return Ok(ChallengeOutcome::Refused);
             }
 
-            user_token::delete_by_id(transaction, peeked.id).await?;
+            user_token::delete_by_id(transaction, challenge.id).await?;
             let jar = crate::auth::routes::signed_in_jar(
                 &state,
                 &sessions,
@@ -335,17 +354,8 @@ async fn verify_challenge(
 
     let (user, jar) = match outcome {
         ChallengeOutcome::SignedIn(signed_in) => *signed_in,
-        ChallengeOutcome::Expired => {
-            tracing::debug!(
-                user.id = %peeked.user_id,
-                "an MFA challenge for {{user.id}} predates a sign-out-everywhere",
-            );
-            return Err(expired_challenge());
-        }
+        ChallengeOutcome::Expired => return Err(expired_challenge()),
         ChallengeOutcome::Refused => {
-            user_token::record_failure(&mut connection, peeked.id)
-                .await
-                .map_err(log_internal)?;
             return Err(ApiError::unauthorized(
                 "That code didn't match. Try again or use a recovery code.",
             ));
