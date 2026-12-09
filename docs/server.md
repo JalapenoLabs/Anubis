@@ -192,7 +192,7 @@ What is deliberately impossible from an environment variable: widening `default-
 
 ### The one response that carries its own
 
-A handler that sets a `Content-Security-Policy` keeps it: the layer fills the header in, it does not overwrite. Exactly one response in the framework does that, the API reference at `/api/v1/docs`, which renders through Scalar from a CDN and would otherwise be a blank page. Its policy widens `script-src` to that CDN and leaves everything that protects the deployment in place: no framing, no plugins, no form posting elsewhere, and no `'unsafe-eval'`.
+A handler that sets a `Content-Security-Policy` keeps it: the layer fills the header in, it does not overwrite. Exactly one response in the framework does that, the API reference at `/api/v1/docs`, which renders through Scalar from a CDN and would otherwise be a blank page. The page loads one exact release of `@scalar/api-reference` from jsDelivr with a subresource integrity hash, so the browser refuses any byte that differs from the file that was reviewed, and its policy's `script-src` names that one file by its full path rather than the whole CDN. Everything that protects the deployment stays in place: no framing, no plugins, no form posting elsewhere, and no `'unsafe-eval'`. An application that would rather not publish the page mounts its version with `api::v1::router_with_options` and `Options::without_reference()`; see [api.md](api.md#application-models). Moving the pin is described in `anubis::api::v1::reference`.
 
 ### In development
 
