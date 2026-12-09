@@ -27,7 +27,7 @@ use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, COOKIE};
 use axum::http::{Request, StatusCode};
 use diesel::prelude::*;
-use diesel_async::{AsyncConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use http_body_util::BodyExt;
 use image::codecs::png::PngEncoder;
 use serde::{Deserialize, Serialize};
@@ -238,24 +238,46 @@ const CODE_ATTEMPTS: usize = 5;
 /// How long a test waits for its racers to queue behind a lock it holds.
 ///
 /// A deadline rather than a sleep: the wait ends the moment they have queued,
-/// and only a test that would never pass waits this long.
-const QUEUE_DEADLINE: Duration = Duration::from_secs(10);
+/// and only a test that would never pass waits this long. Generous, because a
+/// shared machine under other builds can take seconds to run eight requests as
+/// far as a lock.
+const QUEUE_DEADLINE: Duration = Duration::from_mins(1);
 
-/// Waits until `count` connections to the test's database wait on a lock.
+/// A connection onto the test's database of its own, outside the harness's
+/// pool, for the test's blocker and its watcher.
+///
+/// Every racer holds one of the pool's connections while it waits, and the
+/// pool is sized to the machine, four connections a core. Taken from it, the
+/// blocker and the watcher leave a small machine's racers waiting for a
+/// connection rather than for the lock, which `pg_stat_activity` never shows:
+/// on a two-core runner, two of eight never reached the lock.
+async fn own_connection(database: &TestDatabase) -> AsyncPgConnection {
+    AsyncPgConnection::establish(database.url())
+        .await
+        .expect("the test database is reachable")
+}
+
+/// Makes room in the harness's pool for every racer at once, however few
+/// cores the machine has.
+fn room_for_racers(harness: &Harness) {
+    let size = harness.pool.status().max_size;
+    harness.pool.resize(size.max(RACERS));
+}
+
+/// Waits until `count` connections to the test's database wait on a lock,
+/// asking through `watcher`.
 ///
 /// Read from `pg_stat_activity`, so the test knows its racers are queued
-/// rather than hoping they are, and can line them up in the order it starts
-/// them.
-async fn until_waiting_on_a_lock(harness: &Harness, count: usize) {
+/// rather than hoping they are.
+async fn until_waiting_on_a_lock(watcher: &mut AsyncPgConnection, count: usize) {
     let expected = i64::try_from(count).expect("a racer count fits");
-    let mut connection = harness.pool.get().await.expect("connection");
     let deadline = tokio::time::Instant::now() + QUEUE_DEADLINE;
     loop {
         let waiting: i64 = diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
             "(SELECT count(*) FROM pg_stat_activity \
              WHERE datname = current_database() AND wait_event_type = 'Lock')",
         ))
-        .get_result(&mut connection)
+        .get_result(watcher)
         .await
         .expect("pg_stat_activity is readable");
         if waiting >= expected {
@@ -349,7 +371,9 @@ async fn guesses_at_a_sign_in_code_sent_together_are_checked_no_more_than_its_li
     // Then the right code, eight times at once, every guess queued behind a
     // lock this test holds on the code's row so all eight are in flight
     // together when it lets go.
-    let mut blocker = harness.pool.get().await.expect("connection");
+    room_for_racers(&harness);
+    let mut watcher = own_connection(&database).await;
+    let mut blocker = own_connection(&database).await;
     let guesses = blocker
         .transaction::<_, diesel::result::Error, _>(async |transaction| {
             user_tokens::table
@@ -368,7 +392,7 @@ async fn guesses_at_a_sign_in_code_sent_together_are_checked_no_more_than_its_li
                     )
                 })
                 .collect();
-            until_waiting_on_a_lock(&harness, RACERS).await;
+            until_waiting_on_a_lock(&mut watcher, RACERS).await;
             Ok(guesses)
         })
         .await
@@ -458,7 +482,9 @@ async fn guesses_at_an_mfa_challenge_sent_together_are_checked_no_more_than_its_
         .expect("a wrong code exists");
     let token = attempt_limited_token(&harness, email, "mfa_challenge").await;
 
-    let mut blocker = harness.pool.get().await.expect("connection");
+    room_for_racers(&harness);
+    let mut watcher = own_connection(&database).await;
+    let mut blocker = own_connection(&database).await;
     let guesses = blocker
         .transaction::<_, diesel::result::Error, _>(async |transaction| {
             user_tokens::table
@@ -477,7 +503,7 @@ async fn guesses_at_an_mfa_challenge_sent_together_are_checked_no_more_than_its_
                     )
                 })
                 .collect();
-            until_waiting_on_a_lock(&harness, RACERS).await;
+            until_waiting_on_a_lock(&mut watcher, RACERS).await;
             Ok(guesses)
         })
         .await
