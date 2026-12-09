@@ -76,8 +76,8 @@
 //! fills the header in, it does not overwrite. Exactly one response in the
 //! framework does that, the API reference at `/api/v1/docs`, which renders
 //! through Scalar from a CDN and would otherwise be a blank page. It carries
-//! [`API_REFERENCE_CSP`], which widens what that page loads and keeps
-//! everything that protects the application around it.
+//! [`api_reference_policy`], which lets that page load the one pinned file it
+//! needs and keeps everything that protects the application around it.
 //!
 //! ## HSTS
 //!
@@ -155,21 +155,31 @@ const POLICY: &[(&str, &str)] = &[
     ("frame-ancestors", "'none'"),
 ];
 
-/// The policy the API reference page carries instead of the framework's.
+/// The policy the API reference page carries instead of the framework's,
+/// allowing `script`, the one file the page loads.
 ///
 /// Scalar renders the OpenAPI document from a CDN bundle that styles itself as
 /// it runs, so the application's policy would leave a blank page. This one
 /// widens exactly that and keeps everything that protects the deployment
 /// around it: no framing, no plugins, no form posting elsewhere, and no
-/// `'unsafe-eval'`. The page takes no user input and renders a document this
-/// application generated, so what it may load is a smaller question than it is
-/// anywhere else.
-pub(crate) const API_REFERENCE_CSP: HeaderValue = HeaderValue::from_static(
-    "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; \
-     style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; \
-     font-src 'self' data: https:; connect-src 'self'; base-uri 'self'; \
-     form-action 'self'; frame-ancestors 'none'",
-);
+/// `'unsafe-eval'`. `script-src` names the pinned file by its full path, so the
+/// page may load that file from the CDN and nothing else on it, and the page
+/// holds the file to its integrity hash besides. The page takes no user input
+/// and renders a document this application generated, so what it may load is a
+/// smaller question than it is anywhere else.
+///
+/// # Panics
+/// Panics when `script` holds a character a header cannot, which the
+/// framework's own constant never does.
+pub(crate) fn api_reference_policy(script: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "default-src 'self'; script-src 'self' {script}; \
+         style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; \
+         font-src 'self' data: https:; connect-src 'self'; base-uri 'self'; \
+         form-action 'self'; frame-ancestors 'none'"
+    ))
+    .expect("the API reference's policy is a valid header value")
+}
 
 /// A year of https, subdomains included.
 ///

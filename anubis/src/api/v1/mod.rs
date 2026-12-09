@@ -19,7 +19,17 @@
 //! `/api/v1/openapi.json` and `/api/v1/docs`. The application's own `lib.rs`
 //! carries that composition, so a version freezes with the application rather
 //! than with the framework release it was generated against.
+//!
+//! ## The reference page
+//!
+//! `/api/v1/docs` renders the document through Scalar, loaded from a CDN at
+//! one pinned release held to its subresource integrity hash (see
+//! [`reference`]). An application that would rather not publish it mounts the
+//! version with [`router_with_options`] and [`Options::without_reference`];
+//! the document itself stays at `/openapi.json`, since a client is generated
+//! from it.
 
+mod reference;
 mod serializers;
 
 use axum::Router;
@@ -31,13 +41,12 @@ use axum::routing::get;
 use axum::{Extension, Json};
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::{Modify, OpenApi};
-use utoipa_scalar::Scalar;
 
+use self::reference::Reference;
 use crate::api::platform::{self, PlatformApplication};
 use crate::db::DbPool;
 use crate::http::ApiError;
 use crate::roles::{Action, RoleSet};
-use crate::server::API_REFERENCE_CSP;
 use crate::tenancy::Team;
 
 #[doc(inline)]
@@ -65,31 +74,96 @@ pub fn router(pool: DbPool) -> Router {
 ///     anubis::api::v1::router_with(pool.clone(), api_v1_router(&pool, &roles), openapi()),
 /// )
 /// ```
+///
+/// [`router_with_options`] is the same with [`Options`], such as turning the
+/// reference page off.
 pub fn router_with(
     pool: DbPool,
     application: Router,
     document: utoipa::openapi::OpenApi,
 ) -> Router {
-    // Rendered once: the page is the same bytes for every reader, and the
-    // document it embeds is fixed when the application composes it.
-    let reference = Scalar::new(document.clone()).to_html();
+    router_with_options(pool, application, document, Options::new())
+}
 
-    Router::new()
+/// What an application decides about its v1 surface beyond its endpoints.
+///
+/// Empty by default, which is exactly [`router_with`]'s behaviour, and each
+/// choice is a method of its own, so adding one later breaks nobody:
+///
+/// ```ignore
+/// anubis::api::v1::router_with_options(
+///     pool.clone(),
+///     api_v1_router(&pool, &roles),
+///     openapi(),
+///     anubis::api::v1::Options::new().without_reference(),
+/// )
+/// ```
+#[derive(Debug, Clone)]
+pub struct Options {
+    reference: bool,
+}
+
+impl Options {
+    /// The defaults: the reference page served at `/docs`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { reference: true }
+    }
+
+    /// Serves no reference page: `/docs` is not a route, so it answers like
+    /// any path nobody mounted.
+    ///
+    /// For an application whose API is not for the public to browse, or that
+    /// would rather no page of its own load a script from a third party's
+    /// CDN. `/openapi.json` is still served, because the generated client is
+    /// built from it.
+    #[must_use]
+    pub fn without_reference(mut self) -> Self {
+        self.reference = false;
+        self
+    }
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Returns the v1 routes, the application's own endpoints included, as
+/// `options` says.
+///
+/// [`router_with`] with choices beyond the endpoints; see [`Options`].
+pub fn router_with_options(
+    pool: DbPool,
+    application: Router,
+    document: utoipa::openapi::OpenApi,
+    options: Options,
+) -> Router {
+    let mut router = Router::new()
         .route("/team", get(show_team))
-        .merge(application)
-        .route("/openapi.json", get(async move || Json(document)))
+        .merge(application);
+
+    if options.reference {
+        // Rendered once: the page is the same bytes for every reader, and the
+        // document it embeds is fixed when the application composes it.
         // Scalar is loaded from a CDN and styles itself as it runs, so this is
         // the one response in the framework that carries a policy of its own
         // instead of the application's; see [`crate::server`].
-        .route(
+        let reference = Reference::render(&document);
+        router = router.route(
             "/docs",
             get(async move || {
                 (
-                    [(header::CONTENT_SECURITY_POLICY, API_REFERENCE_CSP)],
-                    Html(reference.clone()),
+                    [(header::CONTENT_SECURITY_POLICY, reference.policy.clone())],
+                    Html(reference.html.clone()),
                 )
             }),
-        )
+        );
+    }
+
+    router
+        .route("/openapi.json", get(async move || Json(document)))
         // ApiCaller resolves its pool from request extensions, and so do the
         // application's handlers when they take one.
         .layer(Extension(pool))
@@ -168,7 +242,57 @@ pub fn typescript_client_from(document: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::openapi;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use diesel_async::AsyncPgConnection;
+    use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+    use diesel_async::pooled_connection::deadpool::Pool;
+    use tower::ServiceExt;
+
+    use super::{Options, openapi, router_with_options};
+    use crate::db::DbPool;
+
+    /// A pool that never reaches a database: the routes asked about here never
+    /// ask it anything.
+    fn unreachable_pool() -> DbPool {
+        let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+            "postgres://nobody:nobody@127.0.0.1:1/unreachable",
+        );
+        Pool::builder(manager)
+            .build()
+            .expect("a pool builds without connecting")
+    }
+
+    /// Asks the version mounted with `options` for `path`.
+    async fn get(options: Options, path: &str) -> axum::response::Response {
+        router_with_options(unreachable_pool(), axum::Router::new(), openapi(), options)
+            .oneshot(Request::get(path).body(Body::empty()).expect("a request"))
+            .await
+            .expect("the router answers")
+    }
+
+    #[tokio::test]
+    async fn the_reference_page_is_served_unless_the_application_turns_it_off() {
+        let served = get(Options::new(), "/docs").await;
+        assert_eq!(served.status(), StatusCode::OK);
+        assert!(
+            served
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|policy| policy.to_str().ok())
+                .is_some_and(|policy| policy.contains("@scalar/api-reference@")),
+            "the page carries the policy naming its pinned script",
+        );
+
+        let off = get(Options::new().without_reference(), "/docs").await;
+        assert_eq!(off.status(), StatusCode::NOT_FOUND, "no page is mounted");
+        let document = get(Options::new().without_reference(), "/openapi.json").await;
+        assert_eq!(
+            document.status(),
+            StatusCode::OK,
+            "the document a client is generated from is still served",
+        );
+    }
 
     #[test]
     fn the_document_describes_the_team_endpoint_and_bearer_auth() {

@@ -178,7 +178,7 @@ pub(crate) use headers::extendable_directive;
 ///
 /// The one response in the framework that overrides the policy; see
 /// [`headers`] for why, and what it widens.
-pub(crate) use headers::API_REFERENCE_CSP;
+pub(crate) use headers::api_reference_policy;
 
 /// The probe routes, for the manifest test that keeps the route table honest.
 ///

@@ -139,7 +139,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
-utoipa-scalar = { version = "0.3", features = ["axum"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 # Pinned exactly: the 0.6 prerelease is the pure-Rust-crypto line (0.5 links
 # native OpenSSL, which the build policy forbids). State serialisation is
