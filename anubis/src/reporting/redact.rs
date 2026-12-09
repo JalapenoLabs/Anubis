@@ -927,6 +927,23 @@ mod tests {
                 "REPORTING_GITHUB_TOKEN: Zk3Q9xW2pL8m",
                 "REPORTING_GITHUB_TOKEN: [redacted]",
             ),
+            (
+                "STRIPE_SECRET_KEY=Zk3Q9xW2pL8m STRIPE_WEBHOOK_SECRET=pL8mN4vB7cR1",
+                "STRIPE_SECRET_KEY=[redacted] STRIPE_WEBHOOK_SECRET=[redacted]",
+            ),
+            (
+                "TURNSTILE_SECRET_KEY=Zk3Q9xW2pL8m DKIM_PRIVATE_KEY=pL8mN4vB7cR1",
+                "TURNSTILE_SECRET_KEY=[redacted] DKIM_PRIVATE_KEY=[redacted]",
+            ),
+            (
+                "SMTP_URL=smtps://smtp.example.com:465 is unreachable",
+                "SMTP_URL=[redacted] is unreachable",
+            ),
+            // A device's user code, which the person types.
+            (
+                "device_verification refused user_code=WXYZ-BCDF",
+                "device_verification refused user_code=[redacted]",
+            ),
         ];
 
         for (text, masked) in cases {
