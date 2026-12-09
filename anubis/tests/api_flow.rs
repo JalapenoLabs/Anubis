@@ -407,9 +407,7 @@ async fn platform_tokens_authenticate_the_v1_api() {
     // It may load the one pinned file the page needs, and nothing else from
     // that CDN; the page holds the file to its integrity hash besides.
     assert!(
-        policy.contains(
-            "script-src 'self' https://cdn.jsdelivr.net/npm/@scalar/api-reference@"
-        ),
+        policy.contains("script-src 'self' https://cdn.jsdelivr.net/npm/@scalar/api-reference@"),
         "got: {policy}",
     );
     assert!(

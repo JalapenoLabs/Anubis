@@ -38,7 +38,7 @@ reporting::register_secret_patterns([
     SecretPattern::prefixed("xkeysib-")?,
     SecretPattern::prefixed("https://hooks.example.com/services/")?,
     SecretPattern::field("x-ledger-key")?,
-]);
+])?;
 anubis::telemetry::init_with_reporting(&config, &reporter)?;
 reporting::install_panic_hook(reporter.clone());
 
@@ -340,9 +340,9 @@ Every text a report holds passes through `reporting::redact` as it is built, and
 | `field(name)` | A value under a name, in a header, a query, JSON, or a staff channel payload's key, case ignored | `name: [redacted]` |
 | `regex(pattern)` | Any other shape, in the `regex` crate's syntax | `[redacted secret]` |
 
-Each constructor answers `InvalidSecretPattern` for a pattern that would mask ordinary text, so a bad one fails at boot: a prefix under four characters or holding whitespace, a field name outside letters, digits, `_`, `-` and `.`, and a pattern that does not compile or matches the empty string. A prefix starting with a letter must also start a word (`ATATT` never matches inside `CATATTACK`), and a key's body may hold a full stop but never end on one, so a sentence ending in a key keeps its full stop.
+Each constructor answers `InvalidSecretPattern` for a pattern that would mask ordinary text or nothing at all, so a bad one fails at boot: a prefix under four characters or holding whitespace, a field name outside letters, digits, `_`, `-` and `.` or not starting and ending with a letter or a digit, and a pattern that does not compile or matches the empty string. `register_secret_patterns` answers one too when the patterns compile alone but not together, past the `regex` crate's size limit, and leaves the process's rules as they were. A prefix starting with a letter must also start a word (`ATATT` never matches inside `CATATTACK`), and a key's body may hold a full stop but never end on one, so a sentence ending in a key keeps its full stop.
 
-**The registry is the process's.** The text it protects is masked by code that holds no handle to pass it through (a panic hook, a tracing layer, the request span, a staff channel delivery), so one registration at boot reaches every one of them. It only grows: registering again adds patterns, and nothing is ever taken away. `Redaction` is the same rules as a value (`Redaction::framework().with([...])`), for an application to test its patterns without registering them in the process.
+**The registry is the process's.** The text it protects is masked by code that holds no handle to pass it through (a panic hook, a tracing layer, the request span, a staff channel delivery), so one registration at boot reaches every one of them. It only grows: registering again adds patterns, and nothing is ever taken away. `Redaction` is the same rules as a value (`Redaction::framework().with([...])?`), for an application to test its patterns without registering them in the process.
 
 ### What the framework masks
 
@@ -369,7 +369,7 @@ A secret quoted inside a URL or a JSON string is often escaped: `%2D` for a hyph
 
 ### Fingerprints do not move
 
-A report's signature is redacted before it is hashed, so a rule that masked something ordinary would move every fault it appears in, and each would be filed again. So text holding no secret is never changed by redaction, escapes included, and a test pins the fingerprints of reports recorded before the registry existed: signatures holding escapes that decode to nothing secret, a percent sign, backslashes, OAuth error words such as `expired_token:`, names ending in a secret's name, and secrets the old rules already masked. The one fault that moves is one whose signature quoted a secret only a new pattern recognizes: it is filed once more, now masked, which is the point. An application registering a pattern later moves the faults that quoted that secret, the same way.
+A report's signature is redacted before it is hashed, so a rule that masked something ordinary would move every fault it appears in, and each would be filed again. So text holding no secret is never changed by redaction, escapes included, and a test pins the fingerprints of signatures that could be mistaken for one: escapes that decode to nothing secret, a percent sign, backslashes, OAuth error words such as `expired_token:`, names ending in a secret's name, and secrets masked by the shapes above. A fault whose signature quotes a secret a pattern newly recognizes moves, and is filed once more, masked, which is the point; an application registering a pattern moves the faults that quoted that secret the same way.
 
 ### A request's query
 

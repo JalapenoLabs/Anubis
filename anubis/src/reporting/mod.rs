@@ -855,12 +855,13 @@ mod tests {
     fn a_report_already_recorded_keeps_its_fingerprint_through_redaction() {
         // A report's signature is redacted before it is hashed, so a redaction
         // rule that masks something ordinary moves every fault it appears in,
-        // and each moved fault is filed again. These were taken before the
-        // redaction registry existed, from signatures holding what a new rule
-        // could mistake for a secret (escapes that decode to nothing secret, a
+        // and each moved fault is filed again. The values are written out
+        // rather than computed, from signatures holding what a rule could
+        // mistake for a secret (escapes that decode to nothing secret, a
         // percent sign, backslashes, OAuth error words, names ending in a
-        // secret's name) and from secrets the old rules already masked, whose
-        // masked form must not change either.
+        // secret's name) and from secrets already masked, whose masked form
+        // must not change either. A failure means the change has to stop
+        // moving them.
         let pinned = [
             (
                 Source::Server,

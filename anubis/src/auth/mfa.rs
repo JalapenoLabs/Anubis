@@ -274,6 +274,8 @@ enum ChallengeOutcome {
     Expired,
     /// The code matched neither the TOTP nor an unused recovery code.
     Refused,
+    /// The code was the TOTP's, at a step already accepted.
+    Replayed,
     /// The code matched and a session was created.
     SignedIn(Box<(crate::auth::User, axum_extra::extract::CookieJar)>),
 }
@@ -338,7 +340,7 @@ async fn verify_challenge(
                 return Ok(ChallengeOutcome::Expired);
             }
 
-            if !code_matches(
+            let refused = match code_check(
                 transaction,
                 &state.secret_key,
                 challenge.user_id,
@@ -346,8 +348,13 @@ async fn verify_challenge(
             )
             .await?
             {
+                CodeCheck::Accepted => None,
+                CodeCheck::Replayed => Some(ChallengeOutcome::Replayed),
+                CodeCheck::Refused => Some(ChallengeOutcome::Refused),
+            };
+            if let Some(refused) = refused {
                 user_token::settle_failure(transaction, &challenge).await?;
-                return Ok(ChallengeOutcome::Refused);
+                return Ok(refused);
             }
 
             user_token::delete_by_id(transaction, challenge.id).await?;
@@ -372,6 +379,14 @@ async fn verify_challenge(
                 "That code didn't match. Try again or use a recovery code.",
             ));
         }
+        // Said apart from a wrong code because the usual cause is honest: a
+        // person signing in again with the code still on their screen. It
+        // tells a guesser nothing, since only the code already used reads so.
+        ChallengeOutcome::Replayed => {
+            return Err(ApiError::unauthorized(
+                "That code was already used. Enter the next code your authenticator app shows.",
+            ));
+        }
     };
 
     let response_body = UserBody {
@@ -382,14 +397,23 @@ async fn verify_challenge(
     Ok((jar, (StatusCode::OK, Json(response_body))).into_response())
 }
 
-/// True when the code is a TOTP not used before or an unused recovery code,
-/// spending whichever it was.
-async fn code_matches(
+/// What a second factor's code turned out to be.
+enum CodeCheck {
+    /// A TOTP not used before or an unused recovery code, now spent.
+    Accepted,
+    /// The TOTP's code at a step already accepted.
+    Replayed,
+    /// Neither.
+    Refused,
+}
+
+/// Checks a TOTP or recovery code, spending it when it is accepted.
+async fn code_check(
     connection: &mut AsyncPgConnection,
     key: &SecretKey,
     user_id: Uuid,
     submitted: &str,
-) -> Result<bool, diesel::result::Error> {
+) -> Result<CodeCheck, diesel::result::Error> {
     if let Some(secret) = confirmed_secret(connection, key, user_id).await?
         && let Some(step) = totp::matching_step(&secret, submitted, unix_now())
     {
@@ -416,8 +440,9 @@ async fn code_matches(
                 user.id = %user_id,
                 "a TOTP code for {{user.id}} at or before its last accepted step was refused",
             );
+            return Ok(CodeCheck::Replayed);
         }
-        return Ok(accepted > 0);
+        return Ok(CodeCheck::Accepted);
     }
 
     // Recovery codes: normalize the human-friendly form before hashing.
@@ -427,7 +452,7 @@ async fn code_matches(
         .collect::<String>()
         .to_ascii_uppercase();
     if normalized.is_empty() {
-        return Ok(false);
+        return Ok(CodeCheck::Refused);
     }
     let code_hash = token::hash(&normalized);
 
@@ -441,7 +466,10 @@ async fn code_matches(
     .execute(connection)
     .await?;
 
-    Ok(marked > 0)
+    if marked == 0 {
+        return Ok(CodeCheck::Refused);
+    }
+    Ok(CodeCheck::Accepted)
 }
 
 /// The user's confirmed TOTP secret, if two-factor auth is active.

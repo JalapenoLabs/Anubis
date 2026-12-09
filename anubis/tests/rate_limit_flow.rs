@@ -267,7 +267,7 @@ async fn a_signed_in_accounts_password_checks_run_out_per_account_from_any_addre
     // Whoever holds the session guesses the password behind it on every route
     // that asks for it, from a new address each time. The budget is the
     // account's, so rotating addresses buys nothing.
-    let routes = [
+    let password_checks = [
         (
             "POST",
             "/change-password",
@@ -287,7 +287,8 @@ async fn a_signed_in_accounts_password_checks_run_out_per_account_from_any_addre
     // it. The budget refills one check every six minutes, which no run of this
     // test lasts, so it admits exactly the quota.
     for attempt in 0..quota * 2 {
-        let (method, path, body) = &routes[usize::try_from(attempt).expect("small") % routes.len()];
+        let (method, path, body) =
+            &password_checks[usize::try_from(attempt).expect("small") % password_checks.len()];
         let client = format!("198.51.100.{}:41000", attempt + 1);
         let (status, headers, answer) =
             send_as(&router, method, path, body, &client, Some(&session)).await;

@@ -23,8 +23,8 @@
 //! ## The reference page
 //!
 //! `/api/v1/docs` renders the document through Scalar, loaded from a CDN at
-//! one pinned release held to its subresource integrity hash (see
-//! [`reference`]). An application that would rather not publish it mounts the
+//! one pinned release held to its subresource integrity hash, under a policy
+//! naming that one file. An application that would rather not publish it mounts the
 //! version with [`router_with_options`] and [`Options::without_reference`];
 //! the document itself stays at `/openapi.json`, since a client is generated
 //! from it.
@@ -98,7 +98,7 @@ pub fn router_with(
 ///     anubis::api::v1::Options::new().without_reference(),
 /// )
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     reference: bool,
 }

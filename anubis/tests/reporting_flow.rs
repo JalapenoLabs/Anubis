@@ -772,7 +772,8 @@ async fn an_applications_own_secret_is_masked_wherever_a_report_quotes_it() {
     register_secret_patterns([
         SecretPattern::prefixed("lgr_live_").expect("a valid prefix"),
         SecretPattern::field("x-ledger-key").expect("a valid name"),
-    ]);
+    ])
+    .expect("the patterns compile together");
     let (reporter, inbox) = Reporter::new(Source::Server);
     let _subscriber = tracing::subscriber::set_default(
         tracing_subscriber::registry().with(ErrorLayer::new(reporter.clone())),

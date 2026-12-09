@@ -294,9 +294,9 @@ fn guess(harness: &Harness, path: &'static str, body: Value) -> JoinHandle<(Stat
 /// Guesses at one sign-in code sent together are checked one at a time, and
 /// never past the code's limit: with one attempt left, eight right guesses
 /// arriving at once are checked once, so one signs in and the other seven find
-/// the code spent. Before the attempt was claimed in the statement that reads
-/// it, every guess read the count before any had raised it, all eight were
-/// checked, and all eight signed in with one single-use code.
+/// the code spent. A count read before it is raised lets every guess past it,
+/// and then all eight are checked and all eight sign in with one single-use
+/// code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn guesses_at_a_sign_in_code_sent_together_are_checked_no_more_than_its_limit() {
     let Some(database) = TestDatabase::create("concurrency_flow").await else {

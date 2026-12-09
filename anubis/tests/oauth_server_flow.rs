@@ -486,13 +486,14 @@ async fn requests_this_server_will_not_serve_are_refused_where_they_should_be() 
     assert_eq!(param(&denied, "code"), None);
 }
 
-/// Anybody may register a client with any https redirect URI, so a dynamic
-/// client's failures before consent stay on this server: sending the browser
-/// to its redirect URI would make the server an open redirect for whoever
-/// registered it. Once a person has seen who is asking and decided, the
-/// answer goes to the client like any other's.
+/// Anybody may register a client, or host a metadata document, naming any
+/// https redirect URI, so a failure before consent stays on this server unless
+/// it would reach a program on the person's own device: sending the browser to
+/// a registered address would make the server an open redirect for whoever
+/// named it. Once a person has seen who is asking and decided, the answer goes
+/// to the client like any other's.
 #[tokio::test]
-async fn a_dynamic_clients_failures_stay_here_until_a_person_decides() {
+async fn failures_before_consent_reach_only_a_program_on_the_persons_device() {
     let Some(database) = TestDatabase::create("oauth_server_dynamic_errors").await else {
         return;
     };
@@ -549,6 +550,45 @@ async fn a_dynamic_clients_failures_stay_here_until_a_person_decides() {
             "nothing of the client's request is echoed"
         );
     }
+
+    // A metadata document naming a web address is no different: anybody can
+    // host one.
+    let document = MetadataDocument::serve_with(
+        "A familiar document",
+        &["authorization_code", "refresh_token"],
+        &[landing],
+    );
+    let mut params = authorize_params(&document.client_id, "notes:read");
+    params[2].1 = landing.to_owned();
+    params[0].1 = "token".to_owned();
+    let landed = authorize(router, &params).await;
+    assert_eq!(landed.path(), "/consent", "{landed}");
+    assert_eq!(
+        param(&landed, "error").as_deref(),
+        Some("unsupported_response_type")
+    );
+
+    // A dynamic client's loopback redirect vouches for nothing either.
+    let (status, _headers, registered) = send(
+        router,
+        "POST",
+        "/oauth/register",
+        Some(&json!({
+            "client_name": "A local program",
+            "redirect_uris": [REDIRECT],
+            "token_endpoint_auth_method": "none",
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {registered}");
+    let mut params = authorize_params(
+        registered["client_id"].as_str().expect("a client id"),
+        "notes:read",
+    );
+    params[0].1 = "token".to_owned();
+    let landed = authorize(router, &params).await;
+    assert_eq!(landed.path(), "/consent", "{landed}");
 
     let mut params = authorize_params(&client_id, "");
     params[2].1 = landing.to_owned();

@@ -244,6 +244,12 @@ async fn totp_gates_login_and_recovery_codes_work() {
         StatusCode::UNAUTHORIZED,
         "a code is accepted once: {body}"
     );
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("already used")),
+        "a used code is told apart from a wrong one, so a person waits for the next: {body}",
+    );
 
     let signing_in_code = next_code(&secret);
     let right = json!({ "mfa_token": challenge, "code": signing_in_code });

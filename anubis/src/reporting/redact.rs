@@ -25,7 +25,7 @@
 //! register_secret_patterns([
 //!     SecretPattern::prefixed("xkeysib-")?,
 //!     SecretPattern::field("x-mailer-key")?,
-//! ]);
+//! ])?;
 //!
 //! assert_eq!(
 //!     redact("the mailer refused xkeysib-0123456789abcdef"),
@@ -87,8 +87,8 @@
 //! inside escapes included, and the rules run again over what it says. Where
 //! decoding reveals something to mask, the run is replaced by its decoded,
 //! masked form. Where it reveals nothing, the run stays exactly as written, so
-//! text that holds no secret reads, and is fingerprinted, exactly as it did
-//! before decoding existed.
+//! text that holds no secret is never changed by redaction, and a fault quoting
+//! it keeps its fingerprint.
 //!
 //! # What it cannot do
 //!
@@ -223,7 +223,8 @@ static ESCAPED_RUN: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// The framework's rules alone, compiled once per process.
-static FRAMEWORK: LazyLock<Redaction> = LazyLock::new(|| Redaction::build(&[], &[]));
+static FRAMEWORK: LazyLock<Redaction> =
+    LazyLock::new(|| Redaction::build(&[], &[]).expect("the framework's redaction rules compile"));
 
 /// The process's rules: the framework's and whatever the application added.
 ///
@@ -259,10 +260,18 @@ pub fn redact(text: &str) -> String {
 /// A pattern that masks ordinary words moves the fingerprint of every fault
 /// that quotes them, so each is filed once more; [`SecretPattern`]'s
 /// constructors refuse the shapes that would.
-pub fn register_secret_patterns(patterns: impl IntoIterator<Item = SecretPattern>) {
+///
+/// # Errors
+/// Returns [`InvalidSecretPattern::Combined`] when the patterns registered so
+/// far and `patterns` do not compile together, which a few very broad
+/// patterns can do, and leaves the process's rules as they were.
+pub fn register_secret_patterns(
+    patterns: impl IntoIterator<Item = SecretPattern>,
+) -> Result<(), InvalidSecretPattern> {
     let mut active = ACTIVE.write().unwrap_or_else(PoisonError::into_inner);
-    let extended = active.as_ref().clone().with(patterns);
+    let extended = active.as_ref().clone().with(patterns)?;
     *active = Arc::new(extended);
+    Ok(())
 }
 
 /// Whether `name` is one a field holding a secret goes by, such as `password`
@@ -350,10 +359,14 @@ impl SecretPattern {
     ///
     /// # Errors
     /// Returns [`InvalidSecretPattern::FieldName`] for a name that is empty,
-    /// longer than a hundred characters, or holds anything but letters, digits,
-    /// `_`, `-`, and `.`.
+    /// longer than a hundred characters, holds anything but letters, digits,
+    /// `_`, `-`, and `.`, or starts or ends with anything but a letter or a
+    /// digit, where no word boundary would fall and the name would mask
+    /// nothing.
     pub fn field(name: &str) -> Result<Self, InvalidSecretPattern> {
-        let well_formed = !name.is_empty()
+        let bounded = name.starts_with(|first: char| first.is_ascii_alphanumeric())
+            && name.ends_with(|last: char| last.is_ascii_alphanumeric());
+        let well_formed = bounded
             && name.chars().count() <= FIELD_NAME_MAX_CHARS
             && name
                 .chars()
@@ -396,13 +409,16 @@ impl SecretPattern {
 pub enum InvalidSecretPattern {
     /// A prefix of fewer than four characters, or one holding whitespace.
     PrefixTooShort,
-    /// A field name that is empty, too long, or holds a character a name
-    /// does not.
+    /// A field name that is empty, too long, holds a character a name does
+    /// not, or neither starts nor ends with a letter or a digit.
     FieldName,
     /// A pattern that does not compile, with the `regex` crate's reason.
     Regex(String),
     /// A pattern that matches the empty string.
     MatchesEmpty,
+    /// Patterns that each compile but not all together, with the `regex`
+    /// crate's reason: usually a size limit a few very broad patterns reach.
+    Combined(String),
 }
 
 impl Display for InvalidSecretPattern {
@@ -415,12 +431,15 @@ impl Display for InvalidSecretPattern {
             Self::FieldName => write!(
                 f,
                 "a secret's field name is 1 to {FIELD_NAME_MAX_CHARS} letters, digits, `_`, `-`, \
-                 or `.`"
+                 or `.`, starting and ending with a letter or a digit"
             ),
             Self::Regex(reason) => write!(f, "a secret's pattern does not compile: {reason}"),
             Self::MatchesEmpty => f.write_str(
                 "a secret's pattern matches the empty string, so it would mask everything",
             ),
+            Self::Combined(reason) => {
+                write!(f, "the secret patterns do not compile together: {reason}")
+            }
         }
     }
 }
@@ -442,11 +461,11 @@ struct Rule {
 /// ```
 /// use anubis::reporting::{Redaction, SecretPattern};
 ///
-/// let redaction = Redaction::framework().with([SecretPattern::prefixed("ATATT")?]);
+/// let redaction = Redaction::framework().with([SecretPattern::prefixed("ATATT")?])?;
 ///
 /// assert_eq!(
-///     redaction.redact("Jira refused ATATT3xFfGF0abcdefghij"),
-///     "Jira refused [redacted secret]",
+///     redaction.redact("the tracker refused ATATT3xFfGF0abcdefghij"),
+///     "the tracker refused [redacted secret]",
 /// );
 /// # Ok::<(), anubis::reporting::InvalidSecretPattern>(())
 /// ```
@@ -473,8 +492,14 @@ impl Redaction {
     }
 
     /// These rules and `patterns` besides.
-    #[must_use]
-    pub fn with(self, patterns: impl IntoIterator<Item = SecretPattern>) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`InvalidSecretPattern::Combined`] when the rules and
+    /// `patterns` do not compile together.
+    pub fn with(
+        self,
+        patterns: impl IntoIterator<Item = SecretPattern>,
+    ) -> Result<Self, InvalidSecretPattern> {
         let mut shapes = self.shapes;
         let mut fields = self.fields;
         for pattern in patterns {
@@ -490,10 +515,9 @@ impl Redaction {
     /// Compiles the framework's rules with an application's `shapes` and
     /// `fields` in their places.
     ///
-    /// # Panics
-    /// Panics when a rule fails to compile. The framework's are literals a test
-    /// compiles, and an application's were compiled when it was made.
-    fn build(shapes: &[String], fields: &[String]) -> Self {
+    /// Each application pattern compiled on its own when it was made, so what
+    /// can fail here is their compiling together, past a size limit.
+    fn build(shapes: &[String], fields: &[String]) -> Result<Self, InvalidSecretPattern> {
         let names = std::iter::once(SECRET_NAMES.to_owned())
             .chain(std::iter::once(regex::escape(SESSION_COOKIE)))
             .chain(fields.iter().cloned())
@@ -518,25 +542,26 @@ impl Redaction {
             )
             .collect();
 
+        let combined = |error: regex::Error| InvalidSecretPattern::Combined(error.to_string());
         let rules = ordered
             .iter()
-            .map(|&(ref pattern, replacement)| Rule {
-                pattern: Regex::new(pattern).expect("every redaction rule is a valid pattern"),
-                replacement,
+            .map(|&(ref pattern, replacement)| {
+                Ok(Rule {
+                    pattern: Regex::new(pattern).map_err(combined)?,
+                    replacement,
+                })
             })
-            .collect();
-        let any = RegexSet::new(ordered.iter().map(|(pattern, _)| pattern))
-            .expect("every redaction rule is a valid pattern");
-        let secret_name = Regex::new(&format!("(?i)^(?:{names})$"))
-            .expect("the secret names are a valid pattern");
+            .collect::<Result<_, InvalidSecretPattern>>()?;
+        let any = RegexSet::new(ordered.iter().map(|(pattern, _)| pattern)).map_err(combined)?;
+        let secret_name = Regex::new(&format!("(?i)^(?:{names})$")).map_err(combined)?;
 
-        Self {
+        Ok(Self {
             rules,
             any,
             secret_name,
             shapes: shapes.to_vec(),
             fields: fields.to_vec(),
-        }
+        })
     }
 
     /// Masks every secret-shaped span of `text`, decoded or as written; see
@@ -608,13 +633,13 @@ impl Redaction {
     ///
     /// A secret's name, whole or as any part of a name split on `_`, `-` and
     /// `.`, because the text rule's word boundary never falls after an
-    /// underscore and so lets `reset_token=` pass. And a code (an OAuth
-    /// callback's `code`, a device's `user_code`), which the text rules leave
-    /// alone for a different reason: a fault's message naming a code is a
-    /// fingerprint, and masking it there would move every one. A query is never
-    /// hashed, so it can afford to be stricter, at the cost of a `country_code`
-    /// read as `[redacted]`. An OAuth `state` is kept: it is a nonce, spent by
-    /// the time anything fails.
+    /// underscore and so lets `reset_token=` pass. And any `code`, such as an
+    /// OAuth callback's, which the text rules leave alone unless it is one of
+    /// the framework's named codes (`device_code`, `user_code`): a fault's
+    /// message naming a bare code is a fingerprint, and masking it there would
+    /// move every one. A query is never hashed, so it can afford to be
+    /// stricter, at the cost of a `country_code` read as `[redacted]`. An OAuth
+    /// `state` is kept: it is a nonce, spent by the time anything fails.
     fn is_credential_parameter(&self, name: &str) -> bool {
         self.is_secret_name(name)
             || name
@@ -716,13 +741,16 @@ mod tests {
     /// The framework's rules and one application's, as a value, so these
     /// tests never register anything in the process the other tests share.
     fn with_application_patterns() -> Redaction {
-        Redaction::framework().with([
-            SecretPattern::prefixed("xkeysib-").expect("a valid prefix"),
-            SecretPattern::prefixed("ATATT").expect("a valid prefix"),
-            SecretPattern::prefixed("https://hooks.example.com/services/").expect("a valid prefix"),
-            SecretPattern::field("x-mailer-key").expect("a valid name"),
-            SecretPattern::regex(r"\bllm-[0-9a-f]{32}\b").expect("a valid pattern"),
-        ])
+        Redaction::framework()
+            .with([
+                SecretPattern::prefixed("xkeysib-").expect("a valid prefix"),
+                SecretPattern::prefixed("ATATT").expect("a valid prefix"),
+                SecretPattern::prefixed("https://hooks.example.com/services/")
+                    .expect("a valid prefix"),
+                SecretPattern::field("x-mailer-key").expect("a valid name"),
+                SecretPattern::regex(r"\bllm-[0-9a-f]{32}\b").expect("a valid pattern"),
+            ])
+            .expect("the patterns compile together")
     }
 
     #[test]
@@ -918,8 +946,9 @@ mod tests {
             "a full stop after a key stays the sentence's",
         );
         assert_eq!(
-            redaction.redact("Jira refused ATATT3xFfGF0Zk3Q9xW2pL8mN4vB7cR1tY6uI0oP=ABCD1234"),
-            "Jira refused [redacted secret]",
+            redaction
+                .redact("the tracker refused ATATT3xFfGF0Zk3Q9xW2pL8mN4vB7cR1tY6uI0oP=ABCD1234"),
+            "the tracker refused [redacted secret]",
         );
         assert_eq!(
             redaction.redact("POST https://hooks.example.com/services/T0/B0/Zk3Q9 answered 404"),
@@ -957,7 +986,7 @@ mod tests {
         for text in [
             "mail keys start with xkeysib- and are 80 characters",
             "CATATTACK is not a token",
-            "the ATATT prefix is Atlassian's",
+            "the ATATT prefix is a vendor's",
         ] {
             assert_eq!(redaction.redact(text), text);
         }
@@ -981,6 +1010,13 @@ mod tests {
             SecretPattern::field("x-key|.*").map(|_pattern| ()),
             Err(InvalidSecretPattern::FieldName),
         );
+        for unbounded in ["mailer-key-", ".mailer-key", "_key"] {
+            assert_eq!(
+                SecretPattern::field(unbounded).map(|_pattern| ()),
+                Err(InvalidSecretPattern::FieldName),
+                "{unbounded} would mask nothing in text",
+            );
+        }
         assert_eq!(
             SecretPattern::regex("a*").map(|_pattern| ()),
             Err(InvalidSecretPattern::MatchesEmpty),

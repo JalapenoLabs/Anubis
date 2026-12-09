@@ -32,7 +32,7 @@ use crate::auth::model::{User, UserResponse};
 use crate::auth::routes::{AuthState, validate_email, validate_password};
 use crate::auth::session::{ListedSession, Revocation, Sessions};
 use crate::auth::user_token::TokenPurpose;
-use crate::auth::{CurrentUser, SignedIn, password, session, user_token};
+use crate::auth::{CurrentUser, SignedIn, session, user_token};
 use crate::http::ApiError;
 use crate::mail::{Email, EmailKind};
 use crate::schema::users;
@@ -500,8 +500,8 @@ async fn delete_account(
     Ok((jar.remove(removal), StatusCode::NO_CONTENT))
 }
 
-/// Verifies the user's password, rejecting with a uniform 401 on mismatch.
-/// Checks a signed-in account's current password, refusing a wrong one.
+/// Checks a signed-in account's current password, refusing a wrong one with a
+/// uniform `401`.
 ///
 /// Every route that asks for it (changing the password or the email address,
 /// turning off two-factor authentication, deleting the account) checks it
