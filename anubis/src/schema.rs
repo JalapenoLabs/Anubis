@@ -221,6 +221,7 @@ diesel::table! {
         totp_secret -> Text,
         confirmed_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
+        last_used_step -> Nullable<Int8>,
     }
 }
 

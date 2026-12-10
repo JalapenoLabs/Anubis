@@ -128,11 +128,12 @@ The lock covers two situations that are really one:
 
 ## Writing a concurrency test
 
-Three things make one worth having:
+Four things make one worth having:
 
 1. **Real parallelism.** `#[tokio::test(flavor = "multi_thread")]` and `tokio::spawn`, not a sequence with an `await` between the steps.
 2. **A property, not a sequence.** Assert the invariant that has to survive ("the team keeps an admin", "no job is lost"), not the order the racers happened to finish in.
 3. **A race that actually runs.** A scheduler usually runs one request to completion before starting the next, which means the race the test is named after never happens. Where the outcome depends on both racers being in flight, hold the lock they contend for from the test itself, let both queue behind it, and release: `simultaneous_demotions_keep_a_team_administrable` does exactly that.
+4. **No reliance on who goes first, or on the machine's size.** Know that the racers have queued by reading `pg_stat_activity` for connections waiting on a lock, as the attempt-limit races do, rather than by sleeping. Take the test's blocker and its watcher from connections of their own, outside the harness's pool, and make room in that pool for every racer (`Pool::resize`): the pool is sized to the machine, four connections a core, so on a two-core CI runner a racer waiting for a connection never reaches the lock, which `pg_stat_activity` cannot show. And assert something that holds in whichever order they are let through: Postgres does not hand a row's lock to its waiters in the order they arrived once one of them has updated the row, because each re-queues on the row's newest version. `guesses_at_a_sign_in_code_sent_together_are_checked_no_more_than_its_limit` races eight right guesses at a code's last attempt for that reason, rather than one right guess queued behind wrong ones.
 
 ## The passkey ceremony
 

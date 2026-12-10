@@ -32,7 +32,7 @@ use crate::auth::model::{User, UserResponse};
 use crate::auth::routes::{AuthState, validate_email, validate_password};
 use crate::auth::session::{ListedSession, Revocation, Sessions};
 use crate::auth::user_token::TokenPurpose;
-use crate::auth::{CurrentUser, SignedIn, password, session, user_token};
+use crate::auth::{CurrentUser, SignedIn, session, user_token};
 use crate::http::ApiError;
 use crate::mail::{Email, EmailKind};
 use crate::schema::users;
@@ -175,7 +175,7 @@ async fn change_password(
 ) -> Result<impl IntoResponse, ApiError> {
     validate_password(&body.new_password)?;
     let reused = body.new_password == body.current_password;
-    verify_password_or_reject(&state.hasher, &user, body.current_password).await?;
+    verify_password_or_reject(&state, &user, body.current_password).await?;
     if reused {
         return Err(ApiError::validation(
             "Choose a password different from your current one.",
@@ -290,7 +290,7 @@ async fn request_email_change(
     Json(body): Json<EmailChangeRequestBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let new_email = validate_email(&body.new_email)?;
-    verify_password_or_reject(&state.hasher, &user, body.password).await?;
+    verify_password_or_reject(&state, &user, body.password).await?;
 
     let mut connection = state.pool.get().await.map_err(log_internal)?;
 
@@ -462,7 +462,7 @@ async fn delete_account(
     Json(body): Json<DeleteAccountBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     crate::auth::refuse_temporary_password(&user)?;
-    verify_password_or_reject(&state.hasher, &user, body.password).await?;
+    verify_password_or_reject(&state, &user, body.password).await?;
 
     let mut connection = state.pool.get().await.map_err(log_internal)?;
     let revocation = connection
@@ -500,13 +500,26 @@ async fn delete_account(
     Ok((jar.remove(removal), StatusCode::NO_CONTENT))
 }
 
-/// Verifies the user's password, rejecting with a uniform 401 on mismatch.
-async fn verify_password_or_reject(
-    hasher: &password::Hasher,
+/// Checks a signed-in account's current password, refusing a wrong one with a
+/// uniform `401`.
+///
+/// Every route that asks for it (changing the password or the email address,
+/// turning off two-factor authentication, deleting the account) checks it
+/// here, so each check is charged to the account's
+/// [`crate::rate_limit::Budget::PasswordCheckPerAccount`] before argon2 runs:
+/// a stolen session is not a way to guess the password behind it at network
+/// speed.
+pub(crate) async fn verify_password_or_reject(
+    state: &AuthState,
     user: &User,
     candidate: String,
 ) -> Result<(), ApiError> {
-    let matched = hasher.verify(candidate, user.password_hash.clone()).await?;
+    state.rate_limit.check_password_attempt(user.id)?;
+
+    let matched = state
+        .hasher
+        .verify(candidate, user.password_hash.clone())
+        .await?;
     if matched {
         Ok(())
     } else {

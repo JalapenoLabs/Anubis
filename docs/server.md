@@ -51,7 +51,7 @@ One `INFO` event per completed request, `WARN` for a `5xx`, carrying the status 
 | `http.request.method` | The method |
 | `http.route` | The route the router matched, such as `/things/{thing_id}`; absent when no route matched |
 | `url.path` | The path as asked for |
-| `url.query` | The query, decoded and then masked: a credential's value by its parameter's name, and every shape an [error report](reporting.md#redaction) masks, so `email=a%40b.com&reset_token=abc` reads `email=[redacted email]&reset_token=[redacted]` |
+| `url.query` | The query, decoded and then masked: a credential's value by its parameter's name, an application's registered field among them, and every shape an [error report](reporting.md#redaction) masks, so `email=a%40b.com&reset_token=abc` reads `email=[redacted email]&reset_token=[redacted]`. Only its first 2 KiB is read, cut after the last whole pair and ending `[cut]`: every request's span records it, before anybody is authenticated, so what masking it costs is bounded whatever arrives |
 | `request.id` | The request id |
 | `enduser.id` | The account's id, recorded once a session or a connected client's token resolves it; never its address. A route that resolves an account another way records it under `server::ENDUSER_ID_FIELD` |
 | `reporting.source` | The source a request's faults are filed under, recorded by [`reporting::report_as`](reporting.md#sources) |
@@ -192,7 +192,9 @@ What is deliberately impossible from an environment variable: widening `default-
 
 ### The one response that carries its own
 
-A handler that sets a `Content-Security-Policy` keeps it: the layer fills the header in, it does not overwrite. Exactly one response in the framework does that, the API reference at `/api/v1/docs`, which renders through Scalar from a CDN and would otherwise be a blank page. Its policy widens `script-src` to that CDN and leaves everything that protects the deployment in place: no framing, no plugins, no form posting elsewhere, and no `'unsafe-eval'`.
+A handler that sets a `Content-Security-Policy` keeps it: the layer fills the header in, it does not overwrite. Exactly one response in the framework does that, the API reference at `/api/v1/docs`, which renders through Scalar from a CDN and would otherwise be a blank page. The page loads one exact release of `@scalar/api-reference` from jsDelivr with a subresource integrity hash, so the browser refuses any byte that differs from the file that was reviewed, and its policy's `script-src` names that one file by its full path rather than the whole CDN. Everything that protects the deployment stays in place: no framing, no plugins, no form posting elsewhere, and no `'unsafe-eval'`. An application that would rather not publish the page mounts its version with `api::v1::router_with_options` and `Options::without_reference()`; see [api.md](api.md#application-models).
+
+Moving the pin is a framework change: set `SCALAR_VERSION` and `SCALAR_INTEGRITY` in `anubis/src/api/v1/reference.rs` together, the hash being `sha384-` and the base64 of the SHA-384 of `https://cdn.jsdelivr.net/npm/@scalar/api-reference@<version>/dist/browser/standalone.js` (`curl -s <url> | openssl dgst -sha384 -binary | openssl base64 -A`). Check that the file is byte for byte the one in that version's npm tarball, then load the page in a browser: a hash that does not match is a blank page, which no test sees.
 
 ### In development
 

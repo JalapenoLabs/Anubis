@@ -404,9 +404,15 @@ async fn platform_tokens_authenticate_the_v1_api() {
         .get("content-security-policy")
         .and_then(|value| value.to_str().ok())
         .expect("the reference carries a policy");
+    // It may load the one pinned file the page needs, and nothing else from
+    // that CDN; the page holds the file to its integrity hash besides.
     assert!(
-        policy.contains("script-src 'self' https://cdn.jsdelivr.net"),
+        policy.contains("script-src 'self' https://cdn.jsdelivr.net/npm/@scalar/api-reference@"),
         "got: {policy}",
+    );
+    assert!(
+        policy.contains("/dist/browser/standalone.js;"),
+        "got: {policy}"
     );
     // Everything that protects the deployment around it still holds.
     assert!(policy.contains("frame-ancestors 'none'"), "got: {policy}");

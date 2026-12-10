@@ -693,10 +693,12 @@ async fn confirm_password_reset(
     // Looked at, not spent: a link that was never good costs no argon2 run,
     // and a good one is spent below, inside the transaction that uses it, so
     // a failure there leaves it usable for another try.
-    user_token::peek(&mut connection, &body.token, TokenPurpose::PasswordReset)
+    if !user_token::is_live(&mut connection, &body.token, TokenPurpose::PasswordReset)
         .await
         .map_err(log_internal)?
-        .ok_or_else(expired_link)?;
+    {
+        return Err(expired_link());
+    }
 
     let password_hash = state.hasher.hash(body.password).await?;
 

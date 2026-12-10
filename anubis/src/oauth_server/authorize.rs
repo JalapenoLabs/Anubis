@@ -28,6 +28,22 @@
 //! goes back to the client as `error=<code>` on its redirect URI, with its
 //! `state` and this server's `iss` (RFC 9207), so the client can tell which
 //! request failed and which server said so.
+//!
+//! **Before consent, only to a program on the person's own device.** Anybody
+//! may register a client, with any https redirect URI, and anybody may host a
+//! metadata document naming one, so matching a registration proves nothing
+//! about where a browser would go: redirecting a failure there before a person
+//! has seen the consent screen would make this server an open redirect for
+//! whoever names an address of their choosing. So a failure before consent
+//! goes back to the client only when the client is a metadata document's and
+//! the redirect URI it presented is loopback, which is how a native program
+//! such as a command-line agent receives its answer, and where a redirect
+//! reaches nobody but the person's own machine. Every other failure before
+//! consent lands on the consent screen too, as RFC 6749 allows where the
+//! redirect URI cannot be trusted (and RFC 9700 section 4.11.2 asks). A
+//! dynamically registered client hears none of them, loopback or not, because
+//! it vouches for nothing but itself. Once a person has decided, the answer
+//! goes to the client whichever it is: they saw who they were sending it to.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -44,7 +60,7 @@ use crate::auth::{CurrentUser, token};
 use crate::http::ApiError;
 use crate::oauth_server::client::{self, ClientFailure, ClientKind, ClientRow, GrantType};
 use crate::oauth_server::device::{self, Decision};
-use crate::oauth_server::{Server, grant, pkce, redirect};
+use crate::oauth_server::{Protected, Server, grant, pkce, redirect};
 use crate::schema::{oauth_authorization_codes, oauth_authorization_requests, oauth_clients};
 
 /// Where the SPA renders the consent screen.
@@ -130,47 +146,29 @@ pub(crate) async fn authorize(
         return consent_error("invalid_redirect_uri");
     }
 
-    // After it is trusted: failures go back to the client.
+    // After it is trusted: a failure goes back to the client only where a
+    // redirect reaches the person's own device (see the module docs).
     let back = Callback {
         redirect_uri,
         state: query.state.as_deref(),
         issuer: server.issuer(),
     };
-    if !client.allows(GrantType::AuthorizationCode) {
-        return back.error("unauthorized_client");
-    }
-    if query.response_type.as_deref() != Some("code") {
-        return back.error("unsupported_response_type");
-    }
-    let Some(code_challenge) = query
-        .code_challenge
-        .as_deref()
-        .filter(|challenge| pkce::is_challenge(challenge))
-    else {
-        return back.error("invalid_request");
+    let to_own_device = client.kind() == ClientKind::MetadataDocument
+        && Url::parse(redirect_uri).is_ok_and(|uri| redirect::is_loopback(&uri));
+    let refuse = |code: &str| {
+        if to_own_device {
+            return back.error(code);
+        }
+        tracing::debug!(
+            oauth.error = code,
+            "a request failed before consent, and its redirect is not a metadata document \
+             client's loopback address, so {{oauth.error}} stays on the consent screen",
+        );
+        consent_error(code)
     };
-    if query.code_challenge_method.as_deref() != Some(pkce::METHOD) {
-        return back.error("invalid_request");
-    }
-    if query
-        .state
-        .as_deref()
-        .is_some_and(|state| state.len() > MAX_STATE_LENGTH)
-    {
-        return back.error("invalid_request");
-    }
-    // The resource decides which scopes may be asked for, so it is read
-    // first: a scope the operator endpoint offers is no scope at all on the
-    // public one.
-    let Some(resource) = server.requested_resource(query.resource.as_deref()) else {
-        return back.error("invalid_target");
-    };
-    let Ok(scopes) = resource
-        .declared
-        .scopes()
-        .parse_request(query.scope.as_deref())
-    else {
-        return back.error("invalid_scope");
+    let (code_challenge, resource, scopes) = match check_request(&server, &client, &query) {
+        Ok(checked) => checked,
+        Err(code) => return refuse(code),
     };
 
     let stored = store_request(
@@ -195,9 +193,57 @@ pub(crate) async fn authorize(
                 error.message = %error,
                 "an authorization request could not be stored: {{error.message}}",
             );
-            back.error("server_error")
+            refuse("server_error")
         }
     }
+}
+
+/// Checks what a request asks for, once its client and redirect URI have:
+/// its code challenge, the resource it names, and the scopes it asks for, or
+/// the error code that refuses it.
+fn check_request<'a>(
+    server: &'a Server,
+    client: &ClientRow,
+    query: &'a AuthorizeQuery,
+) -> Result<(&'a str, &'a Protected, Vec<String>), &'static str> {
+    if !client.allows(GrantType::AuthorizationCode) {
+        return Err("unauthorized_client");
+    }
+    if query.response_type.as_deref() != Some("code") {
+        return Err("unsupported_response_type");
+    }
+    let Some(code_challenge) = query
+        .code_challenge
+        .as_deref()
+        .filter(|challenge| pkce::is_challenge(challenge))
+    else {
+        return Err("invalid_request");
+    };
+    if query.code_challenge_method.as_deref() != Some(pkce::METHOD) {
+        return Err("invalid_request");
+    }
+    if query
+        .state
+        .as_deref()
+        .is_some_and(|state| state.len() > MAX_STATE_LENGTH)
+    {
+        return Err("invalid_request");
+    }
+    // The resource decides which scopes may be asked for, so it is read
+    // first: a scope the operator endpoint offers is no scope at all on the
+    // public one.
+    let Some(resource) = server.requested_resource(query.resource.as_deref()) else {
+        return Err("invalid_target");
+    };
+    let Ok(scopes) = resource
+        .declared
+        .scopes()
+        .parse_request(query.scope.as_deref())
+    else {
+        return Err("invalid_scope");
+    };
+
+    Ok((code_challenge, resource, scopes))
 }
 
 /// Stores a validated request, sweeping the ones nobody decided in time.

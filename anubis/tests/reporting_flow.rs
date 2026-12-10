@@ -34,8 +34,8 @@ use anubis::reporting::github::{Credentials, CredentialsFuture, GitHub, Target, 
 use anubis::reporting::turnstile::Turnstile;
 use anubis::reporting::{
     DEFAULT_NEW_BROWSER_FAULTS, ErrorLayer, FileErrorReport, FileUserReport, FiledIssue, Filer,
-    Intake, MAX_ISSUES_PER_WINDOW, NewIssue, Outcome, Report, Reporter, Source, SourceMaps,
-    Tracker, TrackerError, TrackerFuture, record,
+    Intake, MAX_ISSUES_PER_WINDOW, NewIssue, Outcome, Report, Reporter, SecretPattern, Source,
+    SourceMaps, Tracker, TrackerError, TrackerFuture, record, register_secret_patterns,
 };
 use anubis::roles::RoleSet;
 use anubis::schema::{error_reports, jobs, staff_channel_deliveries, user_reports, users};
@@ -746,6 +746,97 @@ async fn a_500_nobody_logged_is_reported_and_a_panic_answers_500() {
         )],
         "two requests to one route are one fault, and the panic is the panic hook's to report",
     );
+}
+
+/// Fails quoting a secret of the application's own, the way a vendor's refusal
+/// quotes the key it refused.
+async fn leaking_ledger() -> Result<&'static str, ApiError> {
+    tracing::error!(
+        error.message = "the ledger refused lgr_live_Zk3Q9xW2pL8mN4vB7cR1 for ada%40example.com",
+        "the ledger could not be read: {{error.message}}",
+    );
+    Err(ApiError::internal())
+}
+
+#[tokio::test]
+async fn an_applications_own_secret_is_masked_wherever_a_report_quotes_it() {
+    let Some((_database, pool)) = database("reporting_flow application secrets").await else {
+        return;
+    };
+
+    // What an application does at boot, beside creating its reporter. The
+    // patterns are the process's, so they reach the request span and the
+    // capture layer without being handed to either. Nothing else in this
+    // binary quotes these shapes, so registering them here changes no other
+    // narrative.
+    register_secret_patterns([
+        SecretPattern::prefixed("lgr_live_").expect("a valid prefix"),
+        SecretPattern::field("x-ledger-key").expect("a valid name"),
+    ])
+    .expect("the patterns compile together");
+    let (reporter, inbox) = Reporter::new(Source::Server);
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(ErrorLayer::new(reporter.clone())),
+    );
+    let reporter = reporter.with_fact("Ledger", "lgr_live_Zk3Q9xW2pL8mN4vB7cR1");
+    let app = anubis::server::harden(
+        anubis::reporting::instrument(
+            Router::new().route("/ledger", get(leaking_ledger)),
+            reporter.clone(),
+        ),
+        pool.clone(),
+        &support::Harness::config(),
+    );
+
+    let response = app
+        .oneshot(
+            Request::get("/ledger?x-ledger-key=Zk3Q9xW2&page=2")
+                .body(Body::empty())
+                .expect("a request"),
+        )
+        .await
+        .expect("the router answers");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let draining = tokio::spawn(inbox.run(pool.clone(), async move {
+        let _stopped = stopped.await;
+    }));
+    let _sent = stop.send(());
+    draining.await.expect("the inbox drains");
+
+    let mut connection = pool.get().await.expect("a connection");
+    let faults = recorded_faults(&mut connection).await;
+    assert_eq!(faults.len(), 1, "{faults:#?}");
+    let fault = &faults[0];
+    assert_eq!(
+        fault.fact("Query"),
+        Some("x-ledger-key=[redacted]&page=2"),
+        "the request span's query masks the application's field: {fault:#?}",
+    );
+    assert_eq!(
+        fault.fact("Ledger"),
+        Some("[redacted secret]"),
+        "a reporter's fact masks the application's shape: {fault:#?}",
+    );
+
+    let (title, sample): (String, JsonValue) = error_reports::table
+        .select((error_reports::title, error_reports::sample))
+        .first(&mut connection)
+        .await
+        .expect("the fault is stored");
+    let stored = format!("{title}\n{sample}");
+    assert!(
+        title.contains("refused [redacted secret] for [redacted email]"),
+        "the captured log line masks the application's shape, and the escaped address \
+         after decoding: {title}",
+    );
+    for secret in ["lgr_live_", "Zk3Q9xW2", "ada%40example.com"] {
+        assert!(
+            !stored.contains(secret),
+            "{secret} reached the row: {stored}"
+        );
+    }
 }
 
 /// Fails the way an application's handler does, for whoever is signed in: it

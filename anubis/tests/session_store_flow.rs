@@ -736,7 +736,7 @@ async fn a_second_factor_answering_a_challenge_from_before_a_reset_signs_nobody_
         router,
         "POST",
         "/auth/mfa/verify",
-        Some(&json!({ "mfa_token": stale_challenge, "code": totp_now(&secret) })),
+        Some(&json!({ "mfa_token": stale_challenge, "code": totp_next(&secret) })),
         None,
     )
     .await;
@@ -752,7 +752,7 @@ async fn a_second_factor_answering_a_challenge_from_before_a_reset_signs_nobody_
         router,
         "POST",
         "/auth/mfa/verify",
-        Some(&json!({ "mfa_token": fresh_challenge, "code": totp_now(&secret) })),
+        Some(&json!({ "mfa_token": fresh_challenge, "code": totp_next(&secret) })),
         None,
     )
     .await;
@@ -782,6 +782,13 @@ async fn challenge(router: &Router, email: &str, password: &str) -> String {
 fn totp_now(secret: &str) -> String {
     let now = u64::try_from(Utc::now().timestamp()).expect("a sane clock");
     anubis::auth::totp::code_at(secret, now).expect("the secret decodes")
+}
+
+/// The TOTP code for `secret`'s next step: past the one enrollment spent, and
+/// inside the one step of skew verification allows.
+fn totp_next(secret: &str) -> String {
+    let now = u64::try_from(Utc::now().timestamp()).expect("a sane clock");
+    anubis::auth::totp::code_at(secret, now + 30).expect("the secret decodes")
 }
 
 diesel::define_sql_function! {

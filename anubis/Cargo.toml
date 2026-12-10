@@ -63,6 +63,7 @@ openidconnect = { workspace = true }
 qrcode = { workspace = true }
 redis = { workspace = true }
 regex = { workspace = true }
+regex-syntax = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true }
 semver = { workspace = true }
@@ -80,7 +81,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 utoipa = { workspace = true }
-utoipa-scalar = { workspace = true }
 uuid = { workspace = true }
 webauthn-rs = { workspace = true }
 zeroize = { workspace = true }

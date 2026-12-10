@@ -11,6 +11,7 @@ Nothing here can make a failure worse. Reporting a fault never blocks, never fai
 | Piece | What it does |
 |---|---|
 | `Report` | One occurrence: a source, a kind, a one-line summary, a signature, an optional subject, facts, and a detail. **Redacted and clipped as it is built**, so no unmasked text can reach the database or the tracker. |
+| `redact`, `register_secret_patterns`, `SecretPattern`, `Redaction` | The one redaction function, and the registry of secret patterns it reads: the framework's, plus the application's own (see [Redaction](#redaction)). |
 | `record(connection, &report)` | Counts the occurrence and, in the same transaction, queues the filing job when one is due. |
 | `Reporter` / `Inbox` | A cheap, non-blocking handle for code that cannot await (a panic hook, a tracing layer), and the task that drains it into `record`. `Reporter::with_fact` adds a fact to every report it files. |
 | `Filer` | Runs `FileErrorReport` jobs against a `Tracker`. |
@@ -26,10 +27,18 @@ Nothing here can make a failure worse. Reporting a fault never blocks, never fai
 ## Wiring an application
 
 ```rust
-use anubis::reporting::{self, Filer, FileErrorReport, Reporter, Source};
+use anubis::reporting::{self, Filer, FileErrorReport, Reporter, SecretPattern, Source};
 
 // First thing in main: reports wait in the reporter until the pool exists.
 let (reporter, inbox) = Reporter::new(Source::Server);
+// The secrets this application holds that the framework cannot know about.
+// Every report, the request span's query, and every staff channel message
+// masks them from here on.
+reporting::register_secret_patterns([
+    SecretPattern::prefixed("xkeysib-")?,
+    SecretPattern::prefixed("https://hooks.example.com/services/")?,
+    SecretPattern::field("x-ledger-key")?,
+])?;
 anubis::telemetry::init_with_reporting(&config, &reporter)?;
 reporting::install_panic_hook(reporter.clone());
 
@@ -316,9 +325,72 @@ A filing that opens an issue (a new fault, or one back after its issue was close
 
 ## Redaction
 
-Every text a report holds passes through `reporting::redact` as it is built: credential headers, bearer and basic credentials, secret-named fields in a query or JSON, credentials in a URL, vendor key shapes (`ghp_`, `github_pat_`, `sk-ant-`, `sk-`, `AIza`, `xox`, `AKIA`), JSON web tokens, PEM private keys, and every email address. Issue bodies render every value as a code span or a fenced block that cannot be escaped, so nothing a failure said renders as markdown or mentions anybody.
+Every text a report holds passes through `reporting::redact` as it is built, and so does every place the framework writes text it did not author: a reporter's facts, the request span's query, every staff channel message and payload, a credential check's words, and a tracker's refusal. Issue bodies render every value as a code span or a fenced block that cannot be escaped, so nothing a failure said renders as markdown or mentions anybody.
 
-A request's query is decoded before it is masked, because a query spells an address's `@` as `%40`, and then read as the pairs it is. A credential's value is masked whole, since decoding turns `+` into a space and a text rule stops at one. A parameter carries a credential when its name, or any part of it split on `_`, `-` and `.`, is a secret's name (`reset_token`, which the text rule's word boundary misses), or is `code` (an OAuth callback's code, a device's `user_code`). The query pass can be stricter than the text rules because a query is never hashed: masking `code` in the text rules would move the fingerprint of every fault whose message names one. An OAuth `state` is kept, being a nonce spent by the time anything fails; a `country_code` reads `[redacted]`, which is the price of the rule.
+### One function over a registry
+
+`redact` reads one registry of secret patterns, configured at two levels:
+
+- **The framework's**, always present: every shape of secret the framework holds, mints, or is handed (below).
+- **The application's**, registered at boot with `register_secret_patterns`, beside `Reporter::new`: a mail provider's `xkeysib-` keys, an issue tracker's `ATATT` tokens, a chat webhook's address, an LLM vendor's key prefix. An application never forks the framework to protect a secret it holds.
+
+| `SecretPattern` | Recognizes | Becomes |
+|---|---|---|
+| `prefixed(prefix)` | A token starting with a fixed prefix and running on for at least eight token characters, a URL's path included | `[redacted secret]` |
+| `field(name)` | A value shaped like a secret (eight characters or more, not all lowercase letters) under a name in text, and any value under it in a query or a staff channel payload's key, case ignored | `name: [redacted]` |
+| `regex(pattern)` | Any other shape, in the `regex` crate's syntax | `[redacted secret]` |
+
+Each constructor answers `InvalidSecretPattern` for a pattern that would mask ordinary text or nothing at all, so a bad one fails at boot: a prefix under four characters, holding whitespace, or with no letter or digit (`----`); a field name under four characters (`id`, `key`), outside letters, digits, `_`, `-` and `.`, or not starting and ending with a letter or a digit; and a pattern that does not compile or can match an empty span anywhere (`a*`, `\b`, `x*\b`), which is read off the pattern's syntax rather than tried against a sample. `register_secret_patterns` answers one too when the patterns compile alone but not together, past the `regex` crate's size limit, and leaves the process's rules as they were. It compiles the new rules before it swaps them in, so nothing masking text waits on it. A prefix starting with a letter must also start a word (`ATATT` never matches inside `CATATTACK`), and a key's body may hold a full stop but never end on one, so a sentence ending in a key keeps its full stop.
+
+**The registry is the process's.** The text it protects is masked by code that holds no handle to pass it through (a panic hook, a tracing layer, the request span, a staff channel delivery), so one registration at boot reaches every one of them. It only grows: registering again adds patterns, and nothing is ever taken away. `Redaction` is the same rules as a value (`Redaction::framework().with([...])?`), for an application to test its patterns without registering them in the process.
+
+### What the framework masks
+
+| Shape | Example | Becomes |
+|---|---|---|
+| A PEM private key, a DKIM key among them | `-----BEGIN PRIVATE KEY-----...` | `[redacted private key]` |
+| A credential header | `Authorization: Bearer abc`, `Cookie: ...` | `Authorization: [redacted]` |
+| Credentials in a URL, `SMTP_URL`'s and a password-only Redis URL's among them | `postgres://app:hunter2@db/x` | `postgres://app:[redacted]@db/x` |
+| A secret-named field (below) | `password=hunter2`, `"token": "abc"` | `password=[redacted]` |
+| A bearer or basic credential | `Bearer abc.def` | `Bearer [redacted]` |
+| An SMTP `AUTH` exchange, its mechanism in capitals and its credential not all lowercase | `AUTH PLAIN AGFkYQ...` | `AUTH PLAIN [redacted]` |
+| A vendor key | `ghp_`, `github_pat_`, `sk-ant-`, `sk-`, `AIza`, `xox`, `AKIA` | `[redacted secret]` |
+| A Stripe key or webhook secret, and the signing secret the framework mints for a webhook endpoint | `sk_live_`, `sk_test_`, `rk_live_`, `rk_test_`, `whsec_` | `[redacted secret]` |
+| A Cloudflare Turnstile key (a site key too, which is public) | `0x4AAAAAAA...` | `[redacted secret]` |
+| A Slack or Discord webhook address with its path, whose path is its credential (a Discord address naming its API version too) | `https://hooks.slack.com/services/T0/B0/x`, `https://discord.com/api/v10/webhooks/1/x` | `https://hooks.slack.com/[redacted]` |
+| A JSON web token | `eyJ...eyJ...sig` | `[redacted secret]` |
+| An email address, always | `ada@example.com` | `[redacted email]` |
+
+A secret-named field is one called `password`, `passwd`, `pwd`, `secret`, `client_secret`, `token`, `access_token`, `refresh_token`, `id_token`, `api_key`, `session`, `session_id`, or `csrf`, whose value is masked whatever it is, or one of the framework's secrets that travel under a name of their own, whose value is masked when it is shaped like a secret (eight characters or more, not all lowercase letters, so `the user_code: was missing` stays a sentence): the session cookie (`anubis_session`), the MFA challenge's `mfa_token`, a device's `device_code` and `user_code`, a PKCE `code_verifier`, an `upload_token` or `download_token`, a signed URL's `X-Goog-Signature`, `X-Goog-Credential`, `X-Amz-Signature` and `X-Amz-Credential`, and the credentials by name (`ANUBIS_SECRET_KEY`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `TURNSTILE_SECRET_KEY`, `REPORTING_GITHUB_TOKEN`, `DKIM_PRIVATE_KEY`, `SMTP_URL`). The framework's own tokens (a session, an OAuth access or refresh token, a reset link's) are random base64url with no shape of their own, so they are masked by the name or the header they travel under, never by their length: a rule masking every 43-character word would mask hashes and ids too, and move the faults that quote them.
+
+### After decoding
+
+A secret quoted inside a URL or a JSON string is often escaped: `%2B` inside a token, `\u002d` in JSON, `\/` for every slash of a webhook's address, `\"` around every key of JSON quoted inside JSON. So the text is masked as written, and then once more as a decoded copy: every escape in it (`%XX`, `\uXXXX`, `\xXX`, `\/`, `\"`) decoded, escapes nested inside escapes included (up to three rounds, for `%252D`), and consecutive percent escapes read together as UTF-8. **The decoded reading may add masks and never removes one**, and it adds one only where an escape hid it:
+
+| Rule | Why |
+|---|---|
+| A mask the decoded copy finds is laid over the bytes of the text as written it was decoded from | `Bearer abcdefgh%2Bijklmnop` reads `Bearer [redacted]`, one secret rather than a masked head and a visible tail; `GET /users/ada%40example.com` reads `GET /users/[redacted email]` |
+| It is added only when an escape lies inside its match or right against it | Against it is where an escape decides whether a word starts or ends: `key%3Dsk-ant-...` has no word boundary before the key as written, and has one decoded. A match with no escape in or against it reads the same as written, which the reading as written already decided |
+| Beside a mask the text as written already has, the escape has to lie in what the new mask adds | Decoded, `postgres://app:hunt%2Fer2@db.internal` holds a slash the URL rule stops at, and the address rule would read `er2@db.internal`: the password stays masked as written and the host stays readable |
+| Every mask the text as written has stays | A `%22` inside `password=hunter%22two` never cuts it short |
+
+**Nothing decoded is ever written out.** The masks are written over the text as written, and every escape outside them stays as it was: JSON quoted inside JSON keeps its backslashes, `"{\"password\":\"[redacted]\"}"`. So text holding no secret is never changed by redaction, and a control character an escape spells (`%00`, `\u0000`) never reaches a report or a `JSONB` column.
+
+The decoded copy reads its separator as literal text does, so an escaped colon after a general name is a field: `the token%3A value` reads `the token%3A [redacted]`, exactly as `the token: value` does.
+
+**Masking costs time in proportion to the text, however many masks it holds.** Each rule's matches are merged into the masks so far in one ordered pass, and a match is placed back in the text by a binary search, so a text of a hundred thousand addresses costs what reading it costs. A test masks a request head's worth of them, as written and escaped, against a bound that tells linear from quadratic.
+
+### Fingerprints do not move
+
+A report's signature is redacted before it is hashed, so a rule that masked something ordinary would move every fault it appears in, and each would be filed again. So text holding no secret is never changed by redaction, escapes included, and a test pins the fingerprints of signatures that could be mistaken for one: escapes that decode to nothing secret, a percent sign, backslashes, OAuth error words such as `expired_token:`, names ending in a secret's name, and secrets masked by the shapes above. A fault whose signature quotes a secret a pattern newly recognizes moves, and is filed once more, masked, which is the point; an application registering a pattern moves the faults that quoted that secret the same way.
+
+### A request's query
+
+A request's query is decoded before it is masked, because a query spells an address's `@` as `%40`, and then read as the pairs it is. A credential's value is masked whole, since decoding turns `+` into a space and a text rule stops at one. A parameter carries a credential when its name, or any part of it split on `_`, `-` and `.`, is a secret's name (`reset_token`, which the text rule's word boundary misses), an application's field, or is `code` (an OAuth callback's code, a device's `user_code`). The query pass can be stricter than the text rules because a query is never hashed: masking `code` in the text rules would move the fingerprint of every fault whose message names one. An OAuth `state` is kept, being a nonce spent by the time anything fails; a `country_code` reads `[redacted]`, which is the price of the rule. **Only a query's first 2 KiB is read** (`QUERY_LIMIT`), cut after the last whole pair inside it so no value is split, and the rest is written as `[cut]`: every request's span records the query before anybody is authenticated, and a request line can carry hundreds of kilobytes of it.
+
+### What it cannot do
+
+It recognizes shapes and names, so a secret with neither (a password printed bare in the middle of a sentence) passes through. The first line of defence is still never putting a secret into an error message; this is the second.
 
 ## GitHub
 

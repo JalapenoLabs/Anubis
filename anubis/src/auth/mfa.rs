@@ -12,6 +12,13 @@
 //! Challenges allow a few wrong codes before dying, so a typo never forces a
 //! fresh password login.
 //!
+//! A code is accepted once. Its time step is recorded in
+//! `user_mfa.last_used_step` by the statement that accepts it, a conditional
+//! update inside the sign-in's transaction, and a code at or before that step
+//! is refused, so a code read over a shoulder or out of a phishing page cannot
+//! sign in again while its window lasts. Confirming an enrollment records its
+//! code's step too, and setting up a new secret clears it.
+//!
 //! A TOTP seed has to be read back to compute the expected code, so it cannot
 //! be hashed like a recovery code. It is sealed instead with
 //! [`crate::auth::secret_box`] under the application's `ANUBIS_SECRET_KEY`, and
@@ -116,6 +123,8 @@ async fn setup(
         .set((
             user_mfa::totp_secret.eq(&sealed),
             user_mfa::confirmed_at.eq(None::<chrono::DateTime<Utc>>),
+            // A new secret's codes share nothing with the old one's steps.
+            user_mfa::last_used_step.eq(None::<i64>),
         ))
         .execute(&mut connection)
         .await
@@ -178,15 +187,38 @@ async fn confirm(
         ));
     };
 
-    if !totp::verify(&secret, &body.code, unix_now()) {
+    let Some(step) = totp::matching_step(&secret, &body.code, unix_now()) else {
         return Err(ApiError::unauthorized(
             "That code didn't match. Check your authenticator app and try again.",
         ));
-    }
+    };
+    // A step is the Unix time over thirty, so it fits a `BIGINT` for billions
+    // of years; one that did not is held at the largest, refusing every later
+    // code rather than accepting one.
+    let step = i64::try_from(step).unwrap_or(i64::MAX);
 
-    diesel::update(user_mfa::table.find(user.id))
-        .set(user_mfa::confirmed_at.eq(Utc::now()))
-        .execute(&mut connection)
+    // The confirming code is spent like any other, so it cannot also answer
+    // the first sign-in's challenge. The step is only ever raised: a sign-in
+    // that accepted a later code before this confirmation committed keeps its
+    // own.
+    connection
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            diesel::update(user_mfa::table.find(user.id))
+                .set(user_mfa::confirmed_at.eq(Utc::now()))
+                .execute(transaction)
+                .await?;
+            diesel::update(
+                user_mfa::table.find(user.id).filter(
+                    user_mfa::last_used_step
+                        .is_null()
+                        .or(user_mfa::last_used_step.lt(step)),
+                ),
+            )
+            .set(user_mfa::last_used_step.eq(step))
+            .execute(transaction)
+            .await?;
+            Ok(())
+        })
         .await
         .map_err(log_internal)?;
 
@@ -220,13 +252,7 @@ async fn disable(
     context: audit::Context,
     Json(body): Json<PasswordBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let matched = state
-        .hasher
-        .verify(body.password, user.password_hash.clone())
-        .await?;
-    if !matched {
-        return Err(ApiError::unauthorized("Your password was incorrect."));
-    }
+    crate::auth::account::verify_password_or_reject(&state, &user, body.password).await?;
 
     let mut connection = state.pool.get().await.map_err(log_internal)?;
     discard_enrollment(&mut connection, user.id)
@@ -257,10 +283,13 @@ struct UserBody {
 
 /// What answering a challenge led to, decided inside one transaction.
 enum ChallengeOutcome {
-    /// The account signed out everywhere after the challenge was issued.
+    /// The challenge is unknown, expired, or out of attempts, or the account
+    /// signed out everywhere after it was issued.
     Expired,
     /// The code matched neither the TOTP nor an unused recovery code.
     Refused,
+    /// The code was the TOTP's, at a step already accepted.
+    Replayed,
     /// The code matched and a session was created.
     SignedIn(Box<(crate::auth::User, axum_extra::extract::CookieJar)>),
 }
@@ -279,47 +308,70 @@ async fn verify_challenge(
 ) -> Result<Response, ApiError> {
     let mut connection = state.pool.get().await.map_err(log_internal)?;
 
-    let peeked = user_token::peek(&mut connection, &body.mfa_token, TokenPurpose::MfaChallenge)
-        .await
-        .map_err(log_internal)?
-        .ok_or_else(expired_challenge)?;
-
-    // The session generation the first factor was checked under, which the
-    // challenge carries. A session is stamped with it, not with the one the
-    // account has by the time the second factor answers, so a reset in
-    // between ends this sign-in rather than being outlived by it.
-    let Some(checked_generation) = peeked
-        .payload
-        .as_deref()
-        .and_then(|payload| payload.parse::<i64>().ok())
-    else {
-        tracing::debug!("an MFA challenge carried no session generation; asking for a new sign-in");
-        return Err(expired_challenge());
-    };
-
-    // Spending the code, spending the challenge, and signing in are one unit:
-    // when the session store fails, all three roll back, so a recovery code is
-    // never spent on a sign-in that did not happen. A wrong code commits, so
-    // a TOTP enrollment discarded on the way stays discarded, and its failure
-    // is counted against the challenge only once the transaction is over.
+    // Claiming an attempt, checking the code, spending the challenge, and
+    // signing in are one unit: when the session store fails, all of it rolls
+    // back, so a recovery code is never spent on a sign-in that did not
+    // happen. A wrong code commits, so its attempt stays spent and a TOTP
+    // enrollment discarded on the way stays discarded.
     let outcome = connection
         .transaction::<_, ApiError, _>(async |transaction| {
-            // Read before anything is spent: a challenge the account has
-            // signed out everywhere since answers nothing and spends nothing.
+            // The attempt is claimed before anything is checked, under the
+            // challenge's row lock, so guesses sent together are checked one
+            // at a time and never past the challenge's limit.
+            let Some(challenge) =
+                user_token::claim_attempt(transaction, &body.mfa_token, TokenPurpose::MfaChallenge)
+                    .await?
+            else {
+                return Ok(ChallengeOutcome::Expired);
+            };
+
+            // The session generation the first factor was checked under,
+            // which the challenge carries. A session is stamped with it, not
+            // with the one the account has by the time the second factor
+            // answers, so a reset in between ends this sign-in rather than
+            // being outlived by it. A challenge the account has signed out
+            // everywhere since answers nothing, and can never answer again.
+            let Some(checked_generation) = challenge
+                .payload
+                .as_deref()
+                .and_then(|payload| payload.parse::<i64>().ok())
+            else {
+                tracing::debug!(
+                    "an MFA challenge carried no session generation; asking for a new sign-in"
+                );
+                return Ok(ChallengeOutcome::Expired);
+            };
             let user: crate::auth::User = users::table
-                .find(peeked.user_id)
+                .find(challenge.user_id)
                 .select(crate::auth::User::as_select())
                 .first(transaction)
                 .await?;
             if user.session_generation != checked_generation {
+                tracing::debug!(
+                    user.id = %challenge.user_id,
+                    "an MFA challenge for {{user.id}} predates a sign-out-everywhere",
+                );
                 return Ok(ChallengeOutcome::Expired);
             }
 
-            if !code_matches(transaction, &state.secret_key, peeked.user_id, &body.code).await? {
-                return Ok(ChallengeOutcome::Refused);
+            let refused = match code_check(
+                transaction,
+                &state.secret_key,
+                challenge.user_id,
+                &body.code,
+            )
+            .await?
+            {
+                CodeCheck::Accepted => None,
+                CodeCheck::Replayed => Some(ChallengeOutcome::Replayed),
+                CodeCheck::Refused => Some(ChallengeOutcome::Refused),
+            };
+            if let Some(refused) = refused {
+                user_token::settle_failure(transaction, &challenge).await?;
+                return Ok(refused);
             }
 
-            user_token::delete_by_id(transaction, peeked.id).await?;
+            user_token::delete_by_id(transaction, challenge.id).await?;
             let jar = crate::auth::routes::signed_in_jar(
                 &state,
                 &sessions,
@@ -335,19 +387,18 @@ async fn verify_challenge(
 
     let (user, jar) = match outcome {
         ChallengeOutcome::SignedIn(signed_in) => *signed_in,
-        ChallengeOutcome::Expired => {
-            tracing::debug!(
-                user.id = %peeked.user_id,
-                "an MFA challenge for {{user.id}} predates a sign-out-everywhere",
-            );
-            return Err(expired_challenge());
-        }
+        ChallengeOutcome::Expired => return Err(expired_challenge()),
         ChallengeOutcome::Refused => {
-            user_token::record_failure(&mut connection, peeked.id)
-                .await
-                .map_err(log_internal)?;
             return Err(ApiError::unauthorized(
                 "That code didn't match. Try again or use a recovery code.",
+            ));
+        }
+        // Said apart from a wrong code because the usual cause is honest: a
+        // person signing in again with the code still on their screen. It
+        // tells a guesser nothing, since only the code already used reads so.
+        ChallengeOutcome::Replayed => {
+            return Err(ApiError::unauthorized(
+                "That code was already used. Enter the next code your authenticator app shows.",
             ));
         }
     };
@@ -360,17 +411,69 @@ async fn verify_challenge(
     Ok((jar, (StatusCode::OK, Json(response_body))).into_response())
 }
 
-/// True when the code is a valid TOTP or an unused recovery code.
-async fn code_matches(
+/// What a second factor's code turned out to be.
+enum CodeCheck {
+    /// A TOTP not used before or an unused recovery code, now spent.
+    Accepted,
+    /// The TOTP's code at a step already accepted.
+    Replayed,
+    /// Neither.
+    Refused,
+}
+
+/// Checks a TOTP or recovery code, spending it when it is accepted.
+async fn code_check(
     connection: &mut AsyncPgConnection,
     key: &SecretKey,
     user_id: Uuid,
     submitted: &str,
-) -> Result<bool, diesel::result::Error> {
+) -> Result<CodeCheck, diesel::result::Error> {
     if let Some(secret) = confirmed_secret(connection, key, user_id).await?
-        && totp::verify(&secret, submitted, unix_now())
+        && let Some(step) = totp::matching_step(&secret, submitted, unix_now())
     {
-        return Ok(true);
+        // Held at the largest when it does not fit, as `confirm` does.
+        let step = i64::try_from(step).unwrap_or(i64::MAX);
+        // Accepted only past the last step accepted, decided and recorded in
+        // one statement under the enrollment's row lock, so a code used once,
+        // or sent twice at once, signs in once.
+        let accepted = diesel::update(
+            user_mfa::table
+                .find(user_id)
+                .filter(user_mfa::confirmed_at.is_not_null())
+                .filter(
+                    user_mfa::last_used_step
+                        .is_null()
+                        .or(user_mfa::last_used_step.lt(step)),
+                ),
+        )
+        .set(user_mfa::last_used_step.eq(step))
+        .execute(connection)
+        .await?;
+        if accepted > 0 {
+            return Ok(CodeCheck::Accepted);
+        }
+
+        // Nothing updated: either the step was spent, or the enrollment was
+        // turned off while the code was checked, which is no replay.
+        let enrolled: bool = diesel::select(diesel::dsl::exists(
+            user_mfa::table
+                .find(user_id)
+                .filter(user_mfa::confirmed_at.is_not_null()),
+        ))
+        .get_result(connection)
+        .await?;
+        if !enrolled {
+            tracing::debug!(
+                user.id = %user_id,
+                "two-factor authentication for {{user.id}} was turned off while its code was checked",
+            );
+            return Ok(CodeCheck::Refused);
+        }
+        tracing::debug!(
+            user.id = %user_id,
+            "a TOTP code for {{user.id}} at or before its last accepted step was refused",
+        );
+        return Ok(CodeCheck::Replayed);
     }
 
     // Recovery codes: normalize the human-friendly form before hashing.
@@ -380,7 +483,7 @@ async fn code_matches(
         .collect::<String>()
         .to_ascii_uppercase();
     if normalized.is_empty() {
-        return Ok(false);
+        return Ok(CodeCheck::Refused);
     }
     let code_hash = token::hash(&normalized);
 
@@ -394,7 +497,10 @@ async fn code_matches(
     .execute(connection)
     .await?;
 
-    Ok(marked > 0)
+    if marked == 0 {
+        return Ok(CodeCheck::Refused);
+    }
+    Ok(CodeCheck::Accepted)
 }
 
 /// The user's confirmed TOTP secret, if two-factor auth is active.

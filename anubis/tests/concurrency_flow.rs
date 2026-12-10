@@ -21,13 +21,13 @@ use anubis::realtime::ChannelName;
 use anubis::schema::{
     audit_events, dead_jobs, jobs as jobs_table, oauth_authorization_requests, oauth_device_codes,
     oauth_grants, organizations, resource_grants, role_grants, roles, sessions, team_memberships,
-    teams, user_avatars, webhook_deliveries, webhook_endpoints,
+    teams, user_avatars, user_tokens, users, webhook_deliveries, webhook_endpoints,
 };
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, COOKIE};
 use axum::http::{Request, StatusCode};
 use diesel::prelude::*;
-use diesel_async::{AsyncConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use http_body_util::BodyExt;
 use image::codecs::png::PngEncoder;
 use serde::{Deserialize, Serialize};
@@ -225,6 +225,310 @@ async fn parallel_logins_each_get_their_own_session() {
             send(&harness.router, "GET", "/auth/me", None, Some(token)).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Attempt-limited codes
+// ---------------------------------------------------------------------------
+
+/// The attempts one sign-in code or one MFA challenge allows,
+/// `user_token::MAX_TOKEN_ATTEMPTS`.
+const CODE_ATTEMPTS: usize = 5;
+
+/// How long a test waits for its racers to queue behind a lock it holds.
+///
+/// A deadline rather than a sleep: the wait ends the moment they have queued,
+/// and only a test that would never pass waits this long. Generous, because a
+/// shared machine under other builds can take seconds to run eight requests as
+/// far as a lock.
+const QUEUE_DEADLINE: Duration = Duration::from_mins(1);
+
+/// A connection onto the test's database of its own, outside the harness's
+/// pool, for the test's blocker and its watcher.
+///
+/// Every racer holds one of the pool's connections while it waits, and the
+/// pool is sized to the machine, four connections a core. Taken from it, the
+/// blocker and the watcher leave a small machine's racers waiting for a
+/// connection rather than for the lock, which `pg_stat_activity` never shows:
+/// on a two-core runner, two of eight never reached the lock.
+async fn own_connection(database: &TestDatabase) -> AsyncPgConnection {
+    AsyncPgConnection::establish(database.url())
+        .await
+        .expect("the test database is reachable")
+}
+
+/// Makes room in the harness's pool for every racer at once, however few
+/// cores the machine has.
+fn room_for_racers(harness: &Harness) {
+    let size = harness.pool.status().max_size;
+    harness.pool.resize(size.max(RACERS));
+}
+
+/// Waits until `count` connections to the test's database wait on a lock,
+/// asking through `watcher`.
+///
+/// Read from `pg_stat_activity`, so the test knows its racers are queued
+/// rather than hoping they are.
+async fn until_waiting_on_a_lock(watcher: &mut AsyncPgConnection, count: usize) {
+    let expected = i64::try_from(count).expect("a racer count fits");
+    let deadline = tokio::time::Instant::now() + QUEUE_DEADLINE;
+    loop {
+        let waiting: i64 = diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+            "(SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        ))
+        .get_result(watcher)
+        .await
+        .expect("pg_stat_activity is readable");
+        if waiting >= expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "only {waiting} of {expected} racers queued behind the lock",
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The attempt-limited token `purpose` names for the account `email`.
+async fn attempt_limited_token(harness: &Harness, email: &str, purpose: &str) -> Uuid {
+    let mut connection = harness.pool.get().await.expect("connection");
+    user_tokens::table
+        .inner_join(users::table)
+        .filter(users::email.eq(email))
+        .filter(user_tokens::purpose.eq(purpose))
+        .select(user_tokens::id)
+        .first(&mut connection)
+        .await
+        .expect("the token was issued")
+}
+
+/// Sends `body` to `path` from a task of its own, answering its status and body.
+fn guess(harness: &Harness, path: &'static str, body: Value) -> JoinHandle<(StatusCode, Value)> {
+    let router = harness.router.clone();
+    tokio::spawn(async move {
+        let (status, _headers, answer) = send(&router, "POST", path, Some(&body), None).await;
+        (status, answer)
+    })
+}
+
+/// Guesses at one sign-in code sent together are checked one at a time, and
+/// never past the code's limit: with one attempt left, eight right guesses
+/// arriving at once are checked once, so one signs in and the other seven find
+/// the code spent. A count read before it is raised lets every guess past it,
+/// and then all eight are checked and all eight sign in with one single-use
+/// code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guesses_at_a_sign_in_code_sent_together_are_checked_no_more_than_its_limit() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+
+    let email = "guessed-code@example.com";
+    let _cookie = register(&harness.router, email).await;
+    let (status, _headers, body) = send(
+        &harness.router,
+        "POST",
+        "/auth/email-code/request",
+        Some(&json!({ "email": email })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    let sent = harness
+        .outbox
+        .emails()
+        .into_iter()
+        .find(|sent| sent.to == email && sent.subject.contains("sign-in code"))
+        .expect("the code was mailed");
+    let (_before, rest) = sent
+        .text_body
+        .split_once("code is ")
+        .expect("the email carries the code");
+    let code = rest
+        .split_whitespace()
+        .next()
+        .expect("the code ends at whitespace")
+        .to_owned();
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let token = attempt_limited_token(&harness, email, "email_sign_in").await;
+
+    // Every attempt but the last, spent one after another.
+    for _spent in 1..CODE_ATTEMPTS {
+        let (status, _headers, body) = send(
+            &harness.router,
+            "POST",
+            "/auth/email-code/verify",
+            Some(&json!({ "email": email, "code": wrong })),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    }
+
+    // Then the right code, eight times at once, every guess queued behind a
+    // lock this test holds on the code's row so all eight are in flight
+    // together when it lets go.
+    room_for_racers(&harness);
+    let mut watcher = own_connection(&database).await;
+    let mut blocker = own_connection(&database).await;
+    let guesses = blocker
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            user_tokens::table
+                .find(token)
+                .select(user_tokens::id)
+                .for_update()
+                .first::<Uuid>(transaction)
+                .await?;
+
+            let guesses: Vec<_> = (0..RACERS)
+                .map(|_racer| {
+                    guess(
+                        &harness,
+                        "/auth/email-code/verify",
+                        json!({ "email": email, "code": code }),
+                    )
+                })
+                .collect();
+            until_waiting_on_a_lock(&mut watcher, RACERS).await;
+            Ok(guesses)
+        })
+        .await
+        .expect("holding the code's row must succeed");
+    drop(blocker);
+
+    let mut signed_in = 0;
+    for guess in guesses {
+        let (status, body) = guess.await.expect("a guess must not panic");
+        match status {
+            StatusCode::OK => signed_in += 1,
+            StatusCode::UNAUTHORIZED => {}
+            other => panic!("an unexpected answer, {other}: {body}"),
+        }
+    }
+    assert_eq!(
+        signed_in, 1,
+        "the code's last attempt checks one guess, however many arrive together",
+    );
+
+    let mut connection = harness.pool.get().await.expect("connection");
+    let left: i64 = user_tokens::table
+        .find(token)
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("count must run");
+    assert_eq!(left, 0, "the code is spent");
+}
+
+/// Wrong codes sent together against one MFA challenge are checked no more
+/// than the challenge allows: exactly its limit answer that the code did not
+/// match, and every guess past it finds the challenge spent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guesses_at_an_mfa_challenge_sent_together_are_checked_no_more_than_its_limit() {
+    let Some(database) = TestDatabase::create("concurrency_flow").await else {
+        return;
+    };
+    let harness = Harness::boot(&database).await;
+
+    let email = "guessed-challenge@example.com";
+    let cookie = register(&harness.router, email).await;
+    let (status, _headers, body) = send(
+        &harness.router,
+        "POST",
+        "/auth/mfa/totp/setup",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let secret = body["secret"].as_str().expect("a secret").to_owned();
+    let now = u64::try_from(chrono::Utc::now().timestamp()).expect("a sane clock");
+    let (status, _headers, body) = send(
+        &harness.router,
+        "POST",
+        "/auth/mfa/totp/confirm",
+        Some(&json!({ "code": anubis::auth::totp::code_at(&secret, now).expect("a code") })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let (status, _headers, body) = send(
+        &harness.router,
+        "POST",
+        "/auth/login",
+        Some(&json!({ "email": email, "password": PASSWORD })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let challenge = body["mfa_token"]
+        .as_str()
+        .expect("the sign-in asks for a second factor")
+        .to_owned();
+    // A code no step the challenge would accept, now or a minute either side,
+    // produces.
+    let wrong = (0..1_000_000)
+        .map(|candidate| format!("{candidate:06}"))
+        .find(|candidate| {
+            (0..=4).all(|step| {
+                anubis::auth::totp::code_at(&secret, now - 60 + step * 30).as_ref()
+                    != Some(candidate)
+            })
+        })
+        .expect("a wrong code exists");
+    let token = attempt_limited_token(&harness, email, "mfa_challenge").await;
+
+    room_for_racers(&harness);
+    let mut watcher = own_connection(&database).await;
+    let mut blocker = own_connection(&database).await;
+    let guesses = blocker
+        .transaction::<_, diesel::result::Error, _>(async |transaction| {
+            user_tokens::table
+                .find(token)
+                .select(user_tokens::id)
+                .for_update()
+                .first::<Uuid>(transaction)
+                .await?;
+
+            let guesses: Vec<_> = (0..RACERS)
+                .map(|_racer| {
+                    guess(
+                        &harness,
+                        "/auth/mfa/verify",
+                        json!({ "mfa_token": challenge, "code": wrong }),
+                    )
+                })
+                .collect();
+            until_waiting_on_a_lock(&mut watcher, RACERS).await;
+            Ok(guesses)
+        })
+        .await
+        .expect("holding the challenge's row must succeed");
+    drop(blocker);
+
+    let mut checked = 0;
+    let mut spent = 0;
+    for guess in guesses {
+        let (status, body) = guess.await.expect("a guess must not panic");
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+        let message = body["message"].as_str().unwrap_or_default();
+        if message.contains("didn't match") {
+            checked += 1;
+        } else if message.contains("expired") {
+            spent += 1;
+        } else {
+            panic!("an unexpected answer: {body}");
+        }
+    }
+    assert_eq!(
+        checked, CODE_ATTEMPTS,
+        "exactly the challenge's attempts were checked, however many guesses arrived together",
+    );
+    assert_eq!(spent, RACERS - CODE_ATTEMPTS);
 }
 
 // ---------------------------------------------------------------------------

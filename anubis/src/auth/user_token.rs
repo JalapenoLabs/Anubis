@@ -5,6 +5,13 @@
 //! deletes the row atomically) and short-lived, with the lifetime chosen per
 //! purpose. Issuing a new token replaces any outstanding one for the same
 //! user and purpose.
+//!
+//! A token a person can be made to guess (a six-digit sign-in code, the MFA
+//! challenge a second factor answers) is attempt-limited: one attempt is
+//! claimed before anything is checked against it, in a single statement under
+//! the row's lock ([`claim_attempt`], [`verify_short_code`]), so guesses sent
+//! together are checked one at a time and never more than
+//! [`MAX_TOKEN_ATTEMPTS`] of them.
 
 use chrono::{DateTime, Duration, Utc};
 use diesel::prelude::*;
@@ -129,60 +136,100 @@ pub(crate) async fn issue_with_payload(
     Ok(raw_token)
 }
 
-/// A live token row observed without consuming it.
-pub(crate) struct PeekedToken {
-    pub id: Uuid,
-    pub user_id: Uuid,
-    pub payload: Option<String>,
-}
-
-/// Looks a token up without consuming it, for attempt-limited flows.
+/// Whether a token is live, without consuming it or charging an attempt.
 ///
-/// The caller verifies a guessable secret against the peeked row, then either
-/// deletes the token on success ([`delete_by_id`]) or records the failure
-/// ([`record_failure`]), which destroys the token once attempts run out.
-pub(crate) async fn peek(
+/// For a long random token, where looking costs a guesser nothing: a reset
+/// link checks its token before paying for an argon2 run, then consumes it
+/// inside the transaction that uses it. An attempt-limited token is claimed
+/// with [`claim_attempt`] instead, never looked at first.
+pub(crate) async fn is_live(
     connection: &mut AsyncPgConnection,
     raw_token: &str,
     purpose: TokenPurpose,
-) -> Result<Option<PeekedToken>, diesel::result::Error> {
+) -> Result<bool, diesel::result::Error> {
     let token_hash = token::hash(raw_token);
 
-    let row: Option<(Uuid, Uuid, Option<String>)> = user_tokens::table
-        .filter(user_tokens::token_hash.eq(&token_hash))
-        .filter(user_tokens::purpose.eq(purpose.as_str()))
-        .filter(user_tokens::expires_at.gt(Utc::now()))
-        .filter(user_tokens::attempts.lt(MAX_TOKEN_ATTEMPTS))
-        .select((user_tokens::id, user_tokens::user_id, user_tokens::payload))
-        .first(connection)
-        .await
-        .optional()?;
-
-    Ok(row.map(|(id, user_id, payload)| PeekedToken {
-        id,
-        user_id,
-        payload,
-    }))
+    diesel::select(diesel::dsl::exists(
+        user_tokens::table
+            .filter(user_tokens::token_hash.eq(&token_hash))
+            .filter(user_tokens::purpose.eq(purpose.as_str()))
+            .filter(user_tokens::expires_at.gt(Utc::now()))
+            .filter(user_tokens::attempts.lt(MAX_TOKEN_ATTEMPTS)),
+    ))
+    .get_result(connection)
+    .await
 }
 
-/// Records a failed attempt; the token dies when attempts run out.
-pub(crate) async fn record_failure(
+/// A live token one attempt has been claimed against.
+pub(crate) struct ClaimedToken {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub payload: Option<String>,
+    /// Attempts spent on it, the one just claimed included.
+    attempts: i32,
+}
+
+/// Claims one attempt against an attempt-limited token, before anything is
+/// checked against it.
+///
+/// One conditional statement spends the attempt and reads the row, so the
+/// count is decided where the guess is: under the row's lock, concurrent
+/// guesses queue on it, and each re-reads the count the one before it left
+/// and finds no row once the last attempt is spent. No more than
+/// [`MAX_TOKEN_ATTEMPTS`] guesses are ever checked against one token, however
+/// many arrive at once. Answers `None` for an unknown, expired, spent, or
+/// wrong-purpose token.
+///
+/// The attempt is the caller's transaction's: a check that succeeds deletes
+/// the token ([`delete_by_id`]), one that fails calls [`settle_failure`], and
+/// a transaction that fails for its own reasons gives the attempt back.
+pub(crate) async fn claim_attempt(
     connection: &mut AsyncPgConnection,
-    token_id: Uuid,
-) -> Result<(), diesel::result::Error> {
-    diesel::update(user_tokens::table.find(token_id))
-        .set(user_tokens::attempts.eq(user_tokens::attempts + 1))
-        .execute(connection)
-        .await?;
+    raw_token: &str,
+    purpose: TokenPurpose,
+) -> Result<Option<ClaimedToken>, diesel::result::Error> {
+    let token_hash = token::hash(raw_token);
 
-    diesel::delete(
+    let claimed: Option<(Uuid, Uuid, Option<String>, i32)> = diesel::update(
         user_tokens::table
-            .find(token_id)
-            .filter(user_tokens::attempts.ge(MAX_TOKEN_ATTEMPTS)),
+            .filter(user_tokens::token_hash.eq(&token_hash))
+            .filter(user_tokens::purpose.eq(purpose.as_str()))
+            .filter(user_tokens::expires_at.gt(Utc::now()))
+            .filter(user_tokens::attempts.lt(MAX_TOKEN_ATTEMPTS)),
     )
-    .execute(connection)
-    .await?;
+    .set(user_tokens::attempts.eq(user_tokens::attempts + 1))
+    .returning((
+        user_tokens::id,
+        user_tokens::user_id,
+        user_tokens::payload,
+        user_tokens::attempts,
+    ))
+    .get_result(connection)
+    .await
+    .optional()?;
 
+    Ok(
+        claimed.map(|(id, user_id, payload, attempts)| ClaimedToken {
+            id,
+            user_id,
+            payload,
+            attempts,
+        }),
+    )
+}
+
+/// Settles a claimed attempt whose check failed: the token dies with its last.
+///
+/// The attempt is already counted, by [`claim_attempt`]; a token whose last
+/// attempt it was can never be claimed again, so it is deleted rather than
+/// left for the expiry to sweep.
+pub(crate) async fn settle_failure(
+    connection: &mut AsyncPgConnection,
+    claimed: &ClaimedToken,
+) -> Result<(), diesel::result::Error> {
+    if claimed.attempts >= MAX_TOKEN_ATTEMPTS {
+        delete_by_id(connection, claimed.id).await?;
+    }
     Ok(())
 }
 
@@ -232,36 +279,48 @@ pub(crate) async fn issue_short_code(
     Ok(code)
 }
 
-/// Verifies a user's short code: deletes it on success, counts failures.
+/// Verifies a user's short code: deletes it on success, counts every attempt.
 ///
-/// Returns `true` only for a live, attempt-eligible, matching code.
+/// Returns `true` only for a live, attempt-eligible, matching code. The
+/// attempt is claimed before the code is compared, in one statement under the
+/// row's lock (as [`claim_attempt`] does for a token looked up by itself), so
+/// guesses sent together are compared one at a time and never past
+/// [`MAX_TOKEN_ATTEMPTS`]. The attempt belongs to the caller's transaction.
 pub(crate) async fn verify_short_code(
     connection: &mut AsyncPgConnection,
     user_id: Uuid,
     purpose: TokenPurpose,
     submitted: &str,
 ) -> Result<bool, diesel::result::Error> {
-    let row: Option<(Uuid, String)> = user_tokens::table
-        .filter(user_tokens::user_id.eq(user_id))
-        .filter(user_tokens::purpose.eq(purpose.as_str()))
-        .filter(user_tokens::expires_at.gt(Utc::now()))
-        .filter(user_tokens::attempts.lt(MAX_TOKEN_ATTEMPTS))
-        .select((user_tokens::id, user_tokens::token_hash))
-        .first(connection)
-        .await
-        .optional()?;
+    let claimed: Option<(Uuid, String, i32)> = diesel::update(
+        user_tokens::table
+            .filter(user_tokens::user_id.eq(user_id))
+            .filter(user_tokens::purpose.eq(purpose.as_str()))
+            .filter(user_tokens::expires_at.gt(Utc::now()))
+            .filter(user_tokens::attempts.lt(MAX_TOKEN_ATTEMPTS)),
+    )
+    .set(user_tokens::attempts.eq(user_tokens::attempts + 1))
+    .returning((
+        user_tokens::id,
+        user_tokens::token_hash,
+        user_tokens::attempts,
+    ))
+    .get_result(connection)
+    .await
+    .optional()?;
 
-    let Some((token_id, stored_hash)) = row else {
+    let Some((token_id, stored_hash, attempts)) = claimed else {
         return Ok(false);
     };
 
     if token::hash(submitted.trim()) == stored_hash {
         delete_by_id(connection, token_id).await?;
-        Ok(true)
-    } else {
-        record_failure(connection, token_id).await?;
-        Ok(false)
+        return Ok(true);
     }
+    if attempts >= MAX_TOKEN_ATTEMPTS {
+        delete_by_id(connection, token_id).await?;
+    }
+    Ok(false)
 }
 
 /// A uniformly random 6-digit code, rejection-sampled to avoid modulo bias.

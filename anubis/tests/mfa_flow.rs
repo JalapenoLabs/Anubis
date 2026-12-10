@@ -86,6 +86,14 @@ fn current_code(secret: &str) -> String {
     anubis::auth::totp::code_at(secret, now).expect("the secret must decode")
 }
 
+/// The authenticator's next code: a step past any code used this step, and
+/// inside the one step of skew verification allows, so it is accepted once
+/// whichever step the clock has reached.
+fn next_code(secret: &str) -> String {
+    let now = u64::try_from(Utc::now().timestamp()).expect("sane clock");
+    anubis::auth::totp::code_at(secret, now + 30).expect("the secret must decode")
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -168,7 +176,8 @@ async fn totp_gates_login_and_recovery_codes_work() {
         "a wrong code cannot confirm"
     );
 
-    let confirm = json!({ "code": current_code(&secret) });
+    let confirming_code = current_code(&secret);
+    let confirm = json!({ "code": confirming_code });
     let (status, _headers, body) = send(
         &router,
         "POST",
@@ -225,7 +234,25 @@ async fn totp_gates_login_and_recovery_codes_work() {
         send(&router, "POST", "/auth/mfa/verify", Some(&wrong), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let right = json!({ "mfa_token": challenge, "code": current_code(&secret) });
+    // The code that confirmed the enrollment is spent: still inside its window,
+    // it is refused like a wrong one.
+    let replayed = json!({ "mfa_token": challenge, "code": confirming_code });
+    let (status, _headers, body) =
+        send(&router, "POST", "/auth/mfa/verify", Some(&replayed), None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a code is accepted once: {body}"
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("already used")),
+        "a used code is told apart from a wrong one, so a person waits for the next: {body}",
+    );
+
+    let signing_in_code = next_code(&secret);
+    let right = json!({ "mfa_token": challenge, "code": signing_in_code });
     let (status, headers, body) =
         send(&router, "POST", "/auth/mfa/verify", Some(&right), None).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
@@ -234,6 +261,36 @@ async fn totp_gates_login_and_recovery_codes_work() {
     let (status, _headers, _body) =
         send(&router, "GET", "/auth/me", None, Some(&mfa_session)).await;
     assert_eq!(status, StatusCode::OK);
+
+    // A code that signed in signs nobody in again, on a challenge of its own.
+    let (status, _headers, body) =
+        send(&router, "POST", "/auth/login", Some(&credentials), None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let challenge = body["mfa_token"].as_str().expect("mfa_token").to_owned();
+    let replayed = json!({ "mfa_token": challenge, "code": signing_in_code });
+    let (status, headers, body) =
+        send(&router, "POST", "/auth/mfa/verify", Some(&replayed), None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a code that signed in once is spent: {body}"
+    );
+    assert!(
+        no_session_cookie(&headers),
+        "a replayed code opens no session"
+    );
+    let mut connection = pool.get().await.expect("connection must be available");
+    let recorded: Option<i64> = user_mfa::table
+        .find(user_id)
+        .select(user_mfa::last_used_step)
+        .first(&mut connection)
+        .await
+        .expect("the enrollment must exist");
+    drop(connection);
+    assert!(
+        recorded.is_some(),
+        "the accepted step is recorded against the enrollment"
+    );
 
     // ------------------------------------------------------------------
     // Recovery codes work exactly once.
