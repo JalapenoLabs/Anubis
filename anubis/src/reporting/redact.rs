@@ -97,9 +97,11 @@
 //!
 //! - A mask the decoded copy finds is laid over the bytes of the text as
 //!   written it was decoded from (`Bearer abcdefgh%2Bijklmnop` reads
-//!   `Bearer [redacted]`), when an escape lies inside its match: a match with
-//!   no escape in it reads the same as written, and the reading as written
-//!   already decided it.
+//!   `Bearer [redacted]`), when an escape lies inside its match or right
+//!   against it. Against it is where an escape decides whether a word starts
+//!   or ends: `key%3Dsk-ant-...` as written has no word boundary before the
+//!   key, and decoded it does. A match with no escape in or against it reads
+//!   the same as written, and the reading as written already decided it.
 //! - Beside a mask the text as written already has, the escape has to lie in
 //!   what the new mask adds. Decoded, `postgres://app:hunt%2Fer2@db.internal`
 //!   holds a slash the URL rule stops at, and the address rule would read
@@ -161,6 +163,13 @@ const FIELD_NAME_MIN_CHARS: usize = 4;
 
 /// The longest field name an application registers.
 const FIELD_NAME_MAX_CHARS: usize = 100;
+
+/// The most of a request's query [`Redaction::redact_query`] reads, in bytes.
+///
+/// Two kibibytes is dozens of ordinary parameters, more than any report needs
+/// to say which request it was, and small enough that masking it costs
+/// microseconds however large the query that arrived.
+pub(crate) const QUERY_LIMIT: usize = 2_048;
 
 /// The fewest characters a value under a named secret holds to be masked as
 /// one; see [`is_secret_shaped`].
@@ -714,42 +723,45 @@ impl Redaction {
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
         let as_written = self.masks(text);
-        let mut masks = as_written.clone();
-        if text.contains(['%', '\\']) {
-            let decoded = Decoded::of(text);
-            for found in self.masks(&decoded.text) {
-                let span = decoded.origin(found.span.clone());
-                if covered(&as_written, &span) {
-                    continue;
-                }
-                // Only what an escape hid. Beside a mask the text as written
-                // already has, the escape has to be in what this one adds:
-                // `app:hunt%2Fer2@db.internal`, decoded, reads an address
-                // from the password's tail to the host, which no escape hid.
-                let beside_a_mask = as_written.iter().any(|held| overlap(&held.span, &span));
-                let hidden = if beside_a_mask {
-                    decoded
-                        .bytes(found.span)
-                        .any(|(origin, escaped)| escaped && !covered(&as_written, &origin))
-                } else {
-                    decoded.escaped(found.matched.clone())
-                };
-                if hidden {
-                    add(
-                        &mut masks,
-                        Mask {
-                            span,
-                            text: found.text,
-                            matched: decoded.origin(found.matched),
-                        },
-                    );
-                }
+        if !text.contains(['%', '\\']) {
+            return View::of(text, &as_written).text;
+        }
+
+        let decoded = Decoded::of(text);
+        let mut hidden_by_escapes = Vec::new();
+        for found in self.masks(&decoded.text) {
+            let span = decoded.origin(found.span.clone());
+            if covered(&as_written, &span) {
+                continue;
+            }
+            // Only what an escape hid. Beside a mask the text as written
+            // already has, the escape has to be in what this one adds:
+            // `app:hunt%2Fer2@db.internal`, decoded, reads an address from the
+            // password's tail to the host, which no escape hid. Anywhere else,
+            // the escape is in the match or right against it, where it decides
+            // whether a word starts there: `key%3Dsk-ant-...` as written has no
+            // word boundary before the key, and decoded it does.
+            let hidden = if overlaps_any(&as_written, &span) {
+                decoded
+                    .bytes(found.span)
+                    .any(|(origin, escaped)| escaped && !covered(&as_written, &origin))
+            } else {
+                let edges = found.matched.start.saturating_sub(1)
+                    ..(found.matched.end + 1).min(decoded.text.len());
+                decoded.escaped(edges)
+            };
+            if hidden {
+                hidden_by_escapes.push(Mask {
+                    span,
+                    text: found.text,
+                    matched: decoded.origin(found.matched),
+                });
             }
         }
 
         // The masks written over the text as written: nothing decoded is ever
         // written out.
-        View::of(text, &masks).text
+        View::of(text, &merged(as_written, hidden_by_escapes)).text
     }
 
     /// The spans of `text` every rule masks, in order, as written.
@@ -782,9 +794,7 @@ impl Redaction {
                     })
                 })
                 .collect();
-            for mask in found {
-                add(&mut masks, mask);
-            }
+            masks = merged(masks, found);
         }
         masks
     }
@@ -805,7 +815,24 @@ impl Redaction {
     /// and the text rule stops at whitespace, so a password with a space in it
     /// would keep its second word. What is left goes through
     /// [`Redaction::redact`] for every shape it knows.
+    ///
+    /// **Only the first [`QUERY_LIMIT`] bytes are read**, cut after the last
+    /// whole pair inside them and marked `[cut]`. A request line can carry
+    /// hundreds of kilobytes of query, every request's span records one, and
+    /// a stranger needs no account to send it, so what this costs is bounded
+    /// whatever arrives; a report needs a query's first few pairs, not all of
+    /// them.
     pub(crate) fn redact_query(&self, query: &str) -> String {
+        let cut = query.len() > QUERY_LIMIT;
+        let query = if cut {
+            // After the last whole pair, so no value is split part way and
+            // half a secret is never read as something else.
+            let head = &query[..query.floor_char_boundary(QUERY_LIMIT)];
+            &head[..head.rfind('&').unwrap_or(0)]
+        } else {
+            query
+        };
+
         let pairs: Vec<String> = form_urlencoded::parse(query.as_bytes())
             .map(|(name, value)| {
                 if self.is_credential_parameter(&name) {
@@ -814,7 +841,14 @@ impl Redaction {
                 format!("{name}={value}")
             })
             .collect();
-        self.redact(&pairs.join("&"))
+        let mut masked = self.redact(&pairs.join("&"));
+        if cut {
+            if !masked.is_empty() {
+                masked.push('&');
+            }
+            masked.push_str("[cut]");
+        }
+        masked
     }
 
     /// Whether a query parameter named `name` carries a credential.
@@ -903,21 +937,29 @@ impl View {
 
     /// The span of the text underneath that `range` of the view covers, widened
     /// to the whole of any mask it reaches into.
+    ///
+    /// The stretches are in order, so each end is found by a binary search,
+    /// and a text with many masks costs no more per match than one with few.
     fn origin(&self, range: Range<usize>) -> Range<usize> {
+        let starting = self
+            .stretches
+            .partition_point(|(view, ..)| view.end <= range.start);
         let start = self
             .stretches
-            .iter()
-            .find(|(view, ..)| view.start <= range.start && range.start < view.end)
+            .get(starting)
             .map_or(range.start, |(view, text, masked)| {
                 if *masked {
                     return text.start;
                 }
                 text.start + (range.start - view.start)
             });
+        let ending = self
+            .stretches
+            .partition_point(|(view, ..)| view.end < range.end);
         let end = self
             .stretches
-            .iter()
-            .find(|(view, ..)| view.start < range.end && range.end <= view.end)
+            .get(ending)
+            .filter(|(view, ..)| view.start < range.end)
             .map_or(range.end, |(view, text, masked)| {
                 if *masked {
                     return text.end;
@@ -928,39 +970,67 @@ impl View {
     }
 }
 
-/// Adds `mask` to `masks` (in order, never overlapping), merging it with every
-/// mask it overlaps into one, which reads as the widest of them.
-fn add(masks: &mut Vec<Mask>, mask: Mask) {
-    let span = mask.span.clone();
-    let overlaps = |held: &Mask| overlap(&held.span, &span);
-    let mut widest = span.len();
-    let mut merged = mask;
-    for held in masks.iter().filter(|held| overlaps(held)) {
-        merged.span = merged.span.start.min(held.span.start)..merged.span.end.max(held.span.end);
-        merged.matched =
-            merged.matched.start.min(held.matched.start)..merged.matched.end.max(held.matched.end);
-        if held.span.len() > widest {
-            widest = held.span.len();
-            merged.text = held.text;
+/// `masks` and `more`, each in the order its spans start, as one list in
+/// order with every group that overlaps merged into one mask, which reads as
+/// the widest of them; at equal width, as the one of `more`, the mask laid
+/// over the others.
+///
+/// One pass over both, so laying a rule's every match over the masks so far
+/// costs the length of the two lists, never their product.
+fn merged(masks: Vec<Mask>, more: Vec<Mask>) -> Vec<Mask> {
+    let mut held = masks.into_iter().peekable();
+    let mut laid = more.into_iter().peekable();
+    let mut result: Vec<Mask> = Vec::with_capacity(held.len() + laid.len());
+    let mut widest = 0;
+    loop {
+        let held_first = |first: &Mask| {
+            laid.peek()
+                .is_none_or(|second| first.span.start <= second.span.start)
+        };
+        let (mask, laid_over) = if let Some(mask) = held.next_if(held_first) {
+            (mask, false)
+        } else if let Some(mask) = laid.next() {
+            (mask, true)
+        } else {
+            break;
+        };
+
+        if let Some(last) = result.last_mut()
+            && mask.span.start < last.span.end
+        {
+            if mask.span.len() > widest || (laid_over && mask.span.len() == widest) {
+                widest = mask.span.len();
+                last.text = mask.text;
+            }
+            last.span.end = last.span.end.max(mask.span.end);
+            last.matched =
+                last.matched.start.min(mask.matched.start)..last.matched.end.max(mask.matched.end);
+            continue;
         }
+        widest = mask.span.len();
+        result.push(mask);
     }
-    masks.retain(|held| !overlaps(held));
-    let at = masks.partition_point(|held| held.span.start < merged.span.start);
-    masks.insert(at, merged);
+    result
 }
 
-/// Whether two spans share a byte.
-fn overlap(first: &Range<usize>, second: &Range<usize>) -> bool {
-    first.start < second.end && second.start < first.end
+/// Whether any of `masks` (in order, never overlapping) shares a byte with
+/// `span`, found by a binary search for the first that ends after its start.
+fn overlaps_any(masks: &[Mask], span: &Range<usize>) -> bool {
+    masks
+        .get(masks.partition_point(|mask| mask.span.end <= span.start))
+        .is_some_and(|mask| mask.span.start < span.end)
 }
 
-/// Whether every byte of `span` is already under one of `masks`.
+/// Whether every byte of `span` is already under one of `masks` (in order,
+/// never overlapping), walked from the first that ends after its start.
 fn covered(masks: &[Mask], span: &Range<usize>) -> bool {
     let mut reached = span.start;
-    for mask in masks {
-        if mask.span.start <= reached && reached < mask.span.end {
-            reached = mask.span.end;
+    let first = masks.partition_point(|mask| mask.span.end <= span.start);
+    for mask in &masks[first..] {
+        if reached >= span.end || mask.span.start > reached {
+            break;
         }
+        reached = mask.span.end;
     }
     reached >= span.end
 }
@@ -1391,6 +1461,61 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_right_after_an_escape_is_masked() {
+        // As written, each secret sits against an escape that hides the word
+        // boundary its rule starts at (`%3D` for `=`, `%2F` for `/`, `%22` for
+        // `"`); decoded, the boundary is there. The escape is beside the match,
+        // never inside it.
+        for (text, secret) in [
+            (
+                "redirect=https%3A%2F%2Fapi.example%2F%3Fkey%3Dsk-ant-api03-abcdefghijklmnopqrst",
+                "abcdefghijklmnop",
+            ),
+            ("next=%2Fghp_AAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAA"),
+            (
+                r"{\u0022t\u0022:\u0022eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk\u0022}",
+                "eyJzdWIiOiIxMjM0",
+            ),
+            ("q=%22sk_live_abcdefghijklmnop%22", "abcdefghijklmnop"),
+            ("x%20AKIAABCDEFGHIJKLMNOP", "ABCDEFGHIJKLMNOP"),
+            (
+                "v%3DAIzaSyA0123456789abcdefghijklmnopqrs",
+                "0123456789abcdef",
+            ),
+            ("日本%2Fsk-ant-api03-abcdefghijklmn", "abcdefghijklmn"),
+            (r"\ud83dBearer abcdefghijkl", "abcdefghijkl"),
+            (r"a=1\u0026password=hunter2", "hunter2"),
+            ("x%26token=abcdef12", "abcdef12"),
+            ("DATABASE_URL%3Dpostgres://app:hunter2@db:5432/x", "hunter2"),
+            ("url=%22postgres://app:hunter2@localhost/x", "hunter2"),
+            (
+                "ada@example.com%2Fghp_AAAAAAAAAAAAAAAAAAAAAAAA",
+                "AAAAAAAAAAAAAAAA",
+            ),
+            ("x%20AUTH PLAIN AGFkYQBodW50ZXIy", "AGFkYQBodW50ZXIy"),
+            ("%22user_code: BCDF-GHJK", "BCDF-GHJK"),
+        ] {
+            let masked = redact(text);
+            assert!(!masked.contains(secret), "{text} reads {masked}");
+        }
+
+        let redaction = with_application_patterns();
+        assert_eq!(
+            redaction.redact("q%3Dxkeysib-0123456789abcdef"),
+            "q%3D[redacted secret]",
+        );
+        assert_eq!(
+            redaction.redact("k%3Dllm-0123456789abcdef0123456789abcdef"),
+            "k%3D[redacted secret]",
+        );
+        assert_eq!(
+            redaction.redact("xkeysib-word%20is%20a%20prefix"),
+            "xkeysib-word%20is%20a%20prefix",
+            "a mention of the prefix stays, escapes around it or not",
+        );
+    }
+
+    #[test]
     fn two_secrets_escaped_differently_are_both_masked_whole() {
         assert_eq!(
             redact("password=ab%22cdefgh Bearer abcdefgh%2Bijklmnopqrstuvwxyz"),
@@ -1520,6 +1645,76 @@ mod tests {
             "GET /operator/llm-credentials/{id} answered 500",
         ] {
             assert_eq!(redact(text), text);
+        }
+    }
+
+    /// The most a request's head may hold under hyper's defaults, a request
+    /// line with its query included: `DEFAULT_MAX_BUF_SIZE`, 8 KiB plus a
+    /// hundred 4 KiB reads.
+    const HTTP1_REQUEST_HEAD: usize = 8_192 + 4_096 * 100;
+
+    /// How long masking a whole request head's worth of text may take.
+    ///
+    /// Far above what the work costs (well under a second in an unoptimized
+    /// build on a loaded runner) and far below what masking that cost when
+    /// every mask was laid in one at a time: over six seconds, for the same
+    /// text, in the same build. The bound tells linear from quadratic, never a
+    /// fast machine from a slow one.
+    const LINEAR_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+
+    #[test]
+    fn a_query_past_the_limit_is_cut_after_its_last_whole_pair() {
+        let query = format!("{}&token=abc123def", "page=2&".repeat(1_000));
+        let masked = redact_query(&query);
+
+        assert!(
+            masked.ends_with("page=2&[cut]"),
+            "{}",
+            &masked[masked.len() - 40..]
+        );
+        assert!(masked.len() <= super::QUERY_LIMIT + "&[cut]".len());
+        assert!(!masked.contains("abc123def"));
+        assert_eq!(
+            redact_query(&format!("blob={}", "x".repeat(4_096))),
+            "[cut]",
+            "a first pair past the limit is cut whole",
+        );
+    }
+
+    #[test]
+    fn a_query_at_the_http1_maximum_costs_what_its_first_two_kibibytes_cost() {
+        // An unauthenticated request line, every pair an address to mask.
+        let pair = "a=u%40e.co&";
+        let query = pair.repeat(HTTP1_REQUEST_HEAD / pair.len());
+        let started = std::time::Instant::now();
+        let masked = redact_query(&query);
+        let took = started.elapsed();
+
+        assert!(masked.ends_with("&[cut]"));
+        assert_eq!(
+            masked.matches("[redacted email]").count(),
+            super::QUERY_LIMIT / pair.len(),
+            "the pairs inside the limit, and none after it",
+        );
+        assert!(took < LINEAR_BOUND, "took {took:?}");
+    }
+
+    #[test]
+    fn masking_grows_with_the_text_not_with_its_masks_squared() {
+        // Each address is a mask, as written in the first and decoded in the
+        // second, so tens of thousands of masks are laid over each.
+        for unit in ["a=u@e.co&", "a=u%40e.co&"] {
+            let text = unit.repeat(HTTP1_REQUEST_HEAD / unit.len());
+            let started = std::time::Instant::now();
+            let masked = redact(&text);
+            let took = started.elapsed();
+
+            assert_eq!(
+                masked.matches("[redacted email]").count(),
+                HTTP1_REQUEST_HEAD / unit.len(),
+                "{unit}",
+            );
+            assert!(took < LINEAR_BOUND, "{unit} took {took:?}");
         }
     }
 }

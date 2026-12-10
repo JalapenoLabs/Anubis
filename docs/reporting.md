@@ -370,7 +370,7 @@ A secret quoted inside a URL or a JSON string is often escaped: `%2B` inside a t
 | Rule | Why |
 |---|---|
 | A mask the decoded copy finds is laid over the bytes of the text as written it was decoded from | `Bearer abcdefgh%2Bijklmnop` reads `Bearer [redacted]`, one secret rather than a masked head and a visible tail; `GET /users/ada%40example.com` reads `GET /users/[redacted email]` |
-| It is added only when an escape lies inside its match | A match with no escape in it reads the same as written, which the reading as written already decided |
+| It is added only when an escape lies inside its match or right against it | Against it is where an escape decides whether a word starts or ends: `key%3Dsk-ant-...` has no word boundary before the key as written, and has one decoded. A match with no escape in or against it reads the same as written, which the reading as written already decided |
 | Beside a mask the text as written already has, the escape has to lie in what the new mask adds | Decoded, `postgres://app:hunt%2Fer2@db.internal` holds a slash the URL rule stops at, and the address rule would read `er2@db.internal`: the password stays masked as written and the host stays readable |
 | Every mask the text as written has stays | A `%22` inside `password=hunter%22two` never cuts it short |
 
@@ -378,13 +378,15 @@ A secret quoted inside a URL or a JSON string is often escaped: `%2B` inside a t
 
 The decoded copy reads its separator as literal text does, so an escaped colon after a general name is a field: `the token%3A value` reads `the token%3A [redacted]`, exactly as `the token: value` does.
 
+**Masking costs time in proportion to the text, however many masks it holds.** Each rule's matches are merged into the masks so far in one ordered pass, and a match is placed back in the text by a binary search, so a text of a hundred thousand addresses costs what reading it costs. A test masks a request head's worth of them, as written and escaped, against a bound that tells linear from quadratic.
+
 ### Fingerprints do not move
 
 A report's signature is redacted before it is hashed, so a rule that masked something ordinary would move every fault it appears in, and each would be filed again. So text holding no secret is never changed by redaction, escapes included, and a test pins the fingerprints of signatures that could be mistaken for one: escapes that decode to nothing secret, a percent sign, backslashes, OAuth error words such as `expired_token:`, names ending in a secret's name, and secrets masked by the shapes above. A fault whose signature quotes a secret a pattern newly recognizes moves, and is filed once more, masked, which is the point; an application registering a pattern moves the faults that quoted that secret the same way.
 
 ### A request's query
 
-A request's query is decoded before it is masked, because a query spells an address's `@` as `%40`, and then read as the pairs it is. A credential's value is masked whole, since decoding turns `+` into a space and a text rule stops at one. A parameter carries a credential when its name, or any part of it split on `_`, `-` and `.`, is a secret's name (`reset_token`, which the text rule's word boundary misses), an application's field, or is `code` (an OAuth callback's code, a device's `user_code`). The query pass can be stricter than the text rules because a query is never hashed: masking `code` in the text rules would move the fingerprint of every fault whose message names one. An OAuth `state` is kept, being a nonce spent by the time anything fails; a `country_code` reads `[redacted]`, which is the price of the rule.
+A request's query is decoded before it is masked, because a query spells an address's `@` as `%40`, and then read as the pairs it is. A credential's value is masked whole, since decoding turns `+` into a space and a text rule stops at one. A parameter carries a credential when its name, or any part of it split on `_`, `-` and `.`, is a secret's name (`reset_token`, which the text rule's word boundary misses), an application's field, or is `code` (an OAuth callback's code, a device's `user_code`). The query pass can be stricter than the text rules because a query is never hashed: masking `code` in the text rules would move the fingerprint of every fault whose message names one. An OAuth `state` is kept, being a nonce spent by the time anything fails; a `country_code` reads `[redacted]`, which is the price of the rule. **Only a query's first 2 KiB is read** (`QUERY_LIMIT`), cut after the last whole pair inside it so no value is split, and the rest is written as `[cut]`: every request's span records the query before anybody is authenticated, and a request line can carry hundreds of kilobytes of it.
 
 ### What it cannot do
 
