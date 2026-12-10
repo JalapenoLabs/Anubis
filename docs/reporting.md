@@ -365,14 +365,18 @@ A secret-named field is one called `password`, `passwd`, `pwd`, `secret`, `clien
 
 ### After decoding
 
-A secret quoted inside a URL or a JSON string is often escaped: `%2B` inside a token, `\u002d` in JSON, `\/` for every slash of a webhook's address, `\"` around every key of JSON quoted inside JSON. So every run of the text holding an escape (`%XX`, `\uXXXX`, `\xXX`, `\/`, `\"`) is decoded, escapes nested inside escapes included (up to three rounds, for `%252D`). A run is the stretch between two whitespaces, so a secret written half escaped and half not, or in two encodings at once, is decoded whole. The text is then read twice:
+A secret quoted inside a URL or a JSON string is often escaped: `%2B` inside a token, `\u002d` in JSON, `\/` for every slash of a webhook's address, `\"` around every key of JSON quoted inside JSON. So the text is masked as written, and then once more as a decoded copy: every escape in it (`%XX`, `\uXXXX`, `\xXX`, `\/`, `\"`) decoded, escapes nested inside escapes included (up to three rounds, for `%252D`), and consecutive percent escapes read together as UTF-8. **The decoded reading may add masks and never removes one**, and it adds one only where an escape hid it:
 
-| Reading | What it catches |
+| Rule | Why |
 |---|---|
-| Decoded, then masked | A secret escaped part way through, which is one secret only once decoded: `Bearer abcdefgh%2Bijklmnop` reads `Bearer [redacted]`, not a masked head and a visible tail |
-| Masked as written, then decoded and masked again | A secret whose escapes hide a character that would end it: `password=hunter%22two` is masked whole, not cut at the quote |
+| A mask the decoded copy finds is laid over the bytes of the text as written it was decoded from | `Bearer abcdefgh%2Bijklmnop` reads `Bearer [redacted]`, one secret rather than a masked head and a visible tail; `GET /users/ada%40example.com` reads `GET /users/[redacted email]` |
+| It is added only when an escape lies inside its match | A match with no escape in it reads the same as written, which the reading as written already decided |
+| Beside a mask the text as written already has, the escape has to lie in what the new mask adds | Decoded, `postgres://app:hunt%2Fer2@db.internal` holds a slash the URL rule stops at, and the address rule would read `er2@db.internal`: the password stays masked as written and the host stays readable |
+| Every mask the text as written has stays | A `%22` inside `password=hunter%22two` never cuts it short |
 
-When neither reading finds anything the text as written did not already mask, the text as written is kept, escapes and all. Otherwise the stricter reading is kept, the one leaving fewer characters unmasked: `GET /users/ada%40example.com` reads `GET /users/[redacted email]`. Decoding never produces a control character: an escape spelling one (`%00`, `\u0000`, `%0A`) reads as U+FFFD, because what is decoded may be stored in a `JSONB` column, which refuses U+0000, or shown on one line.
+**Nothing decoded is ever written out.** The masks are written over the text as written, and every escape outside them stays as it was: JSON quoted inside JSON keeps its backslashes, `"{\"password\":\"[redacted]\"}"`. So text holding no secret is never changed by redaction, and a control character an escape spells (`%00`, `\u0000`) never reaches a report or a `JSONB` column.
+
+The decoded copy reads its separator as literal text does, so an escaped colon after a general name is a field: `the token%3A value` reads `the token%3A [redacted]`, exactly as `the token: value` does.
 
 ### Fingerprints do not move
 

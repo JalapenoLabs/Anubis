@@ -89,24 +89,30 @@
 //!
 //! A secret quoted inside a URL or a JSON string is often escaped: `%2B` in a
 //! token, `\u002d` in JSON, `\/` for every slash of a webhook's address, `\"`
-//! around every key of JSON quoted inside JSON. So every run of the text that
-//! holds an escape (`%XX`, `\uXXXX`, `\xXX`, `\/`, `\"`) is decoded, escapes
-//! nested inside escapes included, and the text is read twice:
+//! around every key of JSON quoted inside JSON. So the text is masked as
+//! written, and then once more as a decoded copy, every escape in it
+//! (`%XX`, `\uXXXX`, `\xXX`, `\/`, `\"`) decoded, escapes nested inside
+//! escapes included. **The decoded reading may add masks and never removes
+//! one**, and it adds one only where an escape hid it:
 //!
-//! - **Decoded, then masked**, so a secret escaped part way through
-//!   (`Bearer abcdefgh%2Bijklmnop`) is one secret, not a masked head and a
-//!   visible tail.
-//! - **Masked as written, then decoded and masked again**, so a secret whose
-//!   escapes hide a character that ends a value (a `%22` inside a password) is
-//!   masked whole.
+//! - A mask the decoded copy finds is laid over the bytes of the text as
+//!   written it was decoded from (`Bearer abcdefgh%2Bijklmnop` reads
+//!   `Bearer [redacted]`), when an escape lies inside its match: a match with
+//!   no escape in it reads the same as written, and the reading as written
+//!   already decided it.
+//! - Beside a mask the text as written already has, the escape has to lie in
+//!   what the new mask adds. Decoded, `postgres://app:hunt%2Fer2@db.internal`
+//!   holds a slash the URL rule stops at, and the address rule would read
+//!   `er2@db.internal`; the password stays masked as written and the host
+//!   stays readable.
+//! - Every mask the text as written has stays, so a `%22` inside a password
+//!   never cuts it short.
 //!
-//! When neither reading finds anything the text as written did not already
-//! mask, the text as written is kept, escapes and all, so text that holds no
-//! secret is never changed by redaction and a fault quoting it keeps its
-//! fingerprint. Otherwise the stricter reading is kept, the one leaving fewer
-//! characters unmasked. Decoding never produces a control character: an escape
-//! spelling one (`%00`, `\u0000`) reads as U+FFFD, so nothing decoded here can
-//! fail a `JSONB` insert or break a line.
+//! **Nothing decoded is ever written out**: the masks are written over the
+//! text as written, and every escape outside them stays as it was. So text
+//! that holds no secret is never changed by redaction, a fault quoting it
+//! keeps its fingerprint, and a control character an escape spells (`%00`)
+//! never reaches a report or a `JSONB` column.
 //!
 //! # What it cannot do
 //!
@@ -115,16 +121,24 @@
 //! defence is still the one the framework already asks for: never put a secret
 //! into an error message. This is the second.
 
+mod decode;
+
 use std::fmt::{self, Display, Formatter};
+use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 
 use regex::{Regex, RegexSet};
 use url::form_urlencoded;
 
+use self::decode::Decoded;
 use crate::auth::session::SESSION_COOKIE;
 
 /// What a secret recognized by its shape reads as once masked.
 const MASKED_SECRET: &str = "[redacted secret]";
+
+/// What a value masked beside its name (a header's, a field's, a URL's user)
+/// reads as.
+const MASKED: &str = "[redacted]";
 
 /// The fewest characters a prefixed secret carries after its prefix.
 ///
@@ -151,12 +165,6 @@ const FIELD_NAME_MAX_CHARS: usize = 100;
 /// The fewest characters a value under a named secret holds to be masked as
 /// one; see [`is_secret_shaped`].
 const SECRET_VALUE_MIN_CHARS: usize = 8;
-
-/// How many times a run is decoded, for an escape escaped again (`%252D`).
-///
-/// Three covers a value encoded once by its writer, once by a URL it rode in,
-/// and once by a log line that quoted the URL. Past that, nothing honest nests.
-const MAX_DECODE_ROUNDS: usize = 3;
 
 /// The general names a field holding a secret goes by, as one alternation.
 ///
@@ -185,6 +193,26 @@ const NAME_SEPARATOR: &str = r#"["']?\s*[:=]\s*["']?"#;
 /// A value after a name, up to whatever ends one in a query, JSON, or prose.
 const NAMED_VALUE: &str = r#"[^\s"'&,;}]+"#;
 
+/// One rule as written: what it finds, which part of a match it masks, what
+/// that part reads as once masked, and whether a found value is masked.
+#[derive(Debug, Clone, Copy)]
+struct RuleSpec {
+    pattern: &'static str,
+    /// The capture group masked: `0` for the whole match, or the group
+    /// holding the value when the rest of the match (a header's name, a
+    /// URL's user) stays readable.
+    group: usize,
+    text: &'static str,
+    /// Whether the masked part is masked: always, or only when it looks like
+    /// what the rule is for.
+    accepts: fn(&str) -> bool,
+}
+
+/// A value any rule but a shape-checked one masks, whatever it is.
+fn any_value(_value: &str) -> bool {
+    true
+}
+
 /// The framework's rules up to the secret-named field, in the order applied.
 ///
 /// The order matters in two places. A private key goes first because its body
@@ -192,86 +220,93 @@ const NAMED_VALUE: &str = r#"[^\s"'&,;}]+"#;
 /// survive. Credentials in a URL go before email addresses, because
 /// `app:hunter2@db.internal` is shaped like an address and masking it as one
 /// would hide the host somebody needs to see.
-const RULES_BEFORE_FIELDS: &[(&str, &str)] = &[
-    (
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
-        "[redacted private key]",
-    ),
-    (
-        r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key)(\s*[:=]\s*)[^\r\n]+",
-        "${1}${2}[redacted]",
-    ),
+const RULES_BEFORE_FIELDS: &[RuleSpec] = &[
+    RuleSpec {
+        pattern: r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
+        group: 0,
+        text: "[redacted private key]",
+        accepts: any_value,
+    },
+    RuleSpec {
+        pattern: r"(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key)\s*[:=]\s*([^\r\n]+)",
+        group: 1,
+        text: MASKED,
+        accepts: any_value,
+    },
     // The user may be empty, as a Redis URL's password-only form is.
-    (
-        r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]*):[^\s@/]+@",
-        "${1}:[redacted]@",
-    ),
+    RuleSpec {
+        pattern: r"(?i)\b[a-z][a-z0-9+.\-]*://[^\s:/@]*:([^\s@/]+)@",
+        group: 1,
+        text: MASKED,
+        accepts: any_value,
+    },
 ];
 
 /// The framework's rules after the secret-named field, in the order applied.
 ///
 /// An application's shapes run after these and before [`RULES_LAST`].
-const RULES_AFTER_FIELDS: &[(&str, &str)] = &[
-    (
-        r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}",
-        "${1} [redacted]",
-    ),
+const RULES_AFTER_FIELDS: &[RuleSpec] = &[
+    RuleSpec {
+        pattern: r"(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=\-]{8,})",
+        group: 1,
+        text: MASKED,
+        accepts: any_value,
+    },
     // The mechanism as the protocol writes it, in capitals, and a credential
-    // that is not all lowercase letters, so "does not support AUTH LOGIN
-    // authentication" is a sentence.
-    (
-        r"\b(AUTH\s+(?:PLAIN|LOGIN|XOAUTH2|CRAM-MD5))\s+[a-z]*[A-Z0-9+/][A-Za-z0-9+/]{6,}={0,2}",
-        "${1} [redacted]",
-    ),
-    (
-        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_\-]{10,}|sk-[A-Za-z0-9_\-]{20,}|AIza[0-9A-Za-z_\-]{30,}|xox[abprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16})",
-        MASKED_SECRET,
-    ),
-    (
-        r"\b(?:(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9_\-+/=]{10,}|0x4AAAAAAA[A-Za-z0-9_\-]{8,})",
-        MASKED_SECRET,
-    ),
-    (
-        r"(?i)\b(https?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/[0-9]+/)[A-Za-z0-9_\-]+",
-        "${1}[redacted]",
-    ),
+    // that reads as encoded, so "does not support AUTH LOGIN authentication"
+    // and "AUTH PLAIN Credentials rejected" are sentences.
+    RuleSpec {
+        pattern: r"\bAUTH\s+(?:PLAIN|LOGIN|XOAUTH2|CRAM-MD5)\s+([A-Za-z0-9+/]{8,}={0,2})",
+        group: 1,
+        text: MASKED,
+        accepts: is_encoded,
+    },
+    RuleSpec {
+        pattern: r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_\-]{10,}|sk-[A-Za-z0-9_\-]{20,}|AIza[0-9A-Za-z_\-]{30,}|xox[abprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16})",
+        group: 0,
+        text: MASKED_SECRET,
+        accepts: any_value,
+    },
+    RuleSpec {
+        pattern: r"\b(?:(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9_\-+/=]{10,}|0x4AAAAAAA[A-Za-z0-9_\-]{8,})",
+        group: 0,
+        text: MASKED_SECRET,
+        accepts: any_value,
+    },
+    RuleSpec {
+        pattern: r"(?i)\bhttps?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/[0-9]+/([A-Za-z0-9_\-]+)",
+        group: 1,
+        text: MASKED,
+        accepts: any_value,
+    },
     // A kind and at least two segments after it, so the bare address in a
     // sentence about webhooks is left alone.
-    (
-        r"(?i)\b(https?://hooks\.slack\.com/)[a-z]+/[A-Za-z0-9_\-]+/[A-Za-z0-9/_\-]+",
-        "${1}[redacted]",
-    ),
+    RuleSpec {
+        pattern: r"(?i)\bhttps?://hooks\.slack\.com/([a-z]+/[A-Za-z0-9_\-]+/[A-Za-z0-9/_\-]+)",
+        group: 1,
+        text: MASKED,
+        accepts: any_value,
+    },
 ];
 
 /// The framework's last rules, after an application's shapes.
 ///
 /// An email address goes last, so a shape holding an `@` is masked as what
 /// it is rather than as an address.
-const RULES_LAST: &[(&str, &str)] = &[
-    (
-        r"\beyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}",
-        MASKED_SECRET,
-    ),
-    (
-        r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
-        "[redacted email]",
-    ),
+const RULES_LAST: &[RuleSpec] = &[
+    RuleSpec {
+        pattern: r"\beyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}",
+        group: 0,
+        text: MASKED_SECRET,
+        accepts: any_value,
+    },
+    RuleSpec {
+        pattern: r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
+        group: 0,
+        text: "[redacted email]",
+        accepts: any_value,
+    },
 ];
-
-/// A run of text holding an escape: the stretch between two whitespaces.
-///
-/// A secret never holds whitespace, so a run is the most a secret split
-/// across escapes can span, and decoding it whole is what reassembles one
-/// written half escaped and half not.
-static ESCAPED_RUN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\S*(?:%[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\x[0-9A-Fa-f]{2}|\\[/"])\S*"#)
-        .expect("the escaped-run pattern is valid")
-});
-
-/// What a masked span reads as, every kind of it.
-static MASK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[redacted(?: secret| email| private key)?\]").expect("the mask pattern is valid")
-});
 
 /// Held while an application's patterns are compiled into the process's
 /// rules, so two registrations at once cannot each build on the rules before
@@ -516,17 +551,28 @@ impl Display for InvalidSecretPattern {
 
 impl std::error::Error for InvalidSecretPattern {}
 
-/// One rule: what it finds and what it writes in its place.
+/// A rule before it is compiled: its pattern, the group it masks, what that
+/// reads as, and which values it masks.
+type Uncompiled = (String, usize, &'static str, fn(&str) -> bool);
+
+/// One rule, compiled.
 #[derive(Debug, Clone)]
-enum Rule {
-    /// Every match is replaced by the template.
-    Replace {
-        pattern: Regex,
-        replacement: &'static str,
-    },
-    /// A name, its separator, and a value: the value is masked when it is
-    /// shaped like a secret, and the match is left alone otherwise.
-    NamedValue { pattern: Regex },
+struct Rule {
+    pattern: Regex,
+    group: usize,
+    text: &'static str,
+    accepts: fn(&str) -> bool,
+}
+
+/// A span of a text one rule masks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mask {
+    /// The bytes masked.
+    span: Range<usize>,
+    /// What they read as.
+    text: &'static str,
+    /// The rule's whole match, the name or the prefix it kept included.
+    matched: Range<usize>,
 }
 
 /// A set of redaction rules: the framework's, and any an application added.
@@ -599,49 +645,58 @@ impl Redaction {
             .chain(fields.iter().cloned())
             .collect::<Vec<_>>()
             .join("|");
-        let general_field = format!(r"(?i)\b({SECRET_NAMES})\b({NAME_SEPARATOR}){NAMED_VALUE}");
-        let named_field = format!(r"(?i)\b({named})\b({NAME_SEPARATOR})({NAMED_VALUE})");
+        let field_rules = [
+            (
+                format!(r"(?i)\b(?:{SECRET_NAMES})\b{NAME_SEPARATOR}({NAMED_VALUE})"),
+                any_value as fn(&str) -> bool,
+            ),
+            (
+                format!(r"(?i)\b(?:{named})\b{NAME_SEPARATOR}({NAMED_VALUE})"),
+                is_secret_shaped,
+            ),
+        ];
 
-        // `None` marks the named-value rule; every other carries its template.
-        let ordered: Vec<(String, Option<&'static str>)> = RULES_BEFORE_FIELDS
+        let ordered: Vec<Uncompiled> = RULES_BEFORE_FIELDS
             .iter()
-            .map(|&(pattern, replacement)| (pattern.to_owned(), Some(replacement)))
-            .chain([
-                (general_field, Some("${1}${2}[redacted]")),
-                (named_field, None),
-            ])
+            .map(|spec| (spec.pattern.to_owned(), spec.group, spec.text, spec.accepts))
+            .chain(
+                field_rules
+                    .into_iter()
+                    .map(|(pattern, accepts)| (pattern, 1, MASKED, accepts)),
+            )
             .chain(
                 RULES_AFTER_FIELDS
                     .iter()
-                    .map(|&(pattern, replacement)| (pattern.to_owned(), Some(replacement))),
+                    .map(|spec| (spec.pattern.to_owned(), spec.group, spec.text, spec.accepts)),
             )
-            .chain(
-                shapes
-                    .iter()
-                    .map(|shape| (shape.clone(), Some(MASKED_SECRET))),
-            )
+            .chain(shapes.iter().map(|shape| {
+                (
+                    shape.clone(),
+                    0,
+                    MASKED_SECRET,
+                    any_value as fn(&str) -> bool,
+                )
+            }))
             .chain(
                 RULES_LAST
                     .iter()
-                    .map(|&(pattern, replacement)| (pattern.to_owned(), Some(replacement))),
+                    .map(|spec| (spec.pattern.to_owned(), spec.group, spec.text, spec.accepts)),
             )
             .collect();
 
         let combined = |error: regex::Error| InvalidSecretPattern::Combined(error.to_string());
         let rules = ordered
             .iter()
-            .map(|&(ref pattern, replacement)| {
-                let pattern = Regex::new(pattern).map_err(combined)?;
-                Ok(match replacement {
-                    Some(replacement) => Rule::Replace {
-                        pattern,
-                        replacement,
-                    },
-                    None => Rule::NamedValue { pattern },
+            .map(|&(ref pattern, group, text, accepts)| {
+                Ok(Rule {
+                    pattern: Regex::new(pattern).map_err(combined)?,
+                    group,
+                    text,
+                    accepts,
                 })
             })
             .collect::<Result<_, InvalidSecretPattern>>()?;
-        let any = RegexSet::new(ordered.iter().map(|(pattern, _)| pattern)).map_err(combined)?;
+        let any = RegexSet::new(ordered.iter().map(|(pattern, ..)| pattern)).map_err(combined)?;
         let secret_name =
             Regex::new(&format!("(?i)^(?:{SECRET_NAMES}|{named})$")).map_err(combined)?;
 
@@ -654,56 +709,84 @@ impl Redaction {
         })
     }
 
-    /// Masks every secret-shaped span of `text`, decoded or as written; see
-    /// the module docs for which.
+    /// Masks every secret-shaped span of `text`, as written or once decoded;
+    /// see the module docs for which.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
-        let as_written = self.mask(text);
-        if !text.contains(['%', '\\']) {
-            return as_written;
+        let as_written = self.masks(text);
+        let mut masks = as_written.clone();
+        if text.contains(['%', '\\']) {
+            let decoded = Decoded::of(text);
+            for found in self.masks(&decoded.text) {
+                let span = decoded.origin(found.span.clone());
+                if covered(&as_written, &span) {
+                    continue;
+                }
+                // Only what an escape hid. Beside a mask the text as written
+                // already has, the escape has to be in what this one adds:
+                // `app:hunt%2Fer2@db.internal`, decoded, reads an address
+                // from the password's tail to the host, which no escape hid.
+                let beside_a_mask = as_written.iter().any(|held| overlap(&held.span, &span));
+                let hidden = if beside_a_mask {
+                    decoded
+                        .bytes(found.span)
+                        .any(|(origin, escaped)| escaped && !covered(&as_written, &origin))
+                } else {
+                    decoded.escaped(found.matched.clone())
+                };
+                if hidden {
+                    add(
+                        &mut masks,
+                        Mask {
+                            span,
+                            text: found.text,
+                            matched: decoded.origin(found.matched),
+                        },
+                    );
+                }
+            }
         }
 
-        // Masked first and then decoded, which masks a secret whole when its
-        // escapes hide a character that would end it.
-        let decoded_after = decode_runs(&as_written);
-        let masked_after = self.mask(&decoded_after);
-        // Decoded first and then masked, which reads a secret escaped part way
-        // through as one secret.
-        let masked_decoded = self.mask(&decode_runs(text));
-        if masked_after == decoded_after && masked_decoded == decoded_after {
-            // Decoding found nothing the text as written did not already
-            // mask: keep it as written, so its fault's fingerprint stays.
-            return as_written;
-        }
-
-        if unmasked_chars(&masked_after) < unmasked_chars(&masked_decoded) {
-            return masked_after;
-        }
-        masked_decoded
+        // The masks written over the text as written: nothing decoded is ever
+        // written out.
+        View::of(text, &masks).text
     }
 
-    /// `text` with every rule applied, as written.
-    fn mask(&self, text: &str) -> String {
+    /// The spans of `text` every rule masks, in order, as written.
+    ///
+    /// Each rule reads the text as the rules before it left it, their masks in
+    /// place, exactly as replacing one rule's matches after another would; the
+    /// spans are kept in `text`'s own offsets, so a reading of a decoded text
+    /// can be laid back over the text it was decoded from.
+    fn masks(&self, text: &str) -> Vec<Mask> {
+        let mut masks = Vec::new();
         if !self.any.is_match(text) {
-            return text.to_owned();
+            return masks;
         }
 
-        self.rules
-            .iter()
-            .fold(text.to_owned(), |masked, rule| match rule {
-                Rule::Replace {
-                    pattern,
-                    replacement,
-                } => pattern.replace_all(&masked, *replacement).into_owned(),
-                Rule::NamedValue { pattern } => pattern
-                    .replace_all(&masked, |found: &regex::Captures<'_>| {
-                        if !is_secret_shaped(&found[3]) {
-                            return found[0].to_owned();
-                        }
-                        format!("{}{}[redacted]", &found[1], &found[2])
+        for rule in &self.rules {
+            let view = View::of(text, &masks);
+            let found: Vec<Mask> = rule
+                .pattern
+                .captures_iter(&view.text)
+                .filter_map(|captures| {
+                    let masked = captures.get(rule.group)?;
+                    if !(rule.accepts)(masked.as_str()) {
+                        return None;
+                    }
+                    let whole = captures.get(0)?;
+                    Some(Mask {
+                        span: view.origin(masked.range()),
+                        text: rule.text,
+                        matched: view.origin(whole.range()),
                     })
-                    .into_owned(),
-            })
+                })
+                .collect();
+            for mask in found {
+                add(&mut masks, mask);
+            }
+        }
+        masks
     }
 
     /// Whether `name`, whole and case ignored, is one a field holding a
@@ -765,122 +848,126 @@ fn is_secret_shaped(value: &str) -> bool {
             .any(|character| !character.is_ascii_lowercase())
 }
 
-/// How many characters of `text` no mask covers.
-fn unmasked_chars(text: &str) -> usize {
-    MASK.replace_all(text, "").chars().count()
-}
-
-/// `text` with every run holding an escape decoded.
-fn decode_runs(text: &str) -> String {
-    ESCAPED_RUN
-        .replace_all(text, |run: &regex::Captures<'_>| decode(&run[0]))
-        .into_owned()
-}
-
-/// `run` with every escape in it decoded, escapes nested in escapes included.
+/// Whether an SMTP `AUTH` exchange's credential reads as base64 rather than a
+/// word: a digit, a `+`, `/` or `=`, or a capital after a small letter.
 ///
-/// Decodes `%XX` (as UTF-8 bytes), `\uXXXX` (surrogate pairs joined, a lone
-/// one read as U+FFFD), `\xXX`, `\/`, and `\"`, and leaves everything else as
-/// it is. An escape spelling a control character (`%00`, `\u000a`) reads as
-/// U+FFFD: what is decoded here may be stored in a `JSONB` column, which
-/// refuses U+0000, or shown on one line. Stops after [`MAX_DECODE_ROUNDS`],
-/// or as soon as a round changes nothing.
-fn decode(run: &str) -> String {
-    let mut decoded = run.to_owned();
-    for _round in 0..MAX_DECODE_ROUNDS {
-        let next = decode_once(&decoded);
-        if next == decoded {
-            break;
-        }
-        decoded = next;
-    }
-    decoded
+/// `AUTH PLAIN AGFkYQ...` is a credential; `AUTH PLAIN Credentials rejected` is
+/// a sentence.
+fn is_encoded(value: &str) -> bool {
+    value
+        .chars()
+        .any(|character| character.is_ascii_digit() || "+/=".contains(character))
+        || value
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
 }
 
-/// One round of [`decode`].
-fn decode_once(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut index = 0;
+/// A text as the next rule reads it: the masks so far in place, and where
+/// each of its bytes stands in the text underneath.
+struct View {
+    text: String,
+    /// The view's stretches in order: its own range, the text's range under
+    /// it, and whether it is a mask.
+    stretches: Vec<(Range<usize>, Range<usize>, bool)>,
+}
 
-    while index < bytes.len() {
-        let rest = &bytes[index..];
-        if let [b'%', high, low, ..] = rest
-            && let Some(byte) = hex_byte(*high, *low)
-        {
-            if byte.is_ascii_control() {
-                out.extend_from_slice(
-                    char::REPLACEMENT_CHARACTER
-                        .encode_utf8(&mut [0; 4])
-                        .as_bytes(),
-                );
-            } else {
-                out.push(byte);
+impl View {
+    /// `text` with `masks` (in order, never overlapping) written in.
+    fn of(text: &str, masks: &[Mask]) -> Self {
+        let mut view = String::with_capacity(text.len());
+        let mut stretches = Vec::with_capacity(masks.len() * 2 + 1);
+        let mut written = 0;
+        for mask in masks {
+            if written < mask.span.start {
+                let start = view.len();
+                view.push_str(&text[written..mask.span.start]);
+                stretches.push((start..view.len(), written..mask.span.start, false));
             }
-            index += 3;
-            continue;
+            let start = view.len();
+            view.push_str(mask.text);
+            stretches.push((start..view.len(), mask.span.clone(), true));
+            written = mask.span.end;
         }
-        if let [b'\\', b'u', ..] = rest
-            && let Some(unit) = hex_unit(&rest[2..])
-        {
-            // A high surrogate joins the low one after it into one character.
-            let low_unit = (0xD800..0xDC00).contains(&unit).then(|| {
-                rest.get(6..8)
-                    .filter(|escape| *escape == b"\\u")
-                    .and_then(|_| hex_unit(&rest[8..]))
-                    .filter(|low| (0xDC00..0xE000).contains(low))
-            });
-            let (character, consumed) = match low_unit.flatten() {
-                Some(low) => (char::decode_utf16([unit, low]).next(), 12),
-                None => (char::decode_utf16([unit]).next(), 6),
-            };
-            let character = character
-                .and_then(Result::ok)
-                .filter(|character| !character.is_ascii_control())
-                .unwrap_or(char::REPLACEMENT_CHARACTER);
-            out.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
-            index += consumed;
-            continue;
-        }
-        if let [b'\\', b'x', high, low, ..] = rest
-            && let Some(byte) = hex_byte(*high, *low)
-        {
-            let character = Some(char::from(byte))
-                .filter(|character| !character.is_ascii_control())
-                .unwrap_or(char::REPLACEMENT_CHARACTER);
-            out.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
-            index += 4;
-            continue;
-        }
-        if let [b'\\', escaped @ (b'/' | b'"'), ..] = rest {
-            out.push(*escaped);
-            index += 2;
-            continue;
+        if written < text.len() {
+            let start = view.len();
+            view.push_str(&text[written..]);
+            stretches.push((start..view.len(), written..text.len(), false));
         }
 
-        out.push(bytes[index]);
-        index += 1;
+        Self {
+            text: view,
+            stretches,
+        }
     }
 
-    String::from_utf8_lossy(&out).into_owned()
+    /// The span of the text underneath that `range` of the view covers, widened
+    /// to the whole of any mask it reaches into.
+    fn origin(&self, range: Range<usize>) -> Range<usize> {
+        let start = self
+            .stretches
+            .iter()
+            .find(|(view, ..)| view.start <= range.start && range.start < view.end)
+            .map_or(range.start, |(view, text, masked)| {
+                if *masked {
+                    return text.start;
+                }
+                text.start + (range.start - view.start)
+            });
+        let end = self
+            .stretches
+            .iter()
+            .find(|(view, ..)| view.start < range.end && range.end <= view.end)
+            .map_or(range.end, |(view, text, masked)| {
+                if *masked {
+                    return text.end;
+                }
+                text.start + (range.end - view.start)
+            });
+        start..end
+    }
 }
 
-/// The byte two hex digits spell, or `None` when either is not one.
-fn hex_byte(high: u8, low: u8) -> Option<u8> {
-    let high = char::from(high).to_digit(16)?;
-    let low = char::from(low).to_digit(16)?;
-    u8::try_from(high * 16 + low).ok()
+/// Adds `mask` to `masks` (in order, never overlapping), merging it with every
+/// mask it overlaps into one, which reads as the widest of them.
+fn add(masks: &mut Vec<Mask>, mask: Mask) {
+    let span = mask.span.clone();
+    let overlaps = |held: &Mask| overlap(&held.span, &span);
+    let mut widest = span.len();
+    let mut merged = mask;
+    for held in masks.iter().filter(|held| overlaps(held)) {
+        merged.span = merged.span.start.min(held.span.start)..merged.span.end.max(held.span.end);
+        merged.matched =
+            merged.matched.start.min(held.matched.start)..merged.matched.end.max(held.matched.end);
+        if held.span.len() > widest {
+            widest = held.span.len();
+            merged.text = held.text;
+        }
+    }
+    masks.retain(|held| !overlaps(held));
+    let at = masks.partition_point(|held| held.span.start < merged.span.start);
+    masks.insert(at, merged);
 }
 
-/// The UTF-16 unit the first four bytes of `digits` spell as hex.
-fn hex_unit(digits: &[u8]) -> Option<u16> {
-    let digits = std::str::from_utf8(digits.get(..4)?).ok()?;
-    u16::from_str_radix(digits, 16).ok()
+/// Whether two spans share a byte.
+fn overlap(first: &Range<usize>, second: &Range<usize>) -> bool {
+    first.start < second.end && second.start < first.end
+}
+
+/// Whether every byte of `span` is already under one of `masks`.
+fn covered(masks: &[Mask], span: &Range<usize>) -> bool {
+    let mut reached = span.start;
+    for mask in masks {
+        if mask.span.start <= reached && reached < mask.span.end {
+            reached = mask.span.end;
+        }
+    }
+    reached >= span.end
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{InvalidSecretPattern, Redaction, SecretPattern, decode, redact, redact_query};
+    use super::{InvalidSecretPattern, Redaction, SecretPattern, redact, redact_query};
 
     /// The framework's rules and one application's, as a value, so these
     /// tests never register anything in the process the other tests share.
@@ -1213,8 +1300,8 @@ mod tests {
         );
         assert_eq!(
             redact(r#"{"url":"https:\/\/hooks.slack.com\/services\/T0\/B0\/abcdef"}"#),
-            r#"{"url":"https://hooks.slack.com/[redacted]"}"#,
-            "a webhook whose every slash is escaped",
+            r#"{"url":"https:\/\/hooks.slack.com\/[redacted]"}"#,
+            "a webhook whose every slash is escaped, its escapes outside the mask kept",
         );
         assert_eq!(
             redaction.redact("callback=xkeysib%252D0123456789abcdef"),
@@ -1266,9 +1353,51 @@ mod tests {
     }
 
     #[test]
-    fn an_escape_that_ends_a_value_never_unmasks_the_rest_of_it() {
-        // Decoded first, the quote would end the password at `hunter`; masked
-        // as written first, it is one value.
+    fn decoding_adds_masks_and_never_removes_one() {
+        // Decoded, each of these passwords holds a character the
+        // URL-credential rule stops at, and the address rule would mask from
+        // the password's tail to the host instead: the mask the text as
+        // written has stays, and no address is read out of it.
+        for (text, masked) in [
+            (
+                "could not connect to postgres://app:hunt%2Fer2@db.internal:5432/x",
+                "could not connect to postgres://app:[redacted]@db.internal:5432/x",
+            ),
+            (
+                "could not connect to postgres://app:hunt%20er2@db.internal:5432/x",
+                "could not connect to postgres://app:[redacted]@db.internal:5432/x",
+            ),
+            (
+                "relay smtp://mailer:se%2Fcret@smtp.example.com:587 refused",
+                "relay smtp://mailer:[redacted]@smtp.example.com:587 refused",
+            ),
+            (
+                "could not reach redis://:pa%2Fss@cache.internal:6379/0",
+                "could not reach redis://:[redacted]@cache.internal:6379/0",
+            ),
+            (
+                "broker amqps://user:p%2Fass@broker.internal:5671 refused",
+                "broker amqps://user:[redacted]@broker.internal:5671 refused",
+            ),
+            // An address decoded out of the password, where the host stays
+            // readable and the escapes outside the mask stay as written.
+            (
+                "could not connect to postgres://app:hun%40ter2@db.internal/x%2Fy",
+                "could not connect to postgres://app:[redacted]@db.internal/x%2Fy",
+            ),
+        ] {
+            assert_eq!(redact(text), masked, "{text}");
+        }
+    }
+
+    #[test]
+    fn two_secrets_escaped_differently_are_both_masked_whole() {
+        assert_eq!(
+            redact("password=ab%22cdefgh Bearer abcdefgh%2Bijklmnopqrstuvwxyz"),
+            "password=[redacted] Bearer [redacted]",
+        );
+        // Decoded, the quote would end the password at `hunter`; as written,
+        // it is one value.
         assert_eq!(
             redact("login failed for password=hunter%22two&page=2"),
             "login failed for password=[redacted]&page=2",
@@ -1276,23 +1405,39 @@ mod tests {
     }
 
     #[test]
-    fn json_quoted_inside_json_is_masked_after_decoding() {
+    fn a_query_quoted_inside_a_query_is_read_as_one() {
+        // Escaped separators are how a query carried inside another hides its
+        // fields, so the decoded copy reads them as literal text would.
         assert_eq!(
-            redact(r#"the body was "{\"password\":\"hunter2\",\"user\":\"ada\"}""#),
-            r#"the body was "{"password":"[redacted]","user":"ada"}""#,
+            redact("redirect next=%2Fcallback%3Ftoken%3Dabc123def failed"),
+            "redirect next=%2Fcallback%3Ftoken%3D[redacted] failed",
         );
     }
 
     #[test]
-    fn decoding_never_produces_a_control_character() {
-        // Beside an address it reveals, a NUL would otherwise reach a JSONB
-        // column, which refuses one, and lose the whole payload.
-        let masked = redact("org%00name ada%40example.com");
-        assert!(!masked.contains('\0'), "{masked:?}");
-        assert!(masked.contains("[redacted email]"), "{masked:?}");
+    fn text_decoding_masks_nothing_new_in_is_left_as_written() {
         assert_eq!(
-            decode("a%00b\\u0000c\\x0Ad%7F"),
-            "a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}"
+            redact("token=abc%2Cdef path=%2Fhome"),
+            "token=[redacted] path=%2Fhome",
+        );
+    }
+
+    #[test]
+    fn json_quoted_inside_json_is_masked_after_decoding() {
+        assert_eq!(
+            redact(r#"the body was "{\"password\":\"hunter2\",\"user\":\"ada\"}""#),
+            r#"the body was "{\"password\":\"[redacted]\",\"user\":\"ada\"}""#,
+        );
+    }
+
+    #[test]
+    fn nothing_decoded_is_ever_written_out() {
+        // A NUL, a line break, or a control character decoded beside an
+        // address it reveals stays the escape it was written as, so nothing
+        // here can fail a JSONB insert or break a line.
+        assert_eq!(
+            redact("org%00name\\u0085x%0A ada%40example.com"),
+            "org%00name\\u0085x%0A [redacted email]",
         );
     }
 
@@ -1303,6 +1448,7 @@ mod tests {
             "webhooks are posted to https://hooks.slack.com/services/ by default",
             "the user_code: was missing",
             "the mfa_token: undefined",
+            "AUTH PLAIN Credentials rejected",
         ] {
             assert_eq!(redact(text), text);
         }
@@ -1314,28 +1460,6 @@ mod tests {
             redact("posting to https://discord.com/api/v10/webhooks/123456/abcdefXYZ-_ failed"),
             "posting to https://discord.com/api/v10/webhooks/123456/[redacted] failed",
         );
-    }
-
-    #[test]
-    fn decoding_reads_every_escape_and_leaves_the_rest() {
-        assert_eq!(decode("a%2Db"), "a-b");
-        assert_eq!(decode(r"a\u002db"), "a-b");
-        assert_eq!(
-            decode(r"\ud83d\ude00"),
-            "\u{1F600}",
-            "a surrogate pair is one character"
-        );
-        assert_eq!(
-            decode(r"\ud83dx"),
-            "\u{FFFD}x",
-            "a lone surrogate is a replacement"
-        );
-        assert_eq!(decode(r"a\x2db\/c"), "a-b/c");
-        assert_eq!(decode("%25252D"), "-", "three rounds");
-        assert_eq!(decode("95% full %zz"), "95% full %zz");
-        assert_eq!(decode("caf%C3%A9"), "café");
-        assert_eq!(decode("%FF"), "\u{FFFD}", "bytes that are not UTF-8");
-        assert_eq!(decode(r#"a\"b"#), r#"a"b"#);
     }
 
     #[test]
